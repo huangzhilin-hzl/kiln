@@ -45,6 +45,7 @@ from .sglang_ext import (
     extract_output_logprobs,
     merge_json_model_override_args,
     parse_rpc_message,
+    unwrap_sglang_snapshot_manifest,
 )
 from .replay import mean_ttft, read_completion, time_http_prefill
 from .vllm_profiler import build_trace_payload
@@ -381,9 +382,11 @@ class SGLangServerEngine(Engine):
         self._rpc("kiln_enable_snapshot_capture", os.path.abspath(snapshot_dir), list(m_buckets))
         try:
             self._generate_one([1, 2, 3, 4], 2)
+            if any(int(b) >= 16 for b in m_buckets):
+                self._generate_one(list(range(1, 33)), 2)
         finally:
             res = self._rpc("kiln_finish_snapshot_capture")
-        return res
+        return unwrap_sglang_snapshot_manifest(res)
 
     def measure_requests(
         self, requests: list[Request], repeats: int, trace: bool, *, skip_prefill: bool = False

@@ -124,6 +124,23 @@ def any_sglang_rebuilt(res: object) -> bool:
     return any(isinstance(r, dict) and bool(r.get("rebuilt", False)) for r in items)
 
 
+def unwrap_sglang_snapshot_manifest(res: object) -> dict | None:
+    """Pick the rank-0 snapshot manifest dict from a single-rank or multi-rank SGLang RPC reply."""
+    if isinstance(res, dict):
+        return res
+    if isinstance(res, (list, tuple)):
+        dicts = [r for r in res if isinstance(r, dict)]
+        for r in dicts:
+            if r.get("snapshots"):
+                return r
+        for r in dicts:
+            if not r.get("skipped"):
+                return r
+        if dicts:
+            return dicts[0]
+    return None
+
+
 def bootstrap_dir() -> Path:
     return Path(__file__).resolve().parent / "_sglang_bootstrap"
 
@@ -466,6 +483,7 @@ class SGLangHotReloadController:
         self._target_graph_attrs: set[str] = set()
         self._capture_draft_graphs = False
         self._kiln_snapshot_collector: object | None = None
+        self._kiln_snapshot_graph_restores: list = []
 
     def dispatch(self, method: str, args: list, kwargs: dict):
         if method == "kiln_hot_reload":
@@ -732,12 +750,19 @@ class SGLangHotReloadController:
             + _count_graphs(spec_worker, _SPEC_WORKER_GRAPH_ATTRS)
             + sum(_count_graphs(dr, _MODEL_RUNNER_GRAPH_ATTRS) for dr in draft_runners)
         )
+        has_prefill_cg = (
+            getattr(target_runner, "prefill_cuda_graph_runner", None) is not None
+            or getattr(target_runner, "prefill_graph_runner", None) is not None
+        )
         return {
             "engine": "sglang",
             "model_cls": type(model).__name__,
             "disable_cuda_graph": bool(getattr(server_args, "disable_cuda_graph", False)),
             "enable_torch_compile": bool(getattr(server_args, "enable_torch_compile", False)),
             "enable_piecewise_cuda_graph": bool(getattr(server_args, "enable_piecewise_cuda_graph", False)),
+            "has_prefill_cuda_graph": has_prefill_cg,
+            "cuda_graph_backend_prefill": getattr(server_args, "cuda_graph_backend_prefill", None),
+            "speculative_algorithm": getattr(server_args, "speculative_algorithm", None),
             "has_speculator": spec_worker is not None,
             "num_graphs": num_graphs,
             "baseline_graphs_valid": self._kiln_baseline_graphs_valid,
@@ -748,16 +773,78 @@ class SGLangHotReloadController:
             "dp_rank": getattr(self.scheduler, "dp_rank", 0),
         }
 
+    def _restore_snapshot_graph_guards(self) -> None:
+        restores = list(self._kiln_snapshot_graph_restores)
+        self._kiln_snapshot_graph_restores.clear()
+        for fn in reversed(restores):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _install_snapshot_graph_guards(self, target_runner, spec_worker, draft_runners) -> None:
+        """Temporarily bypass CUDA Graph replay on ALL ranks so Python forward hooks fire during capture."""
+        self._restore_snapshot_graph_guards()
+        shadowed: set[tuple[int, str]] = set()
+
+        def _shadow_attr(obj: object, attr: str, new_val: object) -> None:
+            key = (id(obj), attr)
+            if obj is None or key in shadowed:
+                return
+            inst_dict = getattr(obj, "__dict__", None)
+            had_inst = isinstance(inst_dict, dict) and attr in inst_dict
+            old_val = inst_dict[attr] if had_inst else getattr(obj, attr, None)
+            try:
+                setattr(obj, attr, new_val)
+            except Exception:
+                return
+            shadowed.add(key)
+
+            def _undo(_obj=obj, _attr=attr, _had=had_inst, _old=old_val) -> None:
+                if _had:
+                    setattr(_obj, _attr, _old)
+                else:
+                    try:
+                        delattr(_obj, _attr)
+                    except Exception:
+                        setattr(_obj, _attr, _old)
+
+            self._kiln_snapshot_graph_restores.append(_undo)
+
+        def _always_false(*_a, **_kw) -> bool:
+            return False
+
+        runners = [r for r in (target_runner, spec_worker, *draft_runners) if r is not None]
+        for holder in (self.scheduler, *runners):
+            sa = getattr(holder, "server_args", None)
+            if sa is not None and hasattr(sa, "disable_cuda_graph"):
+                _shadow_attr(sa, "disable_cuda_graph", True)
+
+        for runner in runners:
+            for meth in ("can_run_cuda_graph", "can_run_prefill_cuda_graph", "can_run_decode_cuda_graph"):
+                if callable(getattr(runner, meth, None)):
+                    _shadow_attr(runner, meth, _always_false)
+            for gattr in (*_MODEL_RUNNER_GRAPH_ATTRS, *_SPEC_WORKER_GRAPH_ATTRS):
+                gr = getattr(runner, gattr, None)
+                if gr is None:
+                    continue
+                for meth in ("can_run", "can_run_cuda_graph", "can_run_prefill_cuda_graph"):
+                    if callable(getattr(gr, meth, None)):
+                        _shadow_attr(gr, meth, _always_false)
+
     def kiln_enable_snapshot_capture(
         self, snapshot_dir: str, m_buckets=None, max_snapshot_mb: float = 64.0
     ) -> dict:
         from kiln.micro.snapshots import DEFAULT_M_BUCKETS, SnapshotCollector
 
-        _, target_runner, _, _ = _resolve_workers(self.owner)
+        _, target_runner, spec_worker, draft_runners = _resolve_workers(self.owner)
+        # Keep eager-mode guard uniform across ALL TP/DP ranks so ranks do not diverge on collectives.
+        self._install_snapshot_graph_guards(target_runner, spec_worker, draft_runners)
+
         tp_rank = getattr(target_runner, "tp_rank", getattr(self.scheduler, "tp_rank", 0))
         dp_rank = getattr(self.scheduler, "dp_rank", 0)
         if tp_rank not in (0, None) or dp_rank not in (0, None):
-            return {"tp_rank": tp_rank, "dp_rank": dp_rank, "skipped": True}
+            return {"tp_rank": tp_rank, "dp_rank": dp_rank, "skipped": True, "eager_guard": True}
         if self._kiln_snapshot_collector is not None:
             self._kiln_snapshot_collector.close()
         if isinstance(m_buckets, str):
@@ -769,15 +856,28 @@ class SGLangHotReloadController:
         model = _get_raw_model(target_runner)
         collector = SnapshotCollector(snapshot_dir, m_buckets=buckets, max_snapshot_mb=float(max_snapshot_mb))
         attached = collector.attach(model)
+        seen_models = {id(model)}
+        for dr in draft_runners:
+            try:
+                draft_model = _get_raw_model(dr)
+            except Exception:
+                continue
+            if id(draft_model) in seen_models:
+                continue
+            seen_models.add(id(draft_model))
+            attached.extend(collector.attach(draft_model, prefix="draft."))
         self._kiln_snapshot_collector = collector
-        return {"tp_rank": 0, "attached": attached}
+        return {"tp_rank": 0, "attached": attached, "eager_guard": True}
 
     def kiln_finish_snapshot_capture(self) -> dict:
         collector = self._kiln_snapshot_collector
         self._kiln_snapshot_collector = None
-        if collector is None:
-            return {"snapshots": []}
-        return collector.close()
+        try:
+            if collector is None:
+                return {"skipped": True, "snapshots": []}
+            return collector.close()
+        finally:
+            self._restore_snapshot_graph_guards()
 
     def _release_graphs(self) -> None:
         """Drop active CUDA graphs and reset torch.compile & global graph pool."""

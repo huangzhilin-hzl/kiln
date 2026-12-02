@@ -28,6 +28,7 @@ from .sglang_ext import (
     install_sglang_hooks,
     merge_json_model_override_args,
     parse_rpc_message,
+    unwrap_sglang_snapshot_manifest,
 )
 from .vllm_profiler import build_trace_payload
 
@@ -373,9 +374,14 @@ class SGLangOfflineEngine(Engine):
                 input_ids=[[1, 2, 3, 4]],
                 sampling_params={"max_new_tokens": 2, "ignore_eos": True, "temperature": 0.0},
             )
+            if any(int(b) >= 16 for b in m_buckets):
+                self.engine.generate(
+                    input_ids=[list(range(1, 33))],
+                    sampling_params={"max_new_tokens": 2, "ignore_eos": True, "temperature": 0.0},
+                )
         finally:
             res = self._rpc("kiln_finish_snapshot_capture")
-        return res
+        return unwrap_sglang_snapshot_manifest(res)
 
     def greedy_probe(
         self, prompts: list[list[int]], max_new_tokens: int

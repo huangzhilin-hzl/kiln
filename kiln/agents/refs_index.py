@@ -68,6 +68,9 @@ def _model_stems(model_hint: str | None) -> list[str]:
         cand = "_".join(parts[:k])
         if len(cand) >= 3 and cand not in stems:
             stems.append(cand)
+        joined = re.sub(r"_(\d+)", r"\1", cand)
+        if joined != cand and len(joined) >= 3 and joined not in stems:
+            stems.append(joined)
     # Also try collapsing `v41` -> `v4` as a lower-priority fallback.
     for s in list(stems):
         m = re.sub(r"_v(\d)\d+", r"_v\1", s)
@@ -186,29 +189,78 @@ def _resolve_local_layer_imports(
     refs_dir: Path,
     seed_files: list[Path],
     limit: int = 4,
+    max_hops: int = 2,
 ) -> list[Path]:
-    """Follow 1-hop `ast.ImportFrom` into `*/layers/*` files that exist under `refs_dir`."""
+    """Follow up to `max_hops` of `ast.ImportFrom` into layers, `*_common`, `kernels.ops`, and `speculative` files."""
     candidates: dict[Path, int] = {}
-    for seed in seed_files[:3]:
-        try:
-            tree = ast.parse(seed.read_text(encoding="utf-8", errors="ignore"))
-        except (OSError, SyntaxError):
-            continue
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ImportFrom) or not node.module:
+    seed_set = set(seed_files)
+    visited: set[Path] = set()
+    frontier: list[Path] = list(seed_files[:6])
+
+    def _module_is_relevant(mod: str) -> bool:
+        return (
+            ".layers." in mod
+            or mod.endswith(".layers")
+            or "_common" in mod
+            or ".kernels.ops." in mod
+            or mod.endswith(".kernels.ops")
+            or ".speculative." in mod
+        )
+
+    for _hop in range(max(1, int(max_hops))):
+        next_frontier: list[Path] = []
+        for seed in frontier:
+            if seed in visited or not seed.is_file():
                 continue
-            mod = node.module
-            if not (".layers." in mod or mod.endswith(".layers")):
+            visited.add(seed)
+            try:
+                tree = ast.parse(seed.read_text(encoding="utf-8", errors="ignore"))
+            except (OSError, SyntaxError):
                 continue
-            if any(skip in mod for skip in (".quantization", ".rocm_", "layernorm", "attention_layer_base")):
-                continue
-            rel = Path(*mod.split("."))
-            for cand in (refs_dir / f"{rel}.py", refs_dir / rel / "__init__.py"):
-                if cand.is_file() and cand.name != "__init__.py":
-                    n_lines = cand.read_text(encoding="utf-8", errors="ignore").count("\n") + 1
-                    if n_lines >= 80:
-                        candidates[cand] = max(candidates.get(cand, 0), _core_filename_score(cand) * 20 + n_lines)
-                    break
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom):
+                    continue
+                mod = node.module or ""
+                if node.level > 0:
+                    base = seed.parent
+                    for _ in range(node.level - 1):
+                        base = base.parent
+                    rel_parts = mod.split(".") if mod else []
+                    check_paths = [base.joinpath(*rel_parts).with_suffix(".py")] if rel_parts else []
+                    for alias in node.names:
+                        if alias.name and alias.name != "*":
+                            check_paths.append(base.joinpath(*rel_parts, f"{alias.name}.py"))
+                    is_helper = True
+                else:
+                    if not mod or not _module_is_relevant(mod):
+                        continue
+                    if any(skip in mod for skip in (".quantization", ".rocm_", "layernorm", "attention_layer_base")):
+                        continue
+                    rel = Path(*mod.split("."))
+                    check_paths = [
+                        refs_dir / f"{rel}.py",
+                        refs_dir / "python" / f"{rel}.py",
+                    ]
+                    is_helper = (
+                        "_common" in mod
+                        or ".kernels.ops." in mod
+                        or ".speculative." in mod
+                    )
+                min_lines = 15 if is_helper else 80
+                for cand in check_paths:
+                    if cand.is_file() and cand.name != "__init__.py":
+                        n_lines = cand.read_text(encoding="utf-8", errors="ignore").count("\n") + 1
+                        if n_lines >= min_lines:
+                            bonus = 600 if is_helper else 0
+                            score = bonus + _core_filename_score(cand) * 20 + n_lines
+                            if cand not in seed_set:
+                                candidates[cand] = max(candidates.get(cand, 0), score)
+                            if cand not in visited:
+                                next_frontier.append(cand)
+                        break
+        frontier = next_frontier[:12]
+        if not frontier:
+            break
 
     ranked = sorted(candidates.items(), key=lambda kv: (-kv[1], str(kv[0])))
     return [p for p, _ in ranked[:limit]]
@@ -311,7 +363,20 @@ def build_refs_index(
             key=lambda p: p.stat().st_size,
             reverse=True,
         )
-        primary_files = [target, *siblings]
+        family_stem = re.sub(r"\d+$", "", target.stem)
+        common_files: list[Path] = []
+        for cname in dict.fromkeys((f"{target.stem}_common", f"{family_stem}_common")):
+            cdir = target.parent / cname
+            if cname != "_common" and cdir.is_dir():
+                c_py, _, _ = _collect_package_files(cdir)
+                if not c_py:
+                    c_py = sorted(
+                        (p for p in cdir.glob("*.py") if p.name != "__init__.py"),
+                        key=lambda p: p.stat().st_size,
+                        reverse=True,
+                    )
+                common_files.extend(c_py[:6])
+        primary_files = [target, *siblings, *common_files]
     elif matched_pkg and target.is_dir():
         primary_files, nvidia_focused, skipped_deep = _collect_package_files(target)
     else:

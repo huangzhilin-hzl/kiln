@@ -247,3 +247,163 @@ def test_auto_promote_prefers_higher_steady_speedup_over_noisy_mean(tmp_path: Pa
     now0 = mgr.tiers["slow"]._last_job_finished_mono
     promoted = mgr.maybe_auto_promote_idle_tier("slow", now_mono=now0 + 10.0)
     assert promoted is not None and promoted.parent_id == j_steady.id
+
+
+# --------------------------------------------------------------------------- Commit 2: SGLang CUDA-graph-bypassed snapshot capture & deep refs_index
+def test_sglang_snapshot_capture_bypasses_cuda_graphs_across_ranks_and_captures_draft(tmp_path: Path):
+    from types import SimpleNamespace
+    import numpy as np
+    from kiln.engine.sglang_ext import SGLangHotReloadController, unwrap_sglang_snapshot_manifest
+
+    class _Block:
+        def forward(self, x):
+            return x * 2.0
+
+    class _TargetModel:
+        def __init__(self):
+            self.moe = _Block()
+            self.short_conv = _Block()
+
+        def named_modules(self):
+            yield "", self
+            yield "llm.layers.0.moe", self.moe
+            yield "llm.layers.0.short_conv", self.short_conv
+
+        def forward(self, x):
+            return self.short_conv.forward(self.moe.forward(x))
+
+    class _DraftModel:
+        def __init__(self):
+            self.self_attn = _Block()
+
+        def named_modules(self):
+            yield "", self
+            yield "draft.layers.0.self_attn", self.self_attn
+
+        def forward(self, x):
+            return self.self_attn.forward(x)
+
+    class _GraphRunner:
+        def can_run(self, *_a, **_kw):
+            return True
+
+    def _make_ctrl(tp_rank: int):
+        t_model = _TargetModel()
+        d_model = _DraftModel()
+        sa = SimpleNamespace(
+            disable_cuda_graph=False,
+            cuda_graph_backend_prefill="full",
+            speculative_algorithm="DSPARK",
+        )
+        t_runner = SimpleNamespace(
+            model=t_model,
+            server_args=sa,
+            tp_rank=tp_rank,
+            prefill_cuda_graph_runner=_GraphRunner(),
+            decode_cuda_graph_runner=_GraphRunner(),
+            can_run_cuda_graph=lambda *a, **kw: True,
+        )
+        d_runner = SimpleNamespace(
+            model=d_model,
+            server_args=sa,
+            tp_rank=tp_rank,
+            decode_cuda_graph_runner=_GraphRunner(),
+        )
+        spec_worker = SimpleNamespace(
+            target_worker=SimpleNamespace(model_runner=t_runner),
+            draft_model_runner=d_runner,
+            cuda_graph_runner=_GraphRunner(),
+        )
+        sched = SimpleNamespace(tp_worker=spec_worker, dp_rank=0, server_args=sa)
+        return SGLangHotReloadController(sched), t_runner, d_runner, sa
+
+    ctrl0, r0, dr0, sa0 = _make_ctrl(tp_rank=0)
+    ctrl1, r1, dr1, sa1 = _make_ctrl(tp_rank=1)
+
+    info0 = ctrl0.kiln_info()
+    assert info0["has_prefill_cuda_graph"] is True
+    assert info0["cuda_graph_backend_prefill"] == "full"
+    assert info0["speculative_algorithm"] == "DSPARK"
+
+    snap_dir = tmp_path / "micro_snapshots"
+    en0 = ctrl0.kiln_enable_snapshot_capture(str(snap_dir), m_buckets=[1, 8, 32])
+    en1 = ctrl1.kiln_enable_snapshot_capture(str(snap_dir), m_buckets=[1, 8, 32])
+    assert en0["eager_guard"] is True and en1["eager_guard"] is True and en1["skipped"] is True
+
+    # Both rank 0 and rank 1 must bypass CUDA graphs in lockstep during capture!
+    for r, dr, sa in ((r0, dr0, sa0), (r1, dr1, sa1)):
+        assert sa.disable_cuda_graph is True
+        assert r.can_run_cuda_graph() is False
+        assert r.prefill_cuda_graph_runner.can_run() is False
+        assert r.decode_cuda_graph_runner.can_run() is False
+        assert dr.decode_cuda_graph_runner.can_run() is False
+
+    # Run eager forward on rank 0 target & draft models.
+    x = np.ones((8, 16), dtype=np.float32)
+    r0.model.forward(x)
+    dr0.model.forward(x)
+
+    fin0 = ctrl0.kiln_finish_snapshot_capture()
+    fin1 = ctrl1.kiln_finish_snapshot_capture()
+
+    # Guards must be fully restored on ALL ranks.
+    for r, dr, sa in ((r0, dr0, sa0), (r1, dr1, sa1)):
+        assert sa.disable_cuda_graph is False
+        assert r.can_run_cuda_graph() is True
+        assert r.prefill_cuda_graph_runner.can_run() is True
+        assert r.decode_cuda_graph_runner.can_run() is True
+        assert dr.decode_cuda_graph_runner.can_run() is True
+
+    manifest = unwrap_sglang_snapshot_manifest([fin1, fin0])
+    assert manifest is not None
+    tags = {row["tag"] for row in manifest["snapshots"]}
+    assert {"moe", "conv", "attention"}.issubset(tags)
+
+
+def test_refs_index_matches_sglang_inkling2_common_and_kernels_ops(tmp_path: Path):
+    from kiln.agents.refs_index import build_refs_index
+
+    refs = tmp_path / "refs"
+    models = refs / "sglang" / "srt" / "models"
+    common = models / "inkling_common"
+    k_attn = refs / "sglang" / "kernels" / "ops" / "attention"
+    for d in (models, common, k_attn):
+        d.mkdir(parents=True)
+
+    (models / "inkling2.py").write_text(
+        "from sglang.srt.models.inkling_common.inkling2_moe import Inkling2MoE\n"
+        "class Inkling2ForConditionalGeneration:\n"
+        + "    def forward(self, x):\n        return x\n"
+        + "\n" * 20,
+        encoding="utf-8",
+    )
+    (models / "inkling2_mtp.py").write_text(
+        "class Inkling2ForConditionalGenerationMTP:\n"
+        + "    def forward(self, x):\n        return x\n"
+        + "\n" * 20,
+        encoding="utf-8",
+    )
+    (common / "inkling2_moe.py").write_text(
+        "from sglang.kernels.ops.attention.inkling2_attn_res import attn_res_fwd\n"
+        "class Inkling2MoE:\n"
+        + "    def forward(self, x):\n        return x\n"
+        + "\n" * 20,
+        encoding="utf-8",
+    )
+    (k_attn / "inkling2_attn_res.py").write_text(
+        "def attn_res_fwd(q, k, v):\n"
+        + "    out = q + k + v\n" * 16
+        + "    return out\n",
+        encoding="utf-8",
+    )
+
+    idx = build_refs_index(
+        refs,
+        model_hint="thinkingmachines/Inkling-2-Mini",
+        engine_hint="sglang_server",
+        max_lines=100,
+    )
+    assert "sglang/srt/models/inkling2.py" in idx
+    assert "sglang/srt/models/inkling2_mtp.py" in idx
+    assert "sglang/srt/models/inkling_common/inkling2_moe.py" in idx
+    assert "sglang/kernels/ops/attention/inkling2_attn_res.py" in idx

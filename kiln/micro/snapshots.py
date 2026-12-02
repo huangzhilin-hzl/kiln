@@ -15,9 +15,12 @@ DEFAULT_M_BUCKETS: tuple[int, ...] = (1, 8, 32, 64, 256, 1024)
 _TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mhc", ("mhc",)),
     ("mla", ("mla", "flashmla", "sparse_mla")),
+    ("attn_res", ("attn_res", "attnres")),
     ("attention", ("attention", "attn")),
     ("moe", ("moe", "experts")),
     ("mlp", ("mlp", "ffn")),
+    ("conv", ("short_conv", "sconv", "mamba")),
+    ("loop", ("message_controller", "loop_controller")),
     ("norm", ("rmsnorm", "layernorm")),
 )
 
@@ -93,14 +96,25 @@ def _to_cpu_value(obj: Any) -> tuple[Any, int, list[str], list[list[int]], bool]
 
 
 def _infer_m_from_inputs(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int | None:
-    for val in (*args, *kwargs.values()):
+    def _first_m(val: Any, depth: int = 0) -> int | None:
         if _is_torch_tensor(val) or isinstance(val, np.ndarray):
             shape = tuple(int(s) for s in val.shape)
             if not shape:
-                continue
+                return None
             if len(shape) >= 3:
                 return int(shape[0] * shape[1])
             return int(shape[0])
+        if depth < 1 and isinstance(val, (tuple, list)):
+            for item in val:
+                got = _first_m(item, depth + 1)
+                if got is not None:
+                    return got
+        return None
+
+    for val in (*args, *kwargs.values()):
+        got = _first_m(val)
+        if got is not None:
+            return got
     return None
 
 
@@ -122,21 +136,25 @@ class SnapshotCollector:
         self.records: list[dict[str, Any]] = []
         self._handles: list[Any] = []
         self._wrapped_fwds: list[tuple[Any, bool, Any]] = []
+        self._picked_tags: set[str] = set()
 
-    def attach(self, model: Any) -> list[dict[str, str]]:
+    def attach(self, model: Any, *, prefix: str = "") -> list[dict[str, str]]:
         """Attach capture hooks to one representative submodule per canonical tag."""
         attached: list[dict[str, str]] = []
-        picked_tags: set[str] = set()
         it = model.named_modules() if hasattr(model, "named_modules") else []
         for qualname, mod in it:
-            tag = classify_submodule_tag(qualname, mod)
-            if tag is None or tag in picked_tags:
+            base_tag = classify_submodule_tag(qualname, mod)
+            if base_tag is None:
                 continue
-            picked_tags.add(tag)
+            tag = f"{prefix.rstrip('.')}_{base_tag}" if (prefix and base_tag in self._picked_tags) else base_tag
+            if tag in self._picked_tags:
+                continue
+            self._picked_tags.add(tag)
+            full_qual = f"{prefix}{qualname}" if prefix else qualname
             cls_name = type(mod).__name__
             if callable(getattr(mod, "register_forward_hook", None)):
                 handle = mod.register_forward_hook(
-                    self._make_torch_hook(tag, qualname, cls_name),
+                    self._make_torch_hook(tag, full_qual, cls_name),
                     with_kwargs=True,
                 )
                 self._handles.append(handle)
@@ -153,9 +171,9 @@ class SnapshotCollector:
 
                     return _wrapped
 
-                mod.forward = types.MethodType(_make_wrapper(orig_fn, tag, qualname, cls_name), mod)
+                mod.forward = types.MethodType(_make_wrapper(orig_fn, tag, full_qual, cls_name), mod)
                 self._wrapped_fwds.append((mod, had_inst, orig_inst))
-            attached.append({"tag": tag, "module": qualname, "cls": cls_name})
+            attached.append({"tag": tag, "module": full_qual, "cls": cls_name})
         return attached
 
     def _make_torch_hook(self, tag: str, qualname: str, cls_name: str):

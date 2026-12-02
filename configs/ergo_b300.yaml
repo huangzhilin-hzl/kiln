@@ -2,7 +2,12 @@
 # per-expert output RMSNorm, 3:1 SWA-512 / global 1M NoPE, DSpark K=8 draft `Amazon-FMR/Ergo-dspark`)
 # on 8x NVIDIA B300 SXM6 AC GPUs (SM103, 287.4 GB HBM3e/GPU = 2,299 GB/node), vLLM Day-0 recipe (`b300_tp8`).
 #
-# Runtime image: `vllm/vllm-openai:amazon-fmr-ergo` (x86_64 for B300).
+# Runtime & frontend:
+#   - Official multi-arch image: `vllm/vllm-openai:amazon-fmr-ergo` (x86_64 for B300), which bundles
+#     the Rust frontend (`VLLM_USE_RUST_FRONTEND: "1"`) and the pinned DeepGEMM MegaMoE build
+#     (`cmake/external_projects/deepgemm.cmake`) required by `moe_backend: deep_gemm_mega_moe`.
+#   - Python frontend fallback: set `VLLM_USE_RUST_FRONTEND: "0"` in `engine.env` if running on a
+#     custom Python-only vLLM venv (e.g. PR #71117 patch without a compiled Rust frontend).
 # Reference: https://recipes.vllm.ai/Amazon-FMR/Ergo
 #
 # Single-node mode (default, 1x8 B300):
@@ -16,12 +21,27 @@
 #     Node 0: kiln serve  -c configs/ergo_b300.yaml --tiers fast --host 0.0.0.0
 #     Node 1: kiln worker -c configs/ergo_b300.yaml --tier  slow --server http://<NODE0_IP>:18765
 #
-# Checkpoints:
-#   - Default `Amazon-FMR/Ergo` (MXFP4 routed experts, ~816 GB loaded; min 980 GB VRAM).
-#   - `Amazon-FMR/Ergo-mxfp8` (~1.36 TB loaded; min 1,627 GB VRAM) also fits on 8x B300.
-#   - For offline/air-gapped clusters, replace `engine.model` and `speculative_config.model`
-#     with local paths (e.g. `/data/models/Ergo` and `/data/models/Ergo-dspark`).
-#   - Leave `gpu_memory_utilization` unset per the vLLM B300 runbook so KV cache claims free memory after warmup.
+# Checkpoints (all 3 fit on 1x8 B300, 2,144+ GB HBM3e):
+#   - Default `Amazon-FMR/Ergo` (MXFP4 routed experts, ~816 GB loaded; min 980 GB VRAM):
+#     load as-is, no quantization flags.
+#   - `Amazon-FMR/Ergo-mxfp8` (pre-quantized MXFP8 routed experts, ~1.36 TB loaded; min 1,627 GB VRAM;
+#     `/Amazon-FMR/Ergo-mxfp8/hw/b300.json`): set `engine.model: Amazon-FMR/Ergo-mxfp8` and keep all
+#     `env` and `extra_args` identical.
+#   - `Amazon-FMR/Ergo-bf16` (BF16 routed experts online-quantized to MXFP8 at load; min 1,627 GB VRAM;
+#     `/Amazon-FMR/Ergo-bf16/hw/b300.json`): set `engine.model: Amazon-FMR/Ergo-bf16` and enable
+#     `quantization: online` + `quantization_config: {moe: mxfp8}` under `engine.extra_args`.
+#   - Offline/air-gapped clusters: cache both the target checkpoint and `Amazon-FMR/Ergo-dspark` in
+#     `HF_HOME` / `HF_HUB_CACHE` (with `HF_HUB_OFFLINE: "1"` and `TRANSFORMERS_OFFLINE: "1"`), or
+#     replace `engine.model` and `speculative_config.model` with local directory paths.
+#
+# B300 (b300_tp8) runbook notes:
+#   - Leave `gpu_memory_utilization` unset so KV cache claims free memory measured after warmup.
+#   - Selective FP8 KV (`kv_cache_dtype: fp8`, `kv_cache_dtype_skip_layers: [sliding_window]`) puts
+#     the 16 global-attention target layers + 5 DSpark draft layers in FP8 while keeping sliding-window
+#     layers in BF16; `disable_flashinfer_q_quantization: true` keeps queries in BF16 (FP8 queries
+#     lower DSpark acceptance); `use_trtllm_attention: true` selects trtllm-gen decode with FP8 KV.
+#   - `VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS=2048` + `VLLM_ENABLE_GEMM_RS=1` fuse prefill SP
+#     collectives with `wqkv`/`wo` GEMMs.
 name: ergo-b300-agentx
 engine:
   kind: vllm_server
@@ -35,6 +55,10 @@ engine:
     VLLM_ENABLE_GEMM_RS: "1"
     PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
   extra_args:
+    # Uncomment ONLY when switching `engine.model` to `Amazon-FMR/Ergo-bf16`:
+    # quantization: online
+    # quantization_config:
+    #   moe: mxfp8
     data_parallel_size: 1
     enable_expert_parallel: true
     moe_backend: deep_gemm_mega_moe

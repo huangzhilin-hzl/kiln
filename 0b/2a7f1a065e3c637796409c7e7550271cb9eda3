@@ -1,0 +1,14 @@
+configs/ergo_b300.yaml
+  h_7339bf36ecd0bc 5-10,24-44,58-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0b2a7f1a065e3c637796409c7e7550271cb9eda3",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

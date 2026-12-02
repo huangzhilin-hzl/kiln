@@ -1,0 +1,20 @@
+README.md
+  h_7339bf36ecd0bc 66
+configs/inkling2_mini_h20_3e_sglang.yaml
+  h_7339bf36ecd0bc 1-101
+kiln/costmodel/model.py
+  h_7339bf36ecd0bc 83-84,161-164,526-535,541-542
+tests/test_kiln.py
+  h_7339bf36ecd0bc 429-498
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e7f856a467a285565028b5a30feccdd0d11374d8",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

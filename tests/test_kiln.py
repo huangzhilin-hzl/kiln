@@ -426,3 +426,73 @@ def test_vllm_server_start_merges_engine_and_tier_env(monkeypatch, tmp_path: Pat
     assert captured["cmd"][idx + 1] == "sliding_window"
 
 
+def test_inkling2_mini_h20_3e_sglang_config_and_costmodel(tmp_path: Path):
+    from kiln.agents.launcher import _validate_offline_model_paths
+    from kiln.costmodel.model import prune, search_space
+    from kiln.costmodel.probe import HardwareProfile
+    from kiln.engine.sglang_server import SGLangServerEngine, _sglang_cli_args
+
+    cfg = RunConfig.load("configs/inkling2_mini_h20_3e_sglang.yaml")
+
+    assert cfg.engine.kind == "sglang_server"
+    assert cfg.engine.model == "thinkingmachines/Inkling-2-Mini"
+    assert cfg.engine.tensor_parallel_size == 4
+    assert cfg.engine.max_model_len == 1048576
+    assert cfg.engine.env["NCCL_CUMEM_ENABLE"] == "1"
+    assert cfg.resolve_hw_profile() == Path("profiles/h20_3e_hw_profile.json")
+    assert cfg.tiers[0].gpus == [0, 1, 2, 3]
+    assert cfg.tiers[1].gpus == [4, 5, 6, 7]
+    assert cfg.tiers[0].share_engine is None
+    assert cfg.tiers[1].lazy_baseline is True
+    assert cfg.tiers[1].idle_auto_promote_from == "fast"
+    assert cfg.agents.num_agents == 5
+    for i in range(cfg.agents.num_agents):
+        assert cfg.agents.resolve_slot(i).argv
+
+    argv = _sglang_cli_args(cfg.engine.extra_args)
+    for flag, val in (
+        ("--ep-size", "4"),
+        ("--attention-backend", "fa4"),
+        ("--bf16-gemm-backend", "torch"),
+        ("--speculative-algorithm", "DSPARK"),
+        ("--speculative-num-draft-tokens", "8"),
+        ("--reasoning-parser", "inkling"),
+        ("--tool-call-parser", "inkling2"),
+    ):
+        idx = argv.index(flag)
+        assert argv[idx + 1] == val
+    assert "--enable-cache-report" in argv
+
+    eng = SGLangServerEngine(cfg.engine, cfg.tiers[0])
+    assert eng._spec_draft_gamma() == 7
+
+    errs = _validate_offline_model_paths(
+        cfg, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "empty_hf")}
+    )
+    assert any("thinkingmachines/Inkling-2-Mini" in e for e in errs)
+    (tmp_path / "ok_hf" / "models--thinkingmachines--Inkling-2-Mini").mkdir(parents=True)
+    assert _validate_offline_model_paths(
+        cfg, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "ok_hf")}
+    ) == []
+
+    assert MODELS["inkling-2-mini"] is MODELS["inkling2-mini"]
+    assert MODELS["inkling2_mini"] is MODELS["inkling2-mini"]
+    h20_chip = HardwareProfile.load("profiles/h20_3e_hw_profile.json").to_chip_spec()
+    m = MODELS["inkling2-mini"]
+    admissible = [c for c in search_space(m, 8) if not prune(m, c, h20_chip)]
+    assert {(c.attn_tp, c.attn_dp, c.moe_tp, c.moe_ep) for c in admissible} == {
+        (1, 1, 1, 1),
+        (2, 1, 1, 2),
+        (4, 1, 1, 4),
+        (8, 1, 1, 8),
+    }
+
+    rows = rank(
+        m,
+        h20_chip,
+        Workload(isl=113280, osl=1024, cache_hit=0.75, ttft_sla_s=5.0, decode_tps_sla=30),
+        max_chips=8,
+    )
+    assert {r["n"] for r in rows} == {2, 4, 8}
+
+

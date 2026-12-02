@@ -80,6 +80,8 @@ class ModelSpec:
     prefill_layer_frac: float = 1.0
     kv_bytes_per_tok: float | None = None
     dsv41_dspark: bool = False  # SGLang PD uses matching TP across roles and forbids DP attention.
+    no_dp: bool = False         # Runtime rejects DP attention (`dp_size != 1`), e.g. SGLang Inkling2.
+    moe_ep_only: bool = False   # NVFP4 routed experts require full input width (`moe_tp == 1`, `EP == TP`).
 
     @property
     def is_moe(self) -> bool:
@@ -156,6 +158,10 @@ def search_space(m: ModelSpec, max_chips: int) -> list[ParallelConfig]:
 
 def prune(m: ModelSpec, c: ParallelConfig, chip: ChipSpec) -> str | None:
     """Return a reason string if the config is inadmissible, else None."""
+    if m.no_dp and c.attn_dp != 1:
+        return "model does not support DP attention"
+    if m.is_moe and m.moe_ep_only and c.moe_tp != 1:
+        return "experts require EP without MoE TP"
     if m.heads % c.attn_tp:
         return "heads not divisible by attn TP"
     if c.attn_tp > m.kv_heads and c.attn_tp % m.kv_heads:
@@ -517,8 +523,20 @@ MODELS = {
         bytes_per_param=0.6, kv_bytes=1.0, mtp_accept=3.5,
         total_weight_bytes=816 * GB, kv_bytes_per_tok=32768.0,
     ),
+    # Thinking Machines Inkling-2-Mini: 26.4B MoE (3.4B active/visit, 128 NVFP4/MXFP8 routed experts top-8,
+    # no shared experts, ~20 GB loaded w/ bundled BF16 MTP draft), 24 physical layers w/ 3x looped core 6..17
+    # (= 48 layer visits: 40 SWA-1024 + 8 global 1M visits, ~32 KiB/tok global BF16 KV), DSpark block_size=8.
+    "inkling2-mini": ModelSpec(
+        "inkling2-mini", layers=48, hidden=2304, heads=24, kv_heads=8, head_dim=128,
+        vocab=201024, experts=128, top_k=8, expert_inter=1152, shared_experts=0,
+        bytes_per_param=0.6, kv_bytes=2.0, mtp_accept=3.6,
+        total_weight_bytes=20 * GB, kv_bytes_per_tok=32768.0,
+        no_dp=True, moe_ep_only=True,
+    ),
 }
 MODELS["deepseek4.1-flash"] = MODELS["deepseek-v4.1-flash"]
 MODELS["dsv41-flash"] = MODELS["deepseek-v4.1-flash"]
 MODELS["amazon-ergo"] = MODELS["ergo"]
 MODELS["argo"] = MODELS["ergo"]
+MODELS["inkling-2-mini"] = MODELS["inkling2-mini"]
+MODELS["inkling2_mini"] = MODELS["inkling2-mini"]

@@ -59,6 +59,7 @@ tiers:
     port: 31400
     max_requests: 16
     repeats: 3
+    warmup_decode_tokens: 2
     screen_repeats: 1
     screen_min_speedup: 1.0
     trace_kernels: true

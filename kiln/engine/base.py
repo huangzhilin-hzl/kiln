@@ -102,16 +102,22 @@ def split_warmup_steady_runs(runs: list[float]) -> dict[str, float]:
 
 
 def bucket_tps_for_requests(
-    requests: list[Request], decode_tps: float, prefill_tps: float
+    requests: list[Request],
+    decode_tps: float,
+    prefill_tps: float,
+    *,
+    spec_tokens_per_req: int = 1,
 ) -> dict[str, float]:
-    """Classify offline measurement into M-regime buckets (`decode_small`, `decode_mid`, `prefill_large`)."""
+    """Classify replay measurement into effective M-regime buckets (`decode_small`, `decode_mid`, `decode_verify_65_128`, `prefill_large`)."""
     out: dict[str, float] = {}
-    n_req = len(requests)
+    eff_tokens = len(requests) * max(1, int(spec_tokens_per_req))
     if decode_tps > 0:
-        if n_req <= 48:
+        if eff_tokens <= 48:
             out["decode_small"] = decode_tps
-        elif n_req <= 256:
+        elif eff_tokens <= 256:
             out["decode_mid"] = decode_tps
+        if 65 <= eff_tokens <= 128:
+            out["decode_verify_65_128"] = decode_tps
     if prefill_tps > 0:
         out["prefill_large"] = prefill_tps
     return out
@@ -196,12 +202,17 @@ def build_server_replay_extra(
     prefill_tps: float,
     itl_samples_ms: list[float],
     spec_metrics: dict[str, float] | None = None,
+    *,
+    spec_tokens_per_req: int = 1,
 ) -> dict:
     """Assemble standardized replay telemetry (`bucket_tps`, `output_tput`, ITL, spec acceptance)."""
     extra: dict = {}
-    buckets = bucket_tps_for_requests(requests, decode_tps, prefill_tps)
+    eff_spec = max(1, int(spec_tokens_per_req))
+    buckets = bucket_tps_for_requests(requests, decode_tps, prefill_tps, spec_tokens_per_req=eff_spec)
     if buckets:
         extra["bucket_tps"] = buckets
+    if requests:
+        extra["effective_batch_tokens"] = len(requests) * eff_spec
     if decode_tps > 0 and math.isfinite(decode_tps):
         extra["output_tput"] = decode_tps
     extra.update(replay_itl_metrics(itl_samples_ms))

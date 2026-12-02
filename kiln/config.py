@@ -110,6 +110,7 @@ class TierConfig(BaseModel):
     gpus: list[int] = Field(default_factory=list)
     max_requests: int | None = None  # cap offline traffic replay count (useful when keeping all layers)
     repeats: int = Field(default=3, ge=1)  # back-to-back measurements per job
+    warmup_decode_tokens: int = Field(default=0, ge=0)  # untimed decode tokens during post-reload warmup
     trace_kernels: bool = False      # CUPTI / torch.profiler kernel report
     # Extra LLM(...) kwargs for this tier only, merged over engine.extra_args.
     # e.g. fast tier: {speculative_config: null} -- truncated models break MTP/DSpark layers.

@@ -112,6 +112,65 @@ _FATAL_KEYWORDS = (
 )
 
 
+def sample_gpu_telemetry(
+    gpus: list[int],
+    *,
+    timeout_s: float = 1.5,
+    runner=subprocess.check_output,
+) -> dict | None:
+    """Best-effort SM clock & power draw snapshot for `gpus` via `nvidia-smi`."""
+    if not gpus:
+        return None
+    gpu_ids = ",".join(str(int(g)) for g in gpus)
+    try:
+        out = runner(
+            [
+                "nvidia-smi",
+                f"--id={gpu_ids}",
+                "--query-gpu=clocks.current.sm,clocks.max.sm,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=timeout_s,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+    cur_clks: list[float] = []
+    max_clks: list[float] = []
+    pwrs: list[float] = []
+    lims: list[float] = []
+    for raw_line in str(out).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            cur_clks.append(float(parts[0]))
+            max_clks.append(float(parts[1]))
+            pwrs.append(float(parts[2]))
+            lims.append(float(parts[3]))
+        except ValueError:
+            continue
+    if not cur_clks:
+        return None
+    avg_cur = sum(cur_clks) / len(cur_clks)
+    min_cur = min(cur_clks)
+    avg_max = sum(max_clks) / len(max_clks)
+    throttled = bool(avg_max > 0 and min_cur < 0.85 * avg_max)
+    return {
+        "gpus": [int(g) for g in gpus],
+        "sm_clock_mhz": round(avg_cur, 1),
+        "min_sm_clock_mhz": round(min_cur, 1),
+        "sm_max_clock_mhz": round(avg_max, 1),
+        "power_draw_w": round(sum(pwrs) / len(pwrs), 1),
+        "power_limit_w": round(sum(lims) / len(lims), 1),
+        "clock_throttled": throttled,
+    }
+
+
 def _run_with_timeout(fn, timeout_s: float, label: str):
     """Run `fn()` in a daemon thread and raise TimeoutError if it exceeds `timeout_s` (> 0)."""
     if not timeout_s or timeout_s <= 0:
@@ -213,11 +272,13 @@ class TierWorker:
     def __init__(self, run: RunConfig, tier: TierConfig, requests: list[Request], jobs_dir: Path,
                  local: bool = True, on_job_finished: Callable[[Job], None] | None = None,
                  screen_threshold_fn: Callable[[], float] | None = None,
-                 on_idle_check: Callable[[], None] | None = None):
+                 on_idle_check: Callable[[], None] | None = None,
+                 active_cotenant_fn: Callable[[], list[str]] | None = None):
         self.run, self.tier, self.jobs_dir, self.local = run, tier, jobs_dir, local
         self.on_job_finished = on_job_finished
         self.screen_threshold_fn = screen_threshold_fn
         self.on_idle_check = on_idle_check
+        self.active_cotenant_fn = active_cotenant_fn
         self.requests = requests[: tier.max_requests] if tier.max_requests else requests
         self.q: queue.Queue[Job | None] = queue.Queue()
         self.stop_requested = threading.Event()
@@ -780,7 +841,7 @@ class TierWorker:
             bt = dict(extra["bucket_tps"])
             if m1.decode_tps > 0 and decode_tps > 0:
                 ratio = decode_tps / float(m1.decode_tps)
-                for bkey in ("decode_small", "decode_mid"):
+                for bkey in ("decode_small", "decode_mid", "decode_verify_65_128"):
                     if isinstance(bt.get(bkey), (int, float)):
                         bt[bkey] = float(bt[bkey]) * ratio
             if prefill_tps > 0:
@@ -809,6 +870,26 @@ class TierWorker:
             trace_analysis=m2.trace_analysis if m2.trace_analysis is not None else m1.trace_analysis,
             extra=extra,
         )
+
+    def _steady_stage_speedup(self, m: MeasureResult) -> float | None:
+        if self.tier.agentx is not None or len(m.runs_decode_tps) < 2:
+            return None
+        ws = split_warmup_steady_runs(m.runs_decode_tps)
+        cand_steady = ws.get("steady_decode_tps")
+        base_steady = (
+            self.baseline_extra.get("steady_decode_tps")
+            or self.baseline_decode_tps
+            or self.baseline_tps
+        )
+        if (
+            isinstance(cand_steady, (int, float))
+            and isinstance(base_steady, (int, float))
+            and math.isfinite(cand_steady)
+            and math.isfinite(base_steady)
+            and base_steady > 0
+        ):
+            return float(cand_steady) / float(base_steady)
+        return None
 
     def _run_job(self, job: Job) -> None:
         eng, cc = self.engine, self.run.correctness
@@ -867,6 +948,7 @@ class TierWorker:
                 job.status, job.error = "incorrect", extra_err
                 return
             screening_meta: dict | None = None
+            pre_cotenants = list(self.active_cotenant_fn()) if self.active_cotenant_fn else []
             try:
                 if (
                     self.tier.agentx is None
@@ -886,8 +968,10 @@ class TierWorker:
                         )
                         return
                     s1_speedup = s1_score / self.baseline_tps
+                    steady_s1 = self._steady_stage_speedup(m1)
+                    gate_speedup = max(s1_speedup, steady_s1) if steady_s1 is not None else s1_speedup
                     threshold = self._effective_screen_threshold(threshold_override)
-                    promoted = bool(job.force_trace or s1_speedup >= threshold)
+                    promoted = bool(job.force_trace or gate_speedup >= threshold)
                     want_trace = bool(
                         job.force_trace
                         or (self.tier.trace_kernels and self.tier.trace_policy != "never" and promoted)
@@ -912,6 +996,8 @@ class TierWorker:
                         "traced": want_trace if promoted else False,
                         "forced_trace": bool(job.force_trace),
                     }
+                    if steady_s1 is not None:
+                        screening_meta["steady_stage1_speedup"] = round(steady_s1, 4)
                 elif (
                     self.tier.agentx is None
                     and self.tier.trace_kernels
@@ -931,8 +1017,10 @@ class TierWorker:
                         )
                         return
                     s1_speedup = s1_score / self.baseline_tps
+                    steady_s1 = self._steady_stage_speedup(m1)
+                    gate_speedup = max(s1_speedup, steady_s1) if steady_s1 is not None else s1_speedup
                     threshold = self._effective_screen_threshold(threshold_override)
-                    promoted = s1_speedup >= threshold
+                    promoted = gate_speedup >= threshold
                     if promoted:
                         m2 = _run_with_timeout(
                             lambda: eng.measure_more(self.requests, 0, trace=True),
@@ -952,6 +1040,8 @@ class TierWorker:
                         "traced": promoted,
                         "forced_trace": False,
                     }
+                    if steady_s1 is not None:
+                        screening_meta["steady_stage1_speedup"] = round(steady_s1, 4)
                 else:
                     want_trace = bool(
                         job.force_trace or (self.tier.trace_kernels and self.tier.trace_policy != "never")
@@ -964,6 +1054,9 @@ class TierWorker:
             except InvalidBenchmark as exc:
                 job.status, job.error, job.extra = "invalid", str(exc), {**base_job_extra, **(exc.extra or {})}
                 return
+            post_cotenants = list(self.active_cotenant_fn()) if self.active_cotenant_fn else []
+            cotenants = sorted(set(pre_cotenants) | set(post_cotenants))
+            gpu_tel = sample_gpu_telemetry(self.tier.gpus) if self.tier.gpus else None
             cand_score = self._primary_score(m)
             if not math.isfinite(cand_score) or cand_score <= 0:
                 job.status, job.error = (
@@ -974,6 +1067,12 @@ class TierWorker:
             extra = {**base_job_extra, **(m.extra or {})}
             extra.setdefault("phase", self.tier.phase)
             extra.setdefault("score_metric", self.score_metric_name)
+            if cotenants:
+                extra["cotenant_running_tiers"] = cotenants
+            if gpu_tel is not None:
+                extra["gpu_telemetry"] = gpu_tel
+                if gpu_tel.get("clock_throttled"):
+                    extra["clock_throttled"] = True
             if m.ttft_s and m.ttft_s > 0:
                 extra.setdefault("ttft_s", round(float(m.ttft_s), 6))
             if screening_meta is not None:
@@ -1003,7 +1102,7 @@ class TierWorker:
                     base_b = self.baseline_bucket_tps.get(bkey)
                     if base_b is None and bkey == "prefill_large":
                         base_b = self.baseline_prefill_tps
-                    elif base_b is None and bkey in ("decode_small", "decode_mid"):
+                    elif base_b is None and bkey in ("decode_small", "decode_mid", "decode_verify_65_128"):
                         base_b = self.baseline_decode_tps or self.baseline_tps
                     if base_b and base_b > 0:
                         bucket_speedups[str(bkey)] = round(float(bval) / float(base_b), 4)
@@ -1143,6 +1242,7 @@ class JobManager:
                 on_job_finished=self._on_job_finished,
                 screen_threshold_fn=(lambda name=t.name: self._screen_threshold(name)),
                 on_idle_check=(lambda name=t.name: self.maybe_auto_promote_idle_tier(name)),
+                active_cotenant_fn=(lambda name=t.name: self._active_cotenant_tiers(name)),
             )
             for t in run.tiers
         }
@@ -1213,6 +1313,10 @@ class JobManager:
     def _screen_threshold(self, tier: str) -> float:
         with self.lock:
             return self._screen_threshold_locked(tier)
+
+    def _active_cotenant_tiers(self, tier: str) -> list[str]:
+        with self.lock:
+            return sorted({j.tier for j in self.jobs.values() if j.tier != tier and j.status == "running"})
 
     def submit(
         self,
@@ -1861,6 +1965,7 @@ class JobManager:
         "ttft_p50_ms",
         "decode_small",
         "decode_mid",
+        "decode_verify_65_128",
         "prefill_large",
         "output_tput",
         "active_decode_tps",
@@ -1892,7 +1997,7 @@ class JobManager:
             return j.decode_tps
         if key == "prefill_tps":
             return j.prefill_tps
-        if key in ("decode_small", "decode_mid", "prefill_large"):
+        if key in ("decode_small", "decode_mid", "decode_verify_65_128", "prefill_large"):
             bs = j.extra.get("bucket_speedups") if isinstance(j.extra, dict) else None
             if isinstance(bs, dict) and isinstance(bs.get(key), (int, float)):
                 return float(bs[key])
@@ -2190,7 +2295,8 @@ class JobManager:
         k = max(1, int(k))
         regime_labels = {
             "decode_small": "M<=48",
-            "decode_mid": "M=65..256",
+            "decode_mid": "M=49..256",
+            "decode_verify_65_128": "M=65..128",
             "prefill_large": "M>512",
         }
         with self.lock:

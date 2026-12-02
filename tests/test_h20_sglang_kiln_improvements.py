@@ -562,3 +562,98 @@ def test_sglang_extra_correctness_probe_catches_t1_crash_and_sampled_spec_collap
         assert ok_nan is False and "non-finite" in err_nan.lower()
     finally:
         eng.http.close()
+
+
+# --------------------------------------------------------------------------- Commit 4: Steady-speedup screening, M=65..128 verify bucket & GPU/co-tenant telemetry
+def test_steady_speedup_screening_promotes_despite_cold_repeat1_dip(tmp_path: Path):
+    from kiln.bench.traffic import Request
+    from kiln.engine.base import Engine, MeasureResult
+    from kiln.server.jobs import Job, TierWorker
+
+    class _ColdDipEngine(Engine):
+        def __init__(self):
+            self.traced = False
+
+        def start(self): pass
+        def hot_reload(self, p): pass
+        def teardown_candidate(self): pass
+        def shutdown(self): pass
+        def greedy_outputs(self, prompts, max_new_tokens):
+            return [[1] * max_new_tokens for _ in prompts]
+
+        def measure(self, requests, repeats, trace):
+            # Baseline is steady 1000; candidate has cold repeat-1 JIT dip (820) then steady 1080, 1080.
+            if getattr(self, "_is_cand", False):
+                runs = [820.0, 1080.0, 1080.0][:repeats]
+            else:
+                runs = [1000.0] * repeats
+                self._is_cand = True
+            return MeasureResult(decode_tps=sum(runs) / len(runs), prefill_tps=5000.0, ttft_s=0.1, runs_decode_tps=runs)
+
+        def measure_more(self, requests, repeats, trace):
+            self.traced = self.traced or trace
+            return MeasureResult(decode_tps=1080.0, prefill_tps=0.0, ttft_s=0.0, runs_decode_tps=[], kernel_report="traced")
+
+    tier = TierConfig(name="fast", repeats=3, trace_kernels=True, trace_policy="on_improve", screen_min_speedup=1.02)
+    run = RunConfig(name="steady-screen-test", tiers=[tier], workdir=str(tmp_path))
+    reqs = [Request([1, 2, 3], 4)]
+    worker = TierWorker(run, tier, reqs, tmp_path / "jobs", local=False, active_cotenant_fn=lambda: ["slow"])
+    eng = _ColdDipEngine()
+    worker.engine = eng
+    worker._measure_baseline()
+
+    cpath = tmp_path / "cand.py"
+    cpath.write_text("def make_forward(m): return m.forward\n", encoding="utf-8")
+    job = Job(id="j1", agent="a1", tier="fast", note="cold-jit", candidate_path=str(cpath))
+    worker._run_job(job)
+
+    assert job.status == "done"
+    # Mean speedup is (820+1080+1080)/3 / 1000 = 0.9933 < 1.02, yet steady speedup is 1.08 >= 1.02 -> promoted & traced!
+    assert job.extra["screening"]["promoted"] is True
+    assert job.extra["screening"]["steady_stage1_speedup"] == pytest.approx(1.08, abs=1e-3)
+    assert eng.traced is True
+    assert job.extra["cotenant_running_tiers"] == ["slow"]
+
+
+def test_decode_verify_65_128_bucket_and_gpu_telemetry(tmp_path: Path):
+    from kiln.bench.traffic import Request
+    from kiln.engine.base import build_server_replay_extra
+    from kiln.server.jobs import JobManager, sample_gpu_telemetry
+
+    # 16 requests x DSpark K=8 -> effective_batch_tokens = 128 -> decode_mid + decode_verify_65_128
+    reqs = [Request([1, 2, 3, 4], 16) for _ in range(16)]
+    extra = build_server_replay_extra(reqs, decode_tps=640.0, prefill_tps=70000.0, itl_samples_ms=[34.0], spec_tokens_per_req=8)
+    assert extra["effective_batch_tokens"] == 128
+    assert "decode_small" not in extra["bucket_tps"]
+    assert extra["bucket_tps"]["decode_mid"] == pytest.approx(640.0)
+    assert extra["bucket_tps"]["decode_verify_65_128"] == pytest.approx(640.0)
+
+    # Archive & leaderboard expose decode_verify_65_128 sorting
+    traffic = tmp_path / "traffic.jsonl"
+    synth_traffic(str(traffic), n=2, isl=16, osl=8)
+    run = RunConfig(name="verify-bucket-lb", engine=EngineConfig(kind="mock"), tiers=[TierConfig(name="fast", repeats=1)], traffic_file=str(traffic), workdir=str(tmp_path / "runs"))
+    mgr = JobManager(run, [], local_tiers=set())
+    j1 = mgr.submit("a1", "fast", "def make_forward(m): return m.forward\n")
+    j2 = mgr.submit("a2", "fast", "def f(): return 1\ndef make_forward(m): return m.forward\n")
+    j1.status, j1.speedup, j1.extra = "done", 1.10, {"bucket_speedups": {"decode_verify_65_128": 1.02}}
+    j2.status, j2.speedup, j2.extra = "done", 1.05, {"bucket_speedups": {"decode_verify_65_128": 1.18}}
+    lb = mgr.leaderboard("fast", sort_by="decode_verify_65_128")
+    assert lb[0]["id"] == j2.id
+    arch = mgr.archive("fast")
+    assert "decode_verify_65_128" in arch["regimes"]
+    assert arch["regimes"]["decode_verify_65_128"]["top"][0]["id"] == j2.id
+
+    # GPU clock/power telemetry flags thermal/power throttling cleanly
+    tel_throttled = sample_gpu_telemetry(
+        [0, 1, 2, 3],
+        runner=lambda *a, **kw: "1500, 1980, 480.0, 500.0\n1520, 1980, 485.0, 500.0\n",
+    )
+    assert tel_throttled is not None
+    assert tel_throttled["clock_throttled"] is True
+    assert tel_throttled["min_sm_clock_mhz"] == pytest.approx(1500.0)
+
+    tel_ok = sample_gpu_telemetry(
+        [0, 1],
+        runner=lambda *a, **kw: "1920, 1980, 320.0, 500.0\n1950, 1980, 315.0, 500.0\n",
+    )
+    assert tel_ok is not None and tel_ok["clock_throttled"] is False

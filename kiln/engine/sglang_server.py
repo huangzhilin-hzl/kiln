@@ -426,7 +426,8 @@ class SGLangServerEngine(Engine):
                 )
 
             if not skip_prefill:
-                list(pool.map(lambda r: self._generate_one(r.prompt_ids, 1), requests))
+                warm_toks = 1 + int(getattr(self.tier, "warmup_decode_tokens", 0) or 0)
+                list(pool.map(lambda r: self._generate_one(r.prompt_ids, warm_toks), requests))
                 if self.assessment_phase != "decode":
                     self._reset_cache()
                     prefill_s, ttft_s = time_http_prefill(pool, requests, self._generate_one)
@@ -447,7 +448,11 @@ class SGLangServerEngine(Engine):
             report, trace_analysis = self._kernel_report(pool, requests) if trace else (None, None)
         decode_tps = sum(decode_runs) / len(decode_runs) if decode_runs else 0.0
         spec_metrics = self._aggregate_spec_metrics(decode_stats) if repeats > 0 else {}
-        extra = build_server_replay_extra(requests, decode_tps, prefill_tps, itl_samples, spec_metrics)
+        gamma = self._spec_draft_gamma()
+        spec_toks = (gamma + 1) if gamma else 1
+        extra = build_server_replay_extra(
+            requests, decode_tps, prefill_tps, itl_samples, spec_metrics, spec_tokens_per_req=spec_toks
+        )
         return MeasureResult(
             decode_tps=decode_tps,
             prefill_tps=prefill_tps,

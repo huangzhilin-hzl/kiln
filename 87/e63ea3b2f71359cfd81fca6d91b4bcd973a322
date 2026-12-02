@@ -1,0 +1,30 @@
+kiln/server/jobs.py
+  s_d618e6163e8fff::t_c6978b0c4629e7 275-276,281
+  s_d618e6163e8fff::t_a4039355d9144c 115-173,844,874-893,951,971-972,974,999-1000,1020-1021,1023,1043-1044,1057-1059,1070-1075,1105,1245,1317-1320,1968,2000,2298-2299
+configs/inkling2_mini_h20_3e_sglang.yaml
+  s_d618e6163e8fff::t_aab8eb297d7b7d 62
+kiln/config.py
+  s_d618e6163e8fff::t_e6cead64577d7d 113
+kiln/engine/base.py
+  s_d618e6163e8fff::t_e142181774a3d3 105-109,111,113,115,117,119-120,205-206,210-211,214-215
+kiln/engine/sglang_server.py
+  s_d618e6163e8fff::t_ffe07462cdb178 429-430,451-455
+tests/test_h20_sglang_kiln_improvements.py
+  s_d618e6163e8fff::t_dae753a127bd91 565-659
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "87e63ea3b2f71359cfd81fca6d91b4bcd973a322",
+  "prompts": {},
+  "sessions": {
+    "s_d618e6163e8fff": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23630-4d40-7b53-bc6c-5c4764a1a0e2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

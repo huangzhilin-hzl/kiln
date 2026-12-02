@@ -1,0 +1,24 @@
+kiln/config.py
+  h_7339bf36ecd0bc 198-199
+kiln/engine/base.py
+  h_7339bf36ecd0bc 282-292
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 26,552-653
+kiln/patches.py
+  h_7339bf36ecd0bc 558-717,1050-1053
+kiln/server/jobs.py
+  h_7339bf36ecd0bc 190-204,245,346-353,853-868,1508-1519
+tests/test_h20_sglang_kiln_improvements.py
+  h_7339bf36ecd0bc 410-564
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1d119a6c282bd504440669180066789c69e83b4f",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

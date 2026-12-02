@@ -39,6 +39,8 @@ class VLLMOfflineEngine(Engine):
             self._start()
 
     def _start(self) -> None:
+        for k, v in {**self.cfg.env, **self.tier.env}.items():
+            os.environ[str(k)] = str(v)
         if self.tier.gpus:
             os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, self.tier.gpus))
         os.environ.update(ensure_extension_cache_env(os.environ))

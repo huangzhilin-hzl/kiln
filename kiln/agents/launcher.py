@@ -304,11 +304,27 @@ def _validate_offline_model_paths(
         src_env.get("HF_HUB_CACHE")
         or (Path(src_env["HF_HOME"]).expanduser() / "hub" if src_env.get("HF_HOME") else Path.home() / ".cache" / "huggingface" / "hub")
     )
+    targets: list[tuple[str, str | None]] = [
+        ("engine.model", run.engine.model),
+        ("engine.tokenizer", run.engine.tokenizer),
+    ]
+    spec_cfg = run.engine.extra_args.get("speculative_config")
+    if isinstance(spec_cfg, dict) and spec_cfg.get("model"):
+        targets.append(("engine.extra_args.speculative_config.model", str(spec_cfg["model"])))
+    for tier in run.tiers:
+        t_spec = tier.engine_overrides.get("speculative_config")
+        if isinstance(t_spec, dict) and t_spec.get("model"):
+            targets.append((f"tiers.{tier.name}.engine_overrides.speculative_config.model", str(t_spec["model"])))
+
     errors: list[str] = []
-    for field_name, raw_val in (("engine.model", run.engine.model), ("engine.tokenizer", run.engine.tokenizer)):
+    seen_vals: set[str] = set()
+    for field_name, raw_val in targets:
         if not raw_val or not str(raw_val).strip():
             continue
         val = str(raw_val).strip()
+        if val in seen_vals:
+            continue
+        seen_vals.add(val)
         expanded = Path(val).expanduser()
         if _looks_like_local_path(val):
             if not expanded.exists():

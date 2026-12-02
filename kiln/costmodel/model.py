@@ -508,6 +508,17 @@ MODELS = {
         bytes_per_param=0.7, kv_bytes=0.5, mtp_accept=3.2,
         total_weight_bytes=510 * GB, prefill_layer_frac=0.5, kv_bytes_per_tok=890.0, dsv41_dspark=True,
     ),
+    # Amazon Ergo: 1.1T MoE (55B active, 256 non-gated ReLU^2 MXFP4 routed experts + 1 BF16 shared,
+    # ~816 GB loaded across 8 GPUs), 64 layers (48 SWA-512 + 16 global 1M NoPE, GQA 64Q/8KV),
+    # selective FP8 KV on 16 global layers (~32 KiB/tok), DSpark K=8 draft (`Amazon-FMR/Ergo-dspark`).
+    "ergo": ModelSpec(
+        "ergo", layers=64, hidden=8192, heads=64, kv_heads=8, head_dim=128,
+        vocab=262144, experts=256, top_k=8, expert_inter=4096, shared_experts=1,
+        bytes_per_param=0.6, kv_bytes=1.0, mtp_accept=3.5,
+        total_weight_bytes=816 * GB, kv_bytes_per_tok=32768.0,
+    ),
 }
 MODELS["deepseek4.1-flash"] = MODELS["deepseek-v4.1-flash"]
 MODELS["dsv41-flash"] = MODELS["deepseek-v4.1-flash"]
+MODELS["amazon-ergo"] = MODELS["ergo"]
+MODELS["argo"] = MODELS["ergo"]

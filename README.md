@@ -61,6 +61,8 @@ Keep `.venv-agentx/bin` on `PATH` (or set `agentx.binary` in the slow tier confi
 | `configs/dsv41_flash_h20_1node_tp4.yaml` | 1×8 H20-3e, concurrent TP4+TP4 w/ Engram CPU offload (≥400 GB free RAM) |
 | `configs/dsv41_flash_h20.yaml` | 2×8 H20-3e, parallel TP8 `fast` (Node 0) + TP8 `slow` (Node 1) |
 | `configs/dsv41_flash_h20_sglang_pd.yaml` | SGLang PD disaggregation (`fast_prefill` + `fast_decode` + `1P1D` Mooncake + `sglang_router`) |
+| `configs/ergo_b300.yaml` | 1×8 B300 (or 2×8), Amazon Ergo (`Amazon-FMR/Ergo`) TP8+EP8 `deep_gemm_mega_moe` + selective FP8 KV + DSpark K=8 |
+| `configs/ergo_h20_3e.yaml` | 1×8 H20-3e (or 2×8), Amazon Ergo (`Amazon-FMR/Ergo` MXFP4) TP8+EP8 `marlin` + BF16 KV + DSpark K=8 |
 
 Both engines share the AgentX workload (`semianalysisai/cc-traces-weka-062126`, seed 42): `fast` replays offline requests exported with `kiln agentx-export`, while `slow` runs live `agentx profile` against `vllm_server` or `sglang_server`.
 

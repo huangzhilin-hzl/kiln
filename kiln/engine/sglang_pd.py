@@ -249,7 +249,7 @@ def build_pd_node_launch_spec(
         devs = ",".join(map(str, node.gpus))
         full_env["CUDA_VISIBLE_DEVICES"] = devs
         overrides["CUDA_VISIBLE_DEVICES"] = devs
-    for k, v in node.env.items():
+    for k, v in {**run.engine.env, **tier.env, **node.env}.items():
         full_env[str(k)] = str(v)
         overrides[str(k)] = str(v)
     return cmd, full_env, overrides
@@ -379,7 +379,7 @@ class SGLangPDServerEngine(Engine):
             env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, node.gpus))
         if self._trace_dir:
             env["SGLANG_TORCH_PROFILER_DIR"] = self._trace_dir
-        for k, v in node.env.items():
+        for k, v in {**self.cfg.env, **self.tier.env, **node.env}.items():
             env[str(k)] = str(v)
 
         cmd = [sys.executable, "-m", "sglang.launch_server", *_sglang_cli_args(args)]

@@ -1,0 +1,114 @@
+# Amazon Ergo (1.1T / 55B active MoE, 256 non-gated ReLU² MXFP4 routed experts + 1 BF16 shared,
+# per-expert output RMSNorm, 3:1 SWA-512 / global 1M NoPE, DSpark K=8 draft `Amazon-FMR/Ergo-dspark`)
+# on 8x NVIDIA H20-3e GPUs (SM90, 141 GiB / 150.1 GB HBM3e/GPU = 1,201 GB/node), adapted from the
+# vLLM Hopper recipe (`h200_dep2_tp4`) for H20-3e and single-endpoint Kiln hot-reload.
+#
+# Runtime image: `vllm/vllm-openai:amazon-fmr-ergo` (x86_64 for H20-3e / Hopper SM90).
+# Reference: https://recipes.vllm.ai/Amazon-FMR/Ergo
+#
+# Hopper SM90 / H20-3e notes:
+#   - Must use the default MXFP4 checkpoint `Amazon-FMR/Ergo` (~816 GB loaded; min 980 GB VRAM).
+#     `Amazon-FMR/Ergo-mxfp8` (min 1,627 GB VRAM) does not fit on one 8x H20-3e node.
+#   - `moe_backend: marlin` + `all2all_backend: allgather_reducescatter` run MXFP4 experts on SM90
+#     via Marlin W4A16 with fused Triton MXFP8 activation emulation (`deep_gemm_mega_moe` and
+#     `use_trtllm_attention` are Blackwell SM100/SM103 only). KV cache stays BF16 (FlashInfer XQA).
+#   - Uses `TP8, EP8` (`data_parallel_size: 1`) instead of external-LB `DP2xTP4`: H20-3e has 148 TFLOP/s
+#     BF16 per GPU (6.7x lower than H200), so TP8 pools all 8 GPUs for long-context AgentX prefill TTFT,
+#     shards dense attention + 262K FP32 embeddings 8 ways (~48 GB/GPU free for KV), and keeps a single
+#     `vllm serve` endpoint compatible with Kiln `/collective_rpc` hot-reload without external `vllm-router`.
+#   - Keep `VLLM_ALLREDUCE_USE_SYMM_MEM: "0"` (avoids two-stream PyTorch symm-mem all-reduce deadlock)
+#     and do NOT set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (crashes custom all-reduce IPC on SM90).
+#
+# Single-node mode (default, 1x8 H20-3e):
+#   kiln serve -c configs/ergo_h20_3e.yaml
+# Two-node parallel mode (2x8 H20-3e):
+#   Remove `share_engine: slow` from `fast`, set `server_url: http://0.0.0.0:18765`, and run:
+#     Node 0: kiln serve  -c configs/ergo_h20_3e.yaml --tiers fast --host 0.0.0.0
+#     Node 1: kiln worker -c configs/ergo_h20_3e.yaml --tier  slow --server http://<NODE0_IP>:18765
+#
+# For offline/air-gapped clusters, replace `engine.model` and `speculative_config.model`
+# with local paths (e.g. `/home/models/Ergo` and `/home/models/Ergo-dspark`).
+name: ergo-h20-3e-agentx
+engine:
+  kind: vllm_server
+  model: Amazon-FMR/Ergo
+  tensor_parallel_size: 8
+  max_model_len: 1048576
+  env:
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+    NCCL_CUMEM_ENABLE: "1"
+    VLLM_ALLREDUCE_USE_SYMM_MEM: "0"
+  extra_args:
+    data_parallel_size: 1
+    enable_expert_parallel: true
+    moe_backend: marlin
+    all2all_backend: allgather_reducescatter
+    attention_backend: FLASHINFER
+    enable_batch_sharded_sampling: true
+    enable_prefix_caching: true
+    async_scheduling: true
+    max_num_seqs: 32
+    max_num_batched_tokens: 4096
+    override_generation_config:
+      max_new_tokens: 131072
+    enable_auto_tool_choice: true
+    tool_call_parser: ergo
+    tool_strict_level: function
+    reasoning_parser: ergo
+    speculative_config:
+      method: dspark
+      model: Amazon-FMR/Ergo-dspark
+      num_speculative_tokens: 8
+      attention_backend: FLASH_ATTN
+      draft_sample_method: probabilistic
+      rejection_sample_method: block
+    draft_kv_pool: true
+tiers:
+  - name: fast
+    engine_kind: vllm_server
+    share_engine: slow         # shares slow's TP8+EP8 `vllm serve` on 1x8 H20-3e; remove for 2-node mode
+    gpus: []                   # leave empty under sched/k8s, or set [0, 1, 2, 3, 4, 5, 6, 7]
+    port: 18200
+    max_requests: 16
+    repeats: 3
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 1200
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: vllm_server
+    gpus: []                   # leave empty under sched/k8s, or set [0, 1, 2, 3, 4, 5, 6, 7]
+    port: 18200
+    repeats: 1
+    trace_kernels: true        # enables --profiler-config on shared `vllm serve` (idle during AgentX, used by fast)
+    lazy_baseline: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    agentx:
+      concurrency: 8
+      public_dataset: semianalysis_cc_traces_weka_062126
+      random_seed: 42
+      benchmark_duration_s: 900
+      unsafe_override: false
+traffic_file: traffic/agentx_ergo.jsonl   # kiln agentx-export --out traffic/agentx_ergo.jsonl --tokenizer Amazon-FMR/Ergo --max-context 262144
+correctness:
+  min_token_match: 0.85
+  num_prompts: 16
+  max_new_tokens: 8
+hw_profile: profiles/h20_3e_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

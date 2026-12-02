@@ -1,0 +1,116 @@
+# Amazon Ergo (1.1T / 55B active MoE, 256 non-gated ReLU² MXFP4 routed experts + 1 BF16 shared,
+# per-expert output RMSNorm, 3:1 SWA-512 / global 1M NoPE, DSpark K=8 draft `Amazon-FMR/Ergo-dspark`)
+# on 8x NVIDIA B300 SXM6 AC GPUs (SM103, 287.4 GB HBM3e/GPU = 2,299 GB/node), vLLM Day-0 recipe (`b300_tp8`).
+#
+# Runtime image: `vllm/vllm-openai:amazon-fmr-ergo` (x86_64 for B300).
+# Reference: https://recipes.vllm.ai/Amazon-FMR/Ergo
+#
+# Single-node mode (default, 1x8 B300):
+#   One persistent TP8+EP8 `vllm serve` engine shared by `fast` + `slow` tiers:
+#     kiln serve -c configs/ergo_b300.yaml
+#   - `fast` (`share_engine: slow`): replays 16 pre-tokenized AgentX requests + CUPTI/torch profiler on improvements.
+#   - `slow`: runs the official 900s AgentX harness against the same TP8+EP8 server (lazy baseline + idle auto-promote).
+#
+# Two-node parallel mode (2x8 B300):
+#   Remove `share_engine: slow` from `fast`, set `server_url: http://0.0.0.0:18765`, and run:
+#     Node 0: kiln serve  -c configs/ergo_b300.yaml --tiers fast --host 0.0.0.0
+#     Node 1: kiln worker -c configs/ergo_b300.yaml --tier  slow --server http://<NODE0_IP>:18765
+#
+# Checkpoints:
+#   - Default `Amazon-FMR/Ergo` (MXFP4 routed experts, ~816 GB loaded; min 980 GB VRAM).
+#   - `Amazon-FMR/Ergo-mxfp8` (~1.36 TB loaded; min 1,627 GB VRAM) also fits on 8x B300.
+#   - For offline/air-gapped clusters, replace `engine.model` and `speculative_config.model`
+#     with local paths (e.g. `/data/models/Ergo` and `/data/models/Ergo-dspark`).
+#   - Leave `gpu_memory_utilization` unset per the vLLM B300 runbook so KV cache claims free memory after warmup.
+name: ergo-b300-agentx
+engine:
+  kind: vllm_server
+  model: Amazon-FMR/Ergo
+  tensor_parallel_size: 8
+  max_model_len: 1048576
+  env:
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+    VLLM_ERGO_SP_FUSED_ALL_GATHER_MIN_ROWS: "2048"
+    VLLM_ENABLE_GEMM_RS: "1"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  extra_args:
+    data_parallel_size: 1
+    enable_expert_parallel: true
+    moe_backend: deep_gemm_mega_moe
+    attention_backend: FLASHINFER
+    kv_cache_dtype: fp8
+    kv_cache_dtype_skip_layers:
+      - sliding_window
+    attention_config:
+      disable_flashinfer_q_quantization: true
+      use_trtllm_attention: true
+      flashinfer_balanced_decode: true
+      flash_attn_balanced_decode: true
+    enable_batch_sharded_sampling: true
+    enable_prefix_caching: true
+    async_scheduling: true
+    max_num_seqs: 64
+    max_num_batched_tokens: 8192
+    override_generation_config:
+      max_new_tokens: 131072
+    enable_auto_tool_choice: true
+    tool_call_parser: ergo
+    tool_strict_level: function
+    reasoning_parser: ergo
+    speculative_config:
+      method: dspark
+      model: Amazon-FMR/Ergo-dspark
+      num_speculative_tokens: 8
+      attention_backend: FLASH_ATTN
+      draft_sample_method: probabilistic
+      rejection_sample_method: block
+    draft_kv_pool: true
+tiers:
+  - name: fast
+    engine_kind: vllm_server
+    share_engine: slow         # shares slow's TP8+EP8 `vllm serve` on 1x8 B300; remove for 2-node mode
+    gpus: []                   # leave empty under sched/k8s, or set [0, 1, 2, 3, 4, 5, 6, 7]
+    port: 18200
+    max_requests: 16
+    repeats: 3
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 1200
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: vllm_server
+    gpus: []                   # leave empty under sched/k8s, or set [0, 1, 2, 3, 4, 5, 6, 7]
+    port: 18200
+    repeats: 1
+    trace_kernels: true        # enables --profiler-config on shared `vllm serve` (idle during AgentX, used by fast)
+    lazy_baseline: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    agentx:
+      concurrency: 16
+      public_dataset: semianalysis_cc_traces_weka_062126
+      random_seed: 42
+      benchmark_duration_s: 900
+      unsafe_override: false
+traffic_file: traffic/agentx_ergo.jsonl   # kiln agentx-export --out traffic/agentx_ergo.jsonl --tokenizer Amazon-FMR/Ergo --max-context 262144
+correctness:
+  min_token_match: 0.85
+  num_prompts: 16
+  max_new_tokens: 8
+hw_profile: profiles/b300_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

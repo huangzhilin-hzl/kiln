@@ -114,6 +114,7 @@ class TierConfig(BaseModel):
     # Extra LLM(...) kwargs for this tier only, merged over engine.extra_args.
     # e.g. fast tier: {speculative_config: null} -- truncated models break MTP/DSpark layers.
     engine_overrides: dict = Field(default_factory=dict)
+    env: dict[str, str] = Field(default_factory=dict)
     # Per-tier engine kind (defaults to engine.kind): "vllm_offline", "vllm_server", "sglang_offline", "sglang_server", or "sglang_pd_server".
     engine_kind: EngineKind | None = None
     share_engine: str | None = None              # reuse another local tier's engine (single-node mode)
@@ -185,6 +186,7 @@ class EngineConfig(BaseModel):
     tensor_parallel_size: int = 1
     max_model_len: int = 8192
     extra_args: dict = Field(default_factory=dict)
+    env: dict[str, str] = Field(default_factory=dict)
 
 
 class CorrectnessConfig(BaseModel):

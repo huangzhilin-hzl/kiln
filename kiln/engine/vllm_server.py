@@ -56,8 +56,11 @@ def _cli_args(d: dict) -> list[str]:
             out.append(flag)
         elif v is False:
             out.append("--no-" + flag[2:])
-        elif isinstance(v, (dict, list)):
+        elif isinstance(v, dict):
             out += [flag, json.dumps(v)]
+        elif isinstance(v, (list, tuple)):
+            if v:
+                out += [flag, *(json.dumps(x) if isinstance(x, dict) else str(x) for x in v)]
         else:
             out += [flag, str(v)]
     return out
@@ -98,8 +101,10 @@ class VLLMServerEngine(Engine):
         path_env = f"{venv_bin}{os.pathsep}{os.environ.get('PATH', '')}"
         vllm_bin = shutil.which("vllm", path=path_env) or "vllm"
         cmd = [vllm_bin, "serve", self.cfg.model, *_cli_args(args)]
+        merged_env = {str(k): str(v) for k, v in {**self.cfg.env, **self.tier.env}.items()}
         env = ensure_extension_cache_env({
             **os.environ,
+            **merged_env,
             "PATH": path_env,
             "VLLM_SERVER_DEV_MODE": "1",
             "VLLM_DISABLE_COMPILE_CACHE": "1",
@@ -327,7 +332,8 @@ class VLLMServerEngine(Engine):
         if self.agentx is None:
             return self.measure_requests(requests, repeats, trace)
         tp = int(self.tier.engine_overrides.get("tensor_parallel_size", self.cfg.tensor_parallel_size))
-        n_gpus = len(self.tier.gpus) or tp
+        dp = int(self.tier.engine_overrides.get("data_parallel_size", self.cfg.extra_args.get("data_parallel_size", 1)))
+        n_gpus = len(self.tier.gpus) or (tp * max(dp, 1))
         artifact_root = Path("runs") / "agentx"
         artifact_root.mkdir(parents=True, exist_ok=True)
         runs: list[float] = []

@@ -296,3 +296,133 @@ def test_engine_factory_vllm_offline_and_server():
     assert isinstance(make_engine(EngineConfig(kind="vllm"), tier), VLLMOfflineEngine)
     assert isinstance(make_engine(EngineConfig(kind="vllm_server"), tier), VLLMServerEngine)
 
+
+def test_ergo_b300_and_h20_3e_configs_and_costmodel(tmp_path: Path):
+    import json
+    from kiln.agents.launcher import _validate_offline_model_paths
+    from kiln.costmodel.probe import HardwareProfile
+    from kiln.engine.vllm_server import _cli_args
+
+    b300 = RunConfig.load("configs/ergo_b300.yaml")
+    h20 = RunConfig.load("configs/ergo_h20_3e.yaml")
+
+    assert b300.engine.kind == "vllm_server"
+    assert b300.engine.model == "Amazon-FMR/Ergo"
+    assert b300.engine.tensor_parallel_size == 8
+    assert b300.engine.max_model_len == 1048576
+    assert b300.resolve_hw_profile() == Path("profiles/b300_hw_profile.json")
+    assert b300.engine.env["VLLM_USE_RUST_FRONTEND"] == "1"
+    assert b300.engine.env["VLLM_ENABLE_GEMM_RS"] == "1"
+    assert b300.engine.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert "gpu_memory_utilization" not in b300.engine.extra_args
+    assert b300.tiers[0].share_engine == "slow"
+    assert b300.tiers[1].trace_kernels is True and b300.tiers[1].lazy_baseline is True
+    assert b300.agents.num_agents == 5
+    for i in range(b300.agents.num_agents):
+        assert b300.agents.resolve_slot(i).argv
+
+    b300_argv = _cli_args(b300.engine.extra_args)
+    skip_idx = b300_argv.index("--kv-cache-dtype-skip-layers")
+    assert b300_argv[skip_idx + 1] == "sliding_window"
+    assert "--draft-kv-pool" in b300_argv
+    assert "--enable-batch-sharded-sampling" in b300_argv
+    spec_idx = b300_argv.index("--speculative-config")
+    assert json.loads(b300_argv[spec_idx + 1])["model"] == "Amazon-FMR/Ergo-dspark"
+    attn_idx = b300_argv.index("--attention-config")
+    assert json.loads(b300_argv[attn_idx + 1])["use_trtllm_attention"] is True
+
+    assert h20.engine.kind == "vllm_server"
+    assert h20.engine.model == "Amazon-FMR/Ergo"
+    assert h20.engine.tensor_parallel_size == 8
+    assert h20.resolve_hw_profile() == Path("profiles/h20_3e_hw_profile.json")
+    assert h20.engine.extra_args["moe_backend"] == "marlin"
+    assert h20.engine.extra_args["all2all_backend"] == "allgather_reducescatter"
+    assert "attention_config" not in h20.engine.extra_args
+    assert h20.engine.env["VLLM_ALLREDUCE_USE_SYMM_MEM"] == "0"
+    assert h20.engine.env["NCCL_CUMEM_ENABLE"] == "1"
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in h20.engine.env
+    assert h20.tiers[0].share_engine == "slow"
+    assert h20.tiers[1].trace_kernels is True and h20.tiers[1].lazy_baseline is True
+    for i in range(h20.agents.num_agents):
+        assert h20.agents.resolve_slot(i).argv
+
+    # Offline path validation should check both engine.model and speculative_config.model
+    errs = _validate_offline_model_paths(
+        b300, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "empty_hf")}
+    )
+    assert any("Amazon-FMR/Ergo'" in e for e in errs)
+    assert any("Amazon-FMR/Ergo-dspark" in e for e in errs)
+    (tmp_path / "ok_hf" / "models--Amazon-FMR--Ergo").mkdir(parents=True)
+    (tmp_path / "ok_hf" / "models--Amazon-FMR--Ergo-dspark").mkdir(parents=True)
+    assert _validate_offline_model_paths(
+        b300, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "ok_hf")}
+    ) == []
+
+    # Costmodel rankings for Ergo / Argo on B300 and H20-3e measured profiles
+    assert MODELS["argo"] is MODELS["ergo"]
+    assert MODELS["amazon-ergo"] is MODELS["ergo"]
+    b300_chip = HardwareProfile.load("profiles/b300_hw_profile.json").to_chip_spec()
+    h20_chip = HardwareProfile.load("profiles/h20_3e_hw_profile.json").to_chip_spec()
+
+    b300_rows = rank(MODELS["ergo"], b300_chip, Workload(isl=8192, osl=1024, ttft_sla_s=1.5, decode_tps_sla=40), max_chips=8)
+    assert b300_rows and any(r["n"] == 8 for r in b300_rows)
+
+    h20_rows = rank(MODELS["argo"], h20_chip, Workload(isl=8192, osl=1024, ttft_sla_s=5.0, decode_tps_sla=20), max_chips=8)
+    assert h20_rows and all(r["n"] == 8 for r in h20_rows)
+
+
+def test_vllm_server_start_merges_engine_and_tier_env(monkeypatch, tmp_path: Path):
+    from types import SimpleNamespace
+    import kiln.engine.vllm_server as vs
+    from kiln.config import EngineConfig, TierConfig
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KILN_EXT_CACHE_ROOT", str(tmp_path / "ext_cache"))
+    captured: dict = {}
+
+    class _FakeProc:
+        returncode = 0
+        def poll(self):
+            return None
+
+    def fake_popen(cmd, env=None, stdout=None, stderr=None, start_new_session=False):
+        captured["cmd"] = cmd
+        captured["env"] = dict(env or {})
+        return _FakeProc()
+
+    monkeypatch.setattr(vs.subprocess, "Popen", fake_popen)
+
+    cfg = EngineConfig(
+        kind="vllm_server",
+        model="Amazon-FMR/Ergo",
+        tensor_parallel_size=8,
+        env={
+            "VLLM_USE_RUST_FRONTEND": "1",
+            "VLLM_ENABLE_GEMM_RS": "1",
+            "VLLM_SERVER_DEV_MODE": "0",
+            "CUSTOM_OVERRIDE": "from_engine",
+        },
+        extra_args={"kv_cache_dtype_skip_layers": ["sliding_window"]},
+    )
+    tier = TierConfig(
+        name="slow",
+        engine_kind="vllm_server",
+        port=18200,
+        env={"CUSTOM_OVERRIDE": "from_tier", "TIER_ONLY": "yes"},
+    )
+    eng = vs.VLLMServerEngine(cfg, tier)
+    monkeypatch.setattr(eng.http, "get", lambda *a, **kw: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(eng, "_rpc", lambda *a, **kw: [{"ok": True}])
+
+    eng.start()
+    assert captured["env"]["VLLM_USE_RUST_FRONTEND"] == "1"
+    assert captured["env"]["VLLM_ENABLE_GEMM_RS"] == "1"
+    assert captured["env"]["CUSTOM_OVERRIDE"] == "from_tier"
+    assert captured["env"]["TIER_ONLY"] == "yes"
+    # Kiln mandatory overrides must remain intact
+    assert captured["env"]["VLLM_SERVER_DEV_MODE"] == "1"
+    assert captured["env"]["VLLM_DISABLE_COMPILE_CACHE"] == "1"
+    idx = captured["cmd"].index("--kv-cache-dtype-skip-layers")
+    assert captured["cmd"][idx + 1] == "sliding_window"
+
+

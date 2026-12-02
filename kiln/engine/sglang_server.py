@@ -126,7 +126,8 @@ class SGLangServerEngine(Engine):
         if args.get("served_model_name"):
             self.served_name = str(args["served_model_name"])
 
-        env = bootstrap_env(os.environ)
+        base_env = {**os.environ, **{str(k): str(v) for k, v in {**self.cfg.env, **self.tier.env}.items()}}
+        env = bootstrap_env(base_env)
         if self.tier.gpus:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, self.tier.gpus))
         if self.tier.trace_kernels:

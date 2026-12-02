@@ -1,0 +1,36 @@
+README.md
+  h_7339bf36ecd0bc 64-65
+configs/ergo_b300.yaml
+  h_7339bf36ecd0bc 1-116
+configs/ergo_h20_3e.yaml
+  h_7339bf36ecd0bc 1-114
+kiln/agents/launcher.py
+  h_7339bf36ecd0bc 307-318,320-321,325-327
+kiln/config.py
+  h_7339bf36ecd0bc 117,189
+kiln/costmodel/model.py
+  h_7339bf36ecd0bc 511-519,523-524
+kiln/engine/sglang_offline.py
+  h_7339bf36ecd0bc 76-77
+kiln/engine/sglang_pd.py
+  h_7339bf36ecd0bc 252,382
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 129-130
+kiln/engine/vllm_offline.py
+  h_7339bf36ecd0bc 42-43
+kiln/engine/vllm_server.py
+  h_7339bf36ecd0bc 59,61-63,104,107,335-336
+tests/test_kiln.py
+  h_7339bf36ecd0bc 299-428
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6478cebcb7913bfefc6c7de16423735eae38d24c",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

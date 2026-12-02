@@ -467,6 +467,7 @@ class RunConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_unique_tiers(self) -> "RunConfig":
         seen: set[str] = set()
+        has_auditor = any(s.role == "auditor" for s in self.agents.slots)
         for t in self.tiers:
             if t.name in seen:
                 raise ValueError(f"Duplicate tier name {t.name!r} in tiers")
@@ -474,6 +475,12 @@ class RunConfig(BaseModel):
             eff_kind = t.engine_kind or self.engine.kind
             if eff_kind == "sglang_pd_server" and t.pd is None:
                 raise ValueError(f"Tier {t.name!r} resolved to sglang_pd_server requires a 'pd' block")
+            if (
+                has_auditor
+                and t.idle_auto_promote_from
+                and "idle_auto_promote_require_certified" not in t.model_fields_set
+            ):
+                t.idle_auto_promote_require_certified = True
         return self
 
     @property

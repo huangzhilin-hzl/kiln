@@ -91,6 +91,7 @@ tiers:
     timeout_s: 3600
     idle_auto_promote_from: fast
     idle_auto_promote_after_s: 120
+    idle_auto_promote_require_certified: true
     agentx:
       concurrency: 8
       public_dataset: semianalysis_cc_traces_weka_062126

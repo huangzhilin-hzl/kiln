@@ -49,6 +49,8 @@ from kiln.patches import (
     detect_candidate_conflicts,
     extract_function_ast_hashes,
     inspect_candidate_source,
+    parse_merge_spec,
+    select_candidate_patches,
 )
 
 
@@ -1092,6 +1094,7 @@ class JobManager:
         self.jobs_dir = self.root / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.jobs: dict[str, Job] = {}
+        self._tainted_running_reasons: dict[str, str] = {}
         active = {t.name for t in run.tiers} if local_tiers is None else set(local_tiers)
         self.tiers = {
             t.name: TierWorker(
@@ -1319,19 +1322,47 @@ class JobManager:
             self.lock.notify_all()
             return {"id": job.id, "status": job.status}
 
+    def _taint_running_job_locked(self, other: Job, reason: str) -> None:
+        self._tainted_running_reasons[other.id] = reason
+        other.extra = {**(other.extra or {}), "tainted_by_withdrawn": reason}
+        worker = self.tiers.get(other.tier)
+        if worker is not None:
+            worker._save(other)
+
+    def _apply_taint_if_needed_locked(self, job: Job) -> bool:
+        tainted_reason = (
+            self._tainted_running_reasons.pop(job.id, None)
+            or (job.extra or {}).get("tainted_by_withdrawn")
+        )
+        if not tainted_reason:
+            return False
+        reason_s = str(tainted_reason)
+        if job.status == "done":
+            job.status = "invalidated"
+            job.invalidated_reason = reason_s
+        job.extra = {**(job.extra or {}), "tainted_by_withdrawn": reason_s}
+        worker = self.tiers.get(job.tier)
+        if worker is not None:
+            worker._save(job)
+        return True
+
     def _invalidate_matching_sha256_locked(
         self, src_sha: str, exclude_id: str, reason: str
     ) -> list[str]:
         invalidated: list[str] = []
         for other in self.jobs.values():
-            if other.id == exclude_id or other.source_sha256 != src_sha or other.status != "done":
+            if other.id == exclude_id or other.source_sha256 != src_sha:
                 continue
-            other.status = "invalidated"
-            other.invalidated_reason = reason
-            worker = self.tiers.get(other.tier)
-            if worker is not None:
-                worker._save(other)
-            invalidated.append(other.id)
+            if other.status == "done":
+                other.status = "invalidated"
+                other.invalidated_reason = reason
+                worker = self.tiers.get(other.tier)
+                if worker is not None:
+                    worker._save(other)
+                invalidated.append(other.id)
+            elif other.status == "running":
+                self._taint_running_job_locked(other, reason)
+                invalidated.append(other.id)
         return invalidated
 
     def _maybe_cascade_invalidate_locked(self, job: Job) -> list[str]:
@@ -1350,6 +1381,7 @@ class JobManager:
 
     def _on_job_finished(self, job: Job) -> None:
         with self.lock:
+            self._apply_taint_if_needed_locked(job)
             self._maybe_cascade_invalidate_locked(job)
 
     def _job_func_ast_hashes_locked(self, job: Job) -> dict[str, str]:
@@ -1448,7 +1480,7 @@ class JobManager:
         for other in self.jobs.values():
             if other.id == exclude_id:
                 continue
-            if other.status not in ("done", "queued"):
+            if other.status not in ("done", "queued", "running"):
                 continue
             if other.status == "queued" and not cancel_queued:
                 continue
@@ -1466,16 +1498,19 @@ class JobManager:
             if matched_spec is None:
                 continue
             worker = self.tiers.get(other.tier)
+            full_reason = f"{reason} (matched AST {matched_spec})"
             if other.status == "queued":
                 other.status = "cancelled"
                 other.finished_at = now
-                other.invalidated_reason = f"{reason} (matched AST {matched_spec})"
+                other.invalidated_reason = full_reason
                 if worker is not None:
                     worker.cancel_prebuild(other.id)
                     worker._save(other)
+            elif other.status == "running":
+                self._taint_running_job_locked(other, full_reason)
             else:
                 other.status = "invalidated"
-                other.invalidated_reason = f"{reason} (matched AST {matched_spec})"
+                other.invalidated_reason = full_reason
                 if worker is not None:
                     worker._save(other)
             changed.append(other.id)
@@ -1687,6 +1722,7 @@ class JobManager:
                 worker.baseline_tps = float(data["baseline_tps"])
             if data.get("crashes") is not None:
                 worker.crashes = data["crashes"]
+            self._apply_taint_if_needed_locked(job)
             self._maybe_cascade_invalidate_locked(job)
 
     def maybe_auto_promote_idle_tier(
@@ -1732,7 +1768,16 @@ class JobManager:
             ]
             if not pool:
                 return None
-            pool.sort(key=lambda j: (float(j.speedup), j.submitted_at), reverse=True)
+            def _promote_rank(j: Job) -> tuple[float, float, float]:
+                steady = (j.extra or {}).get("steady_speedup")
+                primary = (
+                    float(steady)
+                    if isinstance(steady, (int, float)) and math.isfinite(steady) and steady > 0
+                    else float(j.speedup)
+                )
+                return (primary, float(j.speedup), j.submitted_at)
+
+            pool.sort(key=_promote_rank, reverse=True)
             best = pool[0]
             pick_id = best.id
             pick_note = f"Auto-promoted idle {target_tier} from {src_tier} {best.id}: {best.note}".strip()
@@ -2256,13 +2301,24 @@ class JobManager:
             }
 
     def compose_jobs(self, job_ids: list[str], allow_target_overlap: bool = False) -> dict:
-        """Synthesize a merged orthogonal candidate module from existing `job_ids`."""
+        """Synthesize a merged orthogonal candidate module from existing `job_ids` (supporting `<id>:<p1>,<p2>`)."""
         with self.lock:
             items: list[tuple[str, str]] = []
-            for jid in job_ids:
+            canonical_parents: list[str] = []
+            seen_parents: set[str] = set()
+            for raw_spec in job_ids:
+                jid, selected_patches = parse_merge_spec(raw_spec)
                 job = self.jobs[jid]
-                items.append((job.id, Path(job.candidate_path).read_text()))
-        return compose_candidates(items, allow_target_overlap=allow_target_overlap)
+                src = Path(job.candidate_path).read_text(encoding="utf-8")
+                if selected_patches is not None:
+                    src = select_candidate_patches(src, selected_patches)
+                items.append((job.id, src))
+                if job.id not in seen_parents:
+                    seen_parents.add(job.id)
+                    canonical_parents.append(job.id)
+        res = compose_candidates(items, allow_target_overlap=allow_target_overlap)
+        res["parent_ids"] = canonical_parents
+        return res
 
     def compose_pd_jobs(self, prefill_job_id: str, decode_job_id: str) -> dict:
         """Synthesize a PD role-dispatched bundle from a prefill job and a decode job."""

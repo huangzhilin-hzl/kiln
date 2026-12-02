@@ -903,7 +903,7 @@ def main(argv=None):
     s.add_argument("--island", help="filter output (overall, regimes, submodules, stepping_stones, merge_suggestions, or regime:<k>)")
     s.set_defaults(f=cmd_archive)
     s = sp.add_parser("merge", help="compose multiple orthogonal candidate jobs (or asymmetric --prefill/--decode pair) into one forward.py")
-    s.add_argument("ids", nargs="*", help="two or more job IDs to merge")
+    s.add_argument("ids", nargs="*", help="two or more job IDs to merge (optionally '<id>:<patch1>,<patch2>' for per-patch cherry-picking)")
     s.add_argument("--prefill", dest="prefill_id", help="prefill job ID for asymmetric PD pair bundle")
     s.add_argument("--decode", dest="decode_id", help="decode job ID for asymmetric PD pair bundle")
     s.add_argument("-o", "--out", default="forward.py", help="output merged file (default: forward.py)")

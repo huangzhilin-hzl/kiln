@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
@@ -116,6 +117,10 @@ class SGLangServerEngine(Engine):
             args["tokenizer_path"] = self.cfg.tokenizer
         args.update(self.cfg.extra_args)
         args.update(self.tier.engine_overrides)
+        if "enable_metrics" not in args and (
+            self.agentx is not None or bool(args.get("speculative_algorithm"))
+        ):
+            args["enable_metrics"] = True
         if self.tier.num_layers is not None:
             args["json_model_override_args"] = merge_json_model_override_args(
                 args.get("json_model_override_args"),
@@ -470,12 +475,40 @@ class SGLangServerEngine(Engine):
             return self.measure_requests(requests, repeats, trace, skip_prefill=True)
         return self.measure(requests, repeats, trace)
 
+    def _preflight_agentx(self, env: Mapping[str, str] | None = None) -> None:
+        """Catch fast-fail AgentX/aiperf misconfigurations before launching a 900s benchmark."""
+        src_env = os.environ if env is None else env
+        offline = any(
+            str(src_env.get(k, "")).strip().lower() in ("1", "true", "yes")
+            for k in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+        )
+        tok = (self.cfg.tokenizer or self.cfg.model or "").strip()
+        if offline and tok.startswith(("/", "./", "../", "~")):
+            raise RuntimeError(
+                f"AgentX/aiperf calls huggingface_hub.snapshot_download({tok!r}) which fails with "
+                "HFValidationError on local filesystem paths when HF_HUB_OFFLINE=1; set "
+                "`engine.tokenizer` to the HuggingFace repo ID (e.g. 'org/model') backed by a "
+                "cached/symlinked HF hub directory, or unset HF_HUB_OFFLINE."
+            )
+        merged = {**self.cfg.extra_args, **self.tier.engine_overrides}
+        if self.proc is not None and merged.get("speculative_algorithm"):
+            try:
+                r = self.http.get(f"{self.url}/metrics", timeout=2.0)
+                if r.status_code != 200:
+                    print(
+                        f"[kiln] warning: {self.tier.name} {self.url}/metrics returned HTTP {r.status_code}; "
+                        "enable `--enable-metrics` to collect speculative acceptance telemetry."
+                    )
+            except Exception as exc:
+                print(f"[kiln] warning: {self.tier.name} {self.url}/metrics probe failed ({exc})")
+
     def measure(self, requests: list[Request], repeats: int, trace: bool) -> MeasureResult:
         """Use offline `/generate` replay if `agentx` is None; else run real AgentX harness."""
         if not self._candidate_active and self._baseline_graphs_dirty:
             self.ensure_baseline()
         if self.agentx is None:
             return self.measure_requests(requests, repeats, trace)
+        self._preflight_agentx()
         tp = int(
             self.tier.engine_overrides.get(
                 "tp_size",

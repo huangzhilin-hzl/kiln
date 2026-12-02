@@ -657,3 +657,151 @@ def test_decode_verify_65_128_bucket_and_gpu_telemetry(tmp_path: Path):
         runner=lambda *a, **kw: "1920, 1980, 320.0, 500.0\n1950, 1980, 315.0, 500.0\n",
     )
     assert tel_ok is not None and tel_ok["clock_throttled"] is False
+
+
+# --------------------------------------------------------------------------- Commit 5: SGLang auto-enable-metrics, AgentX offline local-path preflight & NVSwitch multicast probe
+def test_sglang_server_auto_enables_metrics_and_respects_explicit_false(monkeypatch, tmp_path: Path):
+    from types import SimpleNamespace
+    import kiln.engine.sglang_server as ss
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("KILN_EXT_CACHE_ROOT", str(tmp_path / "ext_cache"))
+    cmds: list[list[str]] = []
+
+    class _FakeProc:
+        returncode = 0
+        def poll(self): return None
+
+    def fake_popen(cmd, env=None, stdout=None, stderr=None, start_new_session=False):
+        cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(ss.subprocess, "Popen", fake_popen)
+
+    # 1. AgentX tier auto-enables --enable-metrics
+    eng1 = ss.SGLangServerEngine(
+        EngineConfig(kind="sglang_server", model="thinkingmachines/Inkling-2-Mini"),
+        TierConfig(name="slow", port=31401, agentx={"benchmark_duration_s": 900}),
+    )
+    monkeypatch.setattr(eng1.http, "get", lambda *a, **kw: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(eng1, "_rpc", lambda *a, **kw: {"ok": True})
+    eng1.start()
+    assert "--enable-metrics" in cmds[-1]
+
+    # 2. Speculative tier auto-enables --enable-metrics
+    eng2 = ss.SGLangServerEngine(
+        EngineConfig(kind="sglang_server", model="m", extra_args={"speculative_algorithm": "DSPARK"}),
+        TierConfig(name="fast", port=31400),
+    )
+    monkeypatch.setattr(eng2.http, "get", lambda *a, **kw: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(eng2, "_rpc", lambda *a, **kw: {"ok": True})
+    eng2.start()
+    assert "--enable-metrics" in cmds[-1]
+
+    # 3. Explicit enable_metrics: False is respected
+    eng3 = ss.SGLangServerEngine(
+        EngineConfig(kind="sglang_server", model="m", extra_args={"speculative_algorithm": "DSPARK"}),
+        TierConfig(name="fast_off", port=31402, engine_overrides={"enable_metrics": False}),
+    )
+    monkeypatch.setattr(eng3.http, "get", lambda *a, **kw: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(eng3, "_rpc", lambda *a, **kw: {"ok": True})
+    eng3.start()
+    assert "--enable-metrics" not in cmds[-1]
+
+
+def test_offline_agentx_local_tokenizer_path_caught_in_doctor_and_preflight(tmp_path: Path):
+    from kiln.agents.launcher import _validate_offline_model_paths
+    from kiln.engine.sglang_server import SGLangServerEngine
+
+    local_model = tmp_path / "Inkling-2-Mini"
+    local_model.mkdir()
+
+    run_bad = RunConfig(
+        name="offline-ax-bad",
+        engine=EngineConfig(kind="sglang_server", model=str(local_model)),
+        tiers=[TierConfig(name="slow", agentx={"benchmark_duration_s": 900})],
+    )
+    errs = _validate_offline_model_paths(run_bad, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "hf")})
+    assert any("HFValidationError" in e for e in errs)
+
+    eng_bad = SGLangServerEngine(run_bad.engine, run_bad.tiers[0])
+    with pytest.raises(RuntimeError, match="HFValidationError"):
+        eng_bad._preflight_agentx(env={"HF_HUB_OFFLINE": "1"})
+
+    # Setting engine.tokenizer to a cached HF repo ID resolves both checks cleanly.
+    hf_cache = tmp_path / "hf_ok"
+    (hf_cache / "models--thinkingmachines--Inkling-2-Mini").mkdir(parents=True)
+    run_ok = RunConfig(
+        name="offline-ax-ok",
+        engine=EngineConfig(
+            kind="sglang_server",
+            model=str(local_model),
+            tokenizer="thinkingmachines/Inkling-2-Mini",
+        ),
+        tiers=[TierConfig(name="slow", agentx={"benchmark_duration_s": 900})],
+    )
+    assert _validate_offline_model_paths(run_ok, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(hf_cache)}) == []
+    eng_ok = SGLangServerEngine(run_ok.engine, run_ok.tiers[0])
+    eng_ok._preflight_agentx(env={"HF_HUB_OFFLINE": "1"})
+
+
+def test_nvlink_multicast_fabric_probe_catches_rc401_and_passes_healthy():
+    from kiln.costmodel.probe import _probe_nvlink_multicast_fabric
+
+    class _FakeLibCuda:
+        def __init__(self, bind_rc: int = 0, supported: int = 1):
+            self.bind_rc = bind_rc
+            self.supported = supported
+            self.released: list[int] = []
+            self.unbound = False
+
+        def cuDeviceGetAttribute(self, out_ptr, attr, dev):
+            out_ptr._obj.value = self.supported
+            return 0
+
+        def cuMulticastGetGranularity(self, out_ptr, prop_ptr, opt):
+            out_ptr._obj.value = 2 * 1024 * 1024
+            return 0
+
+        def cuMulticastCreate(self, handle_ptr, prop_ptr):
+            handle_ptr._obj.value = 101
+            return 0
+
+        def cuMulticastAddDevice(self, handle, dev):
+            return 0
+
+        def cuMemCreate(self, handle_ptr, size, prop_ptr, flags):
+            handle_ptr._obj.value = 202
+            return 0
+
+        def cuMulticastBindMem(self, mc_h, mc_off, mem_h, mem_off, size, flags):
+            return self.bind_rc
+
+        def cuMulticastUnbind(self, mc_h, dev, off, size):
+            self.unbound = True
+            return 0
+
+        def cuMemRelease(self, handle):
+            self.released.append(int(handle.value))
+            return 0
+
+    # Broken node (e.g. node 003243): cuMulticastBindMem fails with rc=401 NV_ERR_FABRIC_STATE_OUT_OF_SYNC
+    bad_drv = _FakeLibCuda(bind_rc=401)
+    bad = _probe_nvlink_multicast_fabric(8, "NVLink/NVSwitch (NV18)", cuda_driver=bad_drv)
+    assert bad is not None
+    assert bad["supported"] is True and bad["ok"] is False
+    assert bad["stage"] == "cuMulticastBindMem"
+    assert bad["rc"] == 401
+    assert bad["error_name"] == "NV_ERR_FABRIC_STATE_OUT_OF_SYNC"
+    assert set(bad_drv.released) == {101, 202}
+
+    # Healthy node: rc=0 and resources cleaned up
+    ok_drv = _FakeLibCuda(bind_rc=0)
+    ok = _probe_nvlink_multicast_fabric(8, "NVLink/NVSwitch (NV18)", cuda_driver=ok_drv)
+    assert ok is not None
+    assert ok["supported"] is True and ok["ok"] is True and ok["rc"] == 0
+    assert ok_drv.unbound is True and set(ok_drv.released) == {101, 202}
+
+    # Single-GPU / PCIe without driver skips cleanly
+    assert _probe_nvlink_multicast_fabric(1, "Single-GPU") is None
+    assert _probe_nvlink_multicast_fabric(4, "PCIe/SYS") is None

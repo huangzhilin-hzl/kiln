@@ -337,6 +337,15 @@ def _validate_offline_model_paths(
                     f"HF_HUB_OFFLINE is enabled and {field_name}={val!r} is neither a local path "
                     f"nor present in HF cache ({cache_dir})"
                 )
+    if offline and any(t.agentx is not None for t in run.tiers):
+        eff_tok = (run.engine.tokenizer or run.engine.model or "").strip()
+        if _looks_like_local_path(eff_tok):
+            errors.append(
+                f"HF_HUB_OFFLINE is enabled with an AgentX tier and effective tokenizer={eff_tok!r} is a "
+                "local path; aiperf calls snapshot_download(tokenizer) which raises HFValidationError on "
+                "local paths. Set `engine.tokenizer` to the HuggingFace repo ID (e.g. 'org/model') backed "
+                "by a cached/symlinked HF hub directory, or unset HF_HUB_OFFLINE."
+            )
     return errors
 
 

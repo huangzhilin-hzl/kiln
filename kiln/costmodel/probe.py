@@ -14,6 +14,7 @@ Produces a JSON profile (`HardwareProfile`) that:
 """
 from __future__ import annotations
 
+import ctypes
 import inspect
 import json
 import math
@@ -622,6 +623,155 @@ def _parse_nvlink_topology(num_gpus: int) -> tuple[str, int]:
         return "unknown", max(1, num_gpus)
 
 
+_CUDA_DRIVER_ERROR_NAMES: dict[int, str] = {
+    0: "CUDA_SUCCESS",
+    401: "NV_ERR_FABRIC_STATE_OUT_OF_SYNC",
+    802: "CUDA_ERROR_SYSTEM_NOT_READY",
+}
+
+
+class _CUmulticastObjectProp(ctypes.Structure):
+    _fields_ = [
+        ("numDevices", ctypes.c_uint),
+        ("size", ctypes.c_size_t),
+        ("handleTypes", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),
+    ]
+
+
+class _CUmemLocation(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("id", ctypes.c_int),
+    ]
+
+
+class _CUmemAllocationProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleTypes", ctypes.c_int),
+        ("location", _CUmemLocation),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("compressionType", ctypes.c_ubyte),
+        ("usage", ctypes.c_ushort),
+        ("reserved", ctypes.c_ubyte * 5),
+    ]
+
+
+def _probe_nvlink_multicast_fabric(
+    num_gpus: int,
+    interconnect: str,
+    *,
+    cuda_driver=None,
+) -> dict | None:
+    """Test NVSwitch `cuMulticastCreate` + `cuMulticastBindMem` health (catches rc=401 fabric-out-of-sync nodes)."""
+    if cuda_driver is None and (
+        num_gpus < 2 or not any(tok in interconnect for tok in ("NVLink", "NVSwitch"))
+    ):
+        return None
+    if cuda_driver is not None:
+        libcuda = cuda_driver
+    else:
+        try:
+            libcuda = ctypes.CDLL("libcuda.so.1")
+        except OSError:
+            return None
+
+    def _err(stage: str, rc: int) -> dict:
+        code = int(rc)
+        return {
+            "supported": True,
+            "ok": False,
+            "stage": stage,
+            "rc": code,
+            "error_name": _CUDA_DRIVER_ERROR_NAMES.get(code, f"CUDA_ERROR_{code}"),
+        }
+
+    # CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED = 132
+    mc_supp = ctypes.c_int(0)
+    try:
+        rc = int(libcuda.cuDeviceGetAttribute(ctypes.byref(mc_supp), ctypes.c_int(132), ctypes.c_int(0)))
+    except Exception:
+        return None
+    if rc != 0 or mc_supp.value == 0:
+        return {"supported": False, "ok": True, "rc": rc}
+
+    k_devs = min(max(int(num_gpus), 2), 4)
+    mc_prop = _CUmulticastObjectProp(numDevices=k_devs, size=0, handleTypes=0, flags=0)
+    gran = ctypes.c_size_t(0)
+    mc_handle = ctypes.c_uint64(0)
+    mem_handle = ctypes.c_uint64(0)
+    bound = False
+    try:
+        # CU_MULTICAST_GRANULARITY_MINIMUM = 0
+        rc = int(libcuda.cuMulticastGetGranularity(ctypes.byref(gran), ctypes.byref(mc_prop), ctypes.c_int(0)))
+        if rc != 0:
+            return _err("cuMulticastGetGranularity", rc)
+        size_bytes = max(int(gran.value), 2 * MIB)
+        mc_prop.size = size_bytes
+
+        rc = int(libcuda.cuMulticastCreate(ctypes.byref(mc_handle), ctypes.byref(mc_prop)))
+        if rc != 0:
+            return _err("cuMulticastCreate", rc)
+
+        for dev in range(k_devs):
+            rc = int(libcuda.cuMulticastAddDevice(mc_handle, ctypes.c_int(dev)))
+            if rc != 0:
+                return _err("cuMulticastAddDevice", rc)
+
+        # CU_MEM_ALLOCATION_TYPE_PINNED = 1, CU_MEM_LOCATION_TYPE_DEVICE = 1
+        alloc_prop = _CUmemAllocationProp(
+            type=1,
+            requestedHandleTypes=0,
+            location=_CUmemLocation(type=1, id=0),
+            win32HandleMetaData=None,
+            compressionType=0,
+            usage=0,
+        )
+        rc = int(libcuda.cuMemCreate(ctypes.byref(mem_handle), ctypes.c_size_t(size_bytes), ctypes.byref(alloc_prop), ctypes.c_uint64(0)))
+        if rc != 0:
+            return _err("cuMemCreate", rc)
+
+        rc = int(
+            libcuda.cuMulticastBindMem(
+                mc_handle,
+                ctypes.c_size_t(0),
+                mem_handle,
+                ctypes.c_size_t(0),
+                ctypes.c_size_t(size_bytes),
+                ctypes.c_uint64(0),
+            )
+        )
+        if rc != 0:
+            return _err("cuMulticastBindMem", rc)
+        bound = True
+        return {
+            "supported": True,
+            "ok": True,
+            "num_devices": k_devs,
+            "rc": 0,
+            "error_name": "CUDA_SUCCESS",
+        }
+    except Exception as exc:
+        return {"supported": True, "ok": False, "stage": "exception", "rc": -1, "error_name": str(exc)}
+    finally:
+        try:
+            if bound and mc_handle.value:
+                libcuda.cuMulticastUnbind(mc_handle, ctypes.c_int(0), ctypes.c_size_t(0), ctypes.c_size_t(mc_prop.size))
+        except Exception:
+            pass
+        try:
+            if mem_handle.value:
+                libcuda.cuMemRelease(mem_handle)
+        except Exception:
+            pass
+        try:
+            if mc_handle.value:
+                libcuda.cuMemRelease(mc_handle)
+        except Exception:
+            pass
+
+
 def _probe_topology_cuda() -> dict:
     import torch
 
@@ -661,6 +811,13 @@ def _probe_topology_cuda() -> dict:
         )
 
     interconnect, clique = _parse_nvlink_topology(num_gpus)
+    mc_fabric = _probe_nvlink_multicast_fabric(num_gpus, interconnect)
+    if mc_fabric and mc_fabric.get("supported") and mc_fabric.get("ok") is False:
+        warnings.append(
+            f"NVSwitch multicast fabric check failed ({mc_fabric.get('stage')} "
+            f"rc={mc_fabric.get('rc')} {mc_fabric.get('error_name', '')}): "
+            "release this node before running TP/symm_mem workloads."
+        )
     info = {
         "device_name": props.name,
         "arch": arch,
@@ -680,6 +837,8 @@ def _probe_topology_cuda() -> dict:
         "warnings": warnings,
         **_host_info(),
     }
+    if mc_fabric is not None:
+        info["multicast_fabric"] = mc_fabric
     return info
 
 

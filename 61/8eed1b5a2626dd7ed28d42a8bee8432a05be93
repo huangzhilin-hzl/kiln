@@ -1,0 +1,20 @@
+kiln/agents/launcher.py
+  h_7339bf36ecd0bc 340-348
+kiln/costmodel/probe.py
+  h_7339bf36ecd0bc 17,626-774,814-820,840-841
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 20,120-123,478-504,511
+tests/test_h20_sglang_kiln_improvements.py
+  h_7339bf36ecd0bc 660-807
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "618eed1b5a2626dd7ed28d42a8bee8432a05be93",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

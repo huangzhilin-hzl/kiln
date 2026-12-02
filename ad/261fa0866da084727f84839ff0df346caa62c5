@@ -1,0 +1,29 @@
+kiln/server/jobs.py
+  s_24fd6abef80bed::t_3ef5b0cafacca0 1384,1725
+  s_5f83ca606999bd::t_c46a7ad6290575 2304,2307-2310,2312-2321
+  s_5f83ca606999bd::t_84f136a4f9a328 52-53,1097,1325-1348,1354,1356-1365,1483,1501,1505,1509-1510,1513,1771-1780
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ad261fa0866da084727f84839ff0df346caa62c5",
+  "prompts": {},
+  "sessions": {
+    "s_24fd6abef80bed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23557-354a-7fc2-b4a3-bcd5eeb0afbb",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    },
+    "s_5f83ca606999bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a235b6-228f-75b1-8897-0b2c4c04cc16",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

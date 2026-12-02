@@ -1,0 +1,18 @@
+kiln/agents/launcher.py
+  h_7339bf36ecd0bc 33-36,41,45,47-48
+kiln/agents/prompt.md
+  h_7339bf36ecd0bc 50-55,60,64-67
+tests/test_h20_sglang_kiln_improvements.py
+  h_7339bf36ecd0bc 808-829
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "060507befa2f4a45f1561dc1b84e2b3ab6dfca89",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

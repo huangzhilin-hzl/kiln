@@ -555,6 +555,166 @@ def _node_looks_dynamic_namespace(node: ast.AST | None) -> bool:
     return False
 
 
+_CUDA_PDL_TRIGGER_RE = re.compile(
+    r"\b(?:cudaTriggerProgrammaticLaunchCompletion|pdl_launch)\s*\(|griddepcontrol\.launch_dependents\b"
+)
+_CUDA_WORK_RE = re.compile(
+    r"\b(?:for|while)\s*\(|st\.global|cp\.async|__pipeline_commit|\batomicAdd\s*\(|\]\s*=(?!=)"
+)
+_PY_WORK_CALLS = frozenset({"load", "store", "dot", "mma", "copy", "atomic_add", "atomic_max", "atomic_min", "atomic_cas"})
+_PY_PDL_CALLS = frozenset({"launch_dependents", "griddepcontrol_launch_dependents"})
+
+
+def _is_triton_kernel_fn(fn: ast.FunctionDef | ast.AsyncFunctionDef, has_triton_import: bool) -> bool:
+    for dec in fn.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        chain = _attr_chain(target) or _func_tail_name(target) or ""
+        if chain in ("triton.jit", "triton.autotune"):
+            return True
+        if has_triton_import and chain in ("jit", "autotune"):
+            return True
+    return False
+
+
+def _stmt_has_call_in(stmt: ast.AST, names: frozenset[str]) -> int | None:
+    for node in ast.walk(stmt):
+        if isinstance(node, ast.Call):
+            tail = _func_tail_name(node.func)
+            if tail in names:
+                return getattr(node, "lineno", getattr(stmt, "lineno", 0))
+    return None
+
+
+def _stmt_has_mem_or_loop(stmt: ast.AST) -> bool:
+    for node in ast.walk(stmt):
+        if isinstance(node, (ast.For, ast.While)):
+            return True
+        if isinstance(node, ast.Call):
+            tail = _func_tail_name(node.func)
+            if tail in _PY_WORK_CALLS:
+                return True
+    return False
+
+
+def detect_triton_and_pdl_hazards(source: str) -> list[str]:
+    """Statically detect Triton `equal_to_1` scalar `.to(...)` crashes and early-entry Hopper PDL starvation."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    has_triton_import = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(a.name == "triton" or a.name.startswith("triton.") for a in node.names):
+                has_triton_import = True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "triton" or mod.startswith("triton."):
+                has_triton_import = True
+
+    warnings: list[str] = []
+    seen: set[tuple[int, str]] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _is_triton_kernel_fn(node, has_triton_import):
+                scalar_params: set[str] = set()
+                for arg in node.args.args:
+                    ann_dump = ast.dump(arg.annotation, include_attributes=False).lower() if arg.annotation else ""
+                    if "constexpr" in ann_dump:
+                        continue
+                    scalar_params.add(arg.arg)
+                reassigned: set[str] = set()
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Assign):
+                        for tgt in sub.targets:
+                            for nm in _target_names(tgt):
+                                reassigned.add(nm)
+                    elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
+                        reassigned.add(sub.target.id)
+                pure_params = scalar_params - reassigned
+                if pure_params:
+                    for sub in ast.walk(node):
+                        if (
+                            isinstance(sub, ast.Call)
+                            and isinstance(sub.func, ast.Attribute)
+                            and sub.func.attr == "to"
+                            and isinstance(sub.func.value, ast.Name)
+                            and sub.func.value.id in pure_params
+                        ):
+                            lineno = getattr(sub, "lineno", node.lineno)
+                            pname = sub.func.value.id
+                            key = (lineno, f"triton_eq1:{pname}")
+                            if key not in seen:
+                                seen.add(key)
+                                warnings.append(
+                                    f"Line {lineno}: `{pname}.to(...)` on `@triton.jit` parameter `{pname}` "
+                                    f"in `{node.name}` crashes when `{pname} == 1` (Triton `equal_to_1` specializes "
+                                    f"it as Python `int`); use `tl.zeros((), tl.int64) + {pname}` instead."
+                                )
+
+            # Check Python-level PDL early launch_dependents before global loads/stores/loops.
+            seen_work = False
+            for stmt in node.body:
+                pdl_ln = _stmt_has_call_in(stmt, _PY_PDL_CALLS)
+                if pdl_ln is not None and not seen_work:
+                    # Only flag if the kernel actually performs later memory/loop work.
+                    idx = node.body.index(stmt)
+                    if any(_stmt_has_mem_or_loop(later) for later in node.body[idx + 1 :]):
+                        key = (pdl_ln, "pdl_early_py")
+                        if key not in seen:
+                            seen.add(key)
+                            warnings.append(
+                                f"Line {pdl_ln}: early PDL `launch_dependents` near entry of `{node.name}` "
+                                f"can launch dependent CTAs onto all SMs spinning in `griddepcontrol.wait` and "
+                                f"starve remaining multi-wave producer CTAs; place `launch_dependents` near kernel end."
+                            )
+                if _stmt_has_mem_or_loop(stmt):
+                    seen_work = True
+
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+            if "__global__" not in text or not _CUDA_PDL_TRIGGER_RE.search(text):
+                continue
+            base_line = getattr(node, "lineno", 1)
+            for m in re.finditer(r"__global__\b", text):
+                brace_start = text.find("{", m.end())
+                if brace_start < 0:
+                    continue
+                depth = 0
+                brace_end = -1
+                for pos in range(brace_start, len(text)):
+                    ch = text[pos]
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            brace_end = pos
+                            break
+                if brace_end < 0:
+                    continue
+                body = text[brace_start + 1 : brace_end]
+                pdl_m = _CUDA_PDL_TRIGGER_RE.search(body)
+                if pdl_m is None:
+                    continue
+                work_m = _CUDA_WORK_RE.search(body)
+                if work_m is not None and pdl_m.start() < work_m.start():
+                    rel_lines = text[: brace_start + 1 + pdl_m.start()].count("\n")
+                    lineno = base_line + rel_lines
+                    key = (lineno, "pdl_early_cuda")
+                    if key not in seen:
+                        seen.add(key)
+                        warnings.append(
+                            f"Line {lineno}: early PDL `launch_dependents` / `cudaTriggerProgrammaticLaunchCompletion` "
+                            f"near CUDA `__global__` kernel entry can cause downstream CTAs to occupy all SMs "
+                            f"spinning on `griddepcontrol.wait` and starve remaining producer waves; move it near kernel end."
+                        )
+
+    return warnings
+
+
 def detect_dynamic_torch_library_namespaces(source: str) -> list[str]:
     """Detect dynamic/UUID `torch.library.Library` or `custom_op` namespaces that bust `FXGraphCache`."""
     try:
@@ -887,7 +1047,10 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
     for inferred in _infer_tags([*symbol_tokens, *targets]):
         _add_tag(inferred)
 
-    warnings = detect_dynamic_torch_library_namespaces(source)
+    warnings = [
+        *detect_dynamic_torch_library_namespaces(source),
+        *detect_triton_and_pdl_hazards(source),
+    ]
     seen_warnings = set(warnings)
     seen_patch_keys = {(p.get("name", ""), p.get("fn", "")) for p in patches}
     if _depth < 4:

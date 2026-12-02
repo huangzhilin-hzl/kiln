@@ -279,6 +279,17 @@ class Engine(abc.ABC):
         """Return `(token_ids, per_step_logprobs)` when supported by the backend."""
         return self.greedy_outputs(prompts, max_new_tokens), None
 
+    def extra_correctness_probe(
+        self,
+        prompts: list[list[int]],
+        *,
+        check_single_token: bool = True,
+        check_sampled_speculative: bool = True,
+        baseline_meta: dict | None = None,
+    ) -> tuple[bool, str, dict]:
+        """Optional backend-specific edge probes (e.g. T=1 single-token & sampled speculative smoke)."""
+        return True, "", {}
+
     def is_alive(self) -> bool:
         """Return whether the backing engine/worker processes are healthy and alive."""
         return True

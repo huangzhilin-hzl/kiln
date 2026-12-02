@@ -187,6 +187,21 @@ class SharedEngineAdapter(Engine):
     ) -> tuple[list[list[int]], list[list[dict[int, float]]] | None]:
         return self.owner.engine.greedy_probe(prompts, max_new_tokens)
 
+    def extra_correctness_probe(
+        self,
+        prompts: list[list[int]],
+        *,
+        check_single_token: bool = True,
+        check_sampled_speculative: bool = True,
+        baseline_meta: dict | None = None,
+    ) -> tuple[bool, str, dict]:
+        return self.owner.engine.extra_correctness_probe(
+            prompts,
+            check_single_token=check_single_token,
+            check_sampled_speculative=check_sampled_speculative,
+            baseline_meta=baseline_meta,
+        )
+
     def is_alive(self) -> bool:
         return self.owner.engine.is_alive() if self.owner.engine is not None else False
 
@@ -227,6 +242,7 @@ class TierWorker:
         self.baseline_extra: dict = {}
         self.baseline_tokens: list[list[int]] | None = None
         self.baseline_logprobs: list[list[dict[int, float]]] | None = None
+        self.baseline_probe_meta: dict = {}
         self.boot_id: str | None = None
         self.last_canary: dict | None = None
         self._jobs_since_canary: int = 0
@@ -327,6 +343,14 @@ class TierWorker:
         error = validate_probe_logprobs(tokens, logprobs)
         if error:
             raise RuntimeError(f"Invalid baseline logprobs: {error}")
+        extra_ok, extra_err, probe_meta = self.engine.extra_correctness_probe(
+            probe,
+            check_single_token=cc.check_single_token,
+            check_sampled_speculative=cc.check_sampled_speculative,
+        )
+        if not extra_ok:
+            raise RuntimeError(f"Baseline extra correctness probe failed: {extra_err}")
+        self.baseline_probe_meta = dict(probe_meta or {})
         base = self.engine.measure(
             self.requests,
             self.tier.repeats,
@@ -825,6 +849,22 @@ class TierWorker:
             job.max_logit_abs_diff = corr.max_logit_abs_diff
             if not corr.ok:
                 job.status, job.error = "incorrect", corr.detail
+                return
+            extra_ok, extra_err, cand_probe_meta = _run_with_timeout(
+                lambda: eng.extra_correctness_probe(
+                    probe,
+                    check_single_token=cc.check_single_token,
+                    check_sampled_speculative=cc.check_sampled_speculative,
+                    baseline_meta=self.baseline_probe_meta,
+                ),
+                reload_timeout,
+                f"{self.tier.name} extra_correctness_probe",
+            )
+            if cand_probe_meta:
+                base_job_extra.update(cand_probe_meta)
+                job.extra = dict(base_job_extra)
+            if not extra_ok:
+                job.status, job.error = "incorrect", extra_err
                 return
             screening_meta: dict | None = None
             try:
@@ -1465,7 +1505,18 @@ class JobManager:
             worker = self.tiers.get(job.tier)
             if worker is not None:
                 worker._save(job)
-            return {"id": job.id, "certificate": cert, "certificates": list(job.certificates)}
+            src_warnings = list((job.extra or {}).get("source_warnings") or ())
+            if not src_warnings:
+                cpath = Path(job.candidate_path)
+                if cpath.is_file():
+                    try:
+                        src_warnings = list(inspect_candidate_source(cpath.read_text(encoding="utf-8")).get("warnings") or ())
+                    except OSError:
+                        src_warnings = []
+            resp = {"id": job.id, "certificate": cert, "certificates": list(job.certificates)}
+            if src_warnings:
+                resp["warnings"] = src_warnings
+            return resp
 
     def _invalidate_matching_ast_locked(
         self,

@@ -195,6 +195,8 @@ class CorrectnessConfig(BaseModel):
     max_logit_abs_diff: float = 0.5
     num_prompts: int = 8
     max_new_tokens: int = 64
+    check_single_token: bool = True
+    check_sampled_speculative: bool = True
 
 
 AgentProvider = Literal["agy", "codex", "claude", "custom"]

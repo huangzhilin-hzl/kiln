@@ -23,7 +23,7 @@ from pathlib import Path
 import httpx
 
 from kiln.bench.agentx import AgentXConfig, agentx_result_to_extra, run_agentx_profile
-from kiln.bench.correctness import collect_probe_logprobs
+from kiln.bench.correctness import collect_probe_logprobs, validate_probe_logprobs
 from kiln.bench.traffic import Request
 from kiln.config import EngineConfig, TierConfig
 
@@ -549,3 +549,105 @@ class SGLangServerEngine(Engine):
 
     def greedy_outputs(self, prompts: list[list[int]], max_new_tokens: int) -> list[list[int]]:
         return self.greedy_probe(prompts, max_new_tokens)[0]
+
+    def extra_correctness_probe(
+        self,
+        prompts: list[list[int]],
+        *,
+        check_single_token: bool = True,
+        check_sampled_speculative: bool = True,
+        baseline_meta: dict | None = None,
+    ) -> tuple[bool, str, dict]:
+        """Run T=1 single-token and temperature=1.0 speculative smoke probes against SGLang."""
+        if "greedy_outputs" in self.__dict__ or not prompts or not prompts[0]:
+            return True, "", {}
+        if not self._candidate_active and self._baseline_graphs_dirty:
+            self.ensure_baseline()
+        meta: dict = {}
+
+        if check_single_token:
+            try:
+                self._reset_cache()
+                r = self.http.post(
+                    f"{self.url}/generate",
+                    json={
+                        "input_ids": [int(prompts[0][0])],
+                        "sampling_params": {
+                            "max_new_tokens": 2,
+                            "temperature": 0.0,
+                            "ignore_eos": True,
+                        },
+                        "return_logprob": True,
+                        "stream": False,
+                    },
+                )
+                r.raise_for_status()
+                data = r.json()
+                ids = extract_output_ids(data)
+                if not ids:
+                    return False, "T=1 single-token probe failed: empty output_ids", meta
+                lps = extract_output_logprobs(data)
+                lp_err = validate_probe_logprobs([ids], collect_probe_logprobs([lps]))
+                if lp_err:
+                    return False, f"T=1 single-token probe failed: {lp_err}", meta
+            except Exception as exc:
+                return False, f"T=1 single-token probe failed: {exc}", meta
+
+        merged = {**self.cfg.extra_args, **self.tier.engine_overrides}
+        has_spec = self._spec_draft_gamma() is not None or bool(merged.get("speculative_algorithm"))
+        if check_sampled_speculative and has_spec:
+            try:
+                self._reset_cache()
+                sampled_stats: list[dict] = []
+                for p in prompts[:2]:
+                    r = self.http.post(
+                        f"{self.url}/generate",
+                        json={
+                            "input_ids": p,
+                            "sampling_params": {
+                                "max_new_tokens": 16,
+                                "temperature": 1.0,
+                                "top_p": 0.95,
+                                "ignore_eos": True,
+                            },
+                            "return_logprob": True,
+                            "stream": False,
+                        },
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                    ids = extract_output_ids(data)
+                    if not ids:
+                        return False, "Sampled speculative probe failed: empty output_ids", meta
+                    lps = extract_output_logprobs(data)
+                    lp_err = validate_probe_logprobs([ids], collect_probe_logprobs([lps]))
+                    if lp_err:
+                        return False, f"Sampled speculative probe failed: {lp_err}", meta
+                    mi = data.get("meta_info") or {}
+                    stat: dict = {"tokens": len(ids)}
+                    for k in ("spec_verify_ct", "spec_accept_length", "spec_accept_rate"):
+                        v = mi.get(k)
+                        if isinstance(v, (int, float)) and math.isfinite(v):
+                            stat[k] = float(v)
+                    sampled_stats.append(stat)
+
+                agg = self._aggregate_spec_metrics(sampled_stats)
+                acc_len = agg.get("spec_accept_length")
+                if isinstance(acc_len, (int, float)) and math.isfinite(acc_len):
+                    meta["sampled_spec_accept_length"] = round(float(acc_len), 4)
+                    base_len = (baseline_meta or {}).get("sampled_spec_accept_length")
+                    if (
+                        isinstance(base_len, (int, float))
+                        and math.isfinite(base_len)
+                        and float(base_len) > 1.15
+                        and (float(acc_len) <= 1.01 or float(acc_len) < 0.35 * float(base_len))
+                    ):
+                        return (
+                            False,
+                            f"Sampled speculative probe collapsed: accept_length={acc_len:.3f} vs baseline {base_len:.3f}",
+                            meta,
+                        )
+            except Exception as exc:
+                return False, f"Sampled speculative probe failed: {exc}", meta
+
+        return True, "", meta

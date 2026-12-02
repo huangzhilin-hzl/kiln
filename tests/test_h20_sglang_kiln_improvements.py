@@ -407,3 +407,158 @@ def test_refs_index_matches_sglang_inkling2_common_and_kernels_ops(tmp_path: Pat
     assert "sglang/srt/models/inkling2_mtp.py" in idx
     assert "sglang/srt/models/inkling_common/inkling2_moe.py" in idx
     assert "sglang/kernels/ops/attention/inkling2_attn_res.py" in idx
+
+
+# --------------------------------------------------------------------------- Commit 3: T=1 / sampled speculative probes & Triton/PDL static hazard linter
+def test_detect_triton_and_pdl_hazards_catches_equal_to_1_and_early_pdl():
+    from kiln.patches import detect_triton_and_pdl_hazards, inspect_candidate_source
+
+    bad_triton = textwrap.dedent("""\
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def loop_ctrl_kernel(x_ptr, T, BLOCK: tl.constexpr):
+            # Crashes when T == 1 because Triton specializes T as Python int!
+            t_i64 = T.to(tl.int64)
+            offs = tl.arange(0, BLOCK)
+            v = tl.load(x_ptr + offs)
+            tl.store(x_ptr + offs, v + t_i64)
+
+        def make_forward(m):
+            return m.forward
+    """)
+    good_triton = textwrap.dedent("""\
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def loop_ctrl_kernel(x_ptr, T, BLOCK: tl.constexpr):
+            t_i64 = tl.zeros((), tl.int64) + T
+            offs = tl.arange(0, BLOCK).to(tl.int64)
+            v = tl.load(x_ptr + offs)
+            tl.store(x_ptr + offs, v + t_i64)
+
+        def make_forward(m):
+            return m.forward
+    """)
+    w_bad = detect_triton_and_pdl_hazards(bad_triton)
+    assert any("equal_to_1" in w and "`T`" in w for w in w_bad)
+    assert any("equal_to_1" in w for w in inspect_candidate_source(bad_triton)["warnings"])
+    assert detect_triton_and_pdl_hazards(good_triton) == []
+
+    bad_cuda_pdl = textwrap.dedent("""\
+        CUDA_SRC = r'''
+        __global__ void swiglu_nvfp4_persist_kernel(float* out, const float* in, int N) {
+            cudaTriggerProgrammaticLaunchCompletion();
+            for (int i = threadIdx.x; i < N; i += blockDim.x) {
+                out[i] = in[i] * 2.0f;
+            }
+        }
+        '''
+        def make_forward(m): return m.forward
+    """)
+    good_cuda_pdl = textwrap.dedent("""\
+        CUDA_SRC = r'''
+        __global__ void swiglu_nvfp4_persist_kernel(float* out, const float* in, int N) {
+            for (int i = threadIdx.x; i < N; i += blockDim.x) {
+                out[i] = in[i] * 2.0f;
+            }
+            cudaTriggerProgrammaticLaunchCompletion();
+        }
+        '''
+        def make_forward(m): return m.forward
+    """)
+    w_pdl_bad = detect_triton_and_pdl_hazards(bad_cuda_pdl)
+    assert any("griddepcontrol.wait" in w for w in w_pdl_bad)
+    assert detect_triton_and_pdl_hazards(good_cuda_pdl) == []
+
+
+def test_certify_job_surfaces_static_hazard_warnings(tmp_path: Path):
+    from kiln.server.jobs import JobManager
+
+    traffic = tmp_path / "traffic.jsonl"
+    synth_traffic(str(traffic), n=2, isl=16, osl=8)
+    run = RunConfig(
+        name="certify-warn-test",
+        engine=EngineConfig(kind="mock"),
+        tiers=[TierConfig(name="fast", repeats=1)],
+        traffic_file=str(traffic),
+        workdir=str(tmp_path / "runs"),
+    )
+    mgr = JobManager(run, [], local_tiers=set())
+    src = textwrap.dedent("""\
+        import triton
+        import triton.language as tl
+
+        @triton.jit
+        def bad_k(x_ptr, T):
+            return T.to(tl.int64)
+
+        def make_forward(m): return m.forward
+    """)
+    j = mgr.submit("agent_1", "fast", src, note="cand5_v5")
+    j.status, j.speedup = "done", 1.12
+    res = mgr.certify_job(j.id, agent="auditor_1", func="bad_k")
+    assert "warnings" in res and any("equal_to_1" in w for w in res["warnings"])
+
+
+def test_sglang_extra_correctness_probe_catches_t1_crash_and_sampled_spec_collapse():
+    import json
+    import httpx
+    from kiln.engine.sglang_server import SGLangServerEngine
+
+    mode = {"t1_crash": False, "sampled_acc_len": 4.2, "sampled_nan": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/flush_cache":
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/generate":
+            body = json.loads(request.content.decode())
+            ids_in = body["input_ids"]
+            sp = body["sampling_params"]
+            if len(ids_in) == 1 and mode["t1_crash"]:
+                return httpx.Response(500, text="AttributeError: 'int' object has no attribute 'to'")
+            n = int(sp["max_new_tokens"])
+            out_ids = [100 + i for i in range(n)]
+            lp_val = "nan" if (sp.get("temperature", 0.0) > 0 and mode["sampled_nan"]) else -0.25
+            meta = {
+                "completion_tokens": n,
+                "output_token_logprobs": [[lp_val, tid, "t"] for tid in out_ids],
+            }
+            if sp.get("temperature", 0.0) > 0:
+                meta["spec_accept_length"] = mode["sampled_acc_len"]
+            return httpx.Response(200, json={"output_ids": out_ids, "meta_info": meta})
+        return httpx.Response(404)
+
+    cfg = EngineConfig(
+        kind="sglang_server",
+        model="dummy/model",
+        extra_args={"speculative_algorithm": "DSPARK", "speculative_num_draft_tokens": 8},
+    )
+    eng = SGLangServerEngine(cfg, TierConfig(name="fast"))
+    eng.http = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
+    try:
+        # Healthy baseline records sampled_spec_accept_length
+        ok, err, base_meta = eng.extra_correctness_probe([[10, 11, 12], [20, 21, 22]])
+        assert ok is True and err == ""
+        assert base_meta["sampled_spec_accept_length"] == pytest.approx(4.2)
+
+        # T=1 crash (cand5_v5 scenario) caught immediately
+        mode["t1_crash"] = True
+        ok_t1, err_t1, _ = eng.extra_correctness_probe([[10, 11, 12]], baseline_meta=base_meta)
+        assert ok_t1 is False and "T=1 single-token probe failed" in err_t1
+        mode["t1_crash"] = False
+
+        # Sampled speculative collapse (cand1c scenario) caught immediately
+        mode["sampled_acc_len"] = 1.0
+        ok_col, err_col, _ = eng.extra_correctness_probe([[10, 11, 12]], baseline_meta=base_meta)
+        assert ok_col is False and "Sampled speculative probe collapsed" in err_col
+        mode["sampled_acc_len"] = 4.2
+
+        # Non-finite sampled logprob caught immediately
+        mode["sampled_nan"] = True
+        ok_nan, err_nan, _ = eng.extra_correctness_probe([[10, 11, 12]], baseline_meta=base_meta)
+        assert ok_nan is False and "non-finite" in err_nan.lower()
+    finally:
+        eng.http.close()

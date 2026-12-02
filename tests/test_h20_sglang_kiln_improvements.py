@@ -805,3 +805,25 @@ def test_nvlink_multicast_fabric_probe_catches_rc401_and_passes_healthy():
     # Single-GPU / PCIe without driver skips cleanly
     assert _probe_nvlink_multicast_fabric(1, "Single-GPU") is None
     assert _probe_nvlink_multicast_fabric(4, "PCIe/SYS") is None
+
+
+# --------------------------------------------------------------------------- Commit 6: Codified SM90 / SGLang agent guardrails
+def test_agent_prompt_and_roles_codify_sm90_sglang_guardrails():
+    from kiln.agents.launcher import PROMPT, ROLE_PROMPTS
+
+    prompt_text = PROMPT.read_text(encoding="utf-8")
+    for needle in (
+        "cuda_graph_backend_prefill",
+        "launch_dependents",
+        "equal_to_1",
+        "decode_verify_65_128",
+        "kiln certify",
+        "temperature=1.0",
+    ):
+        assert needle in prompt_text, f"Missing guardrail {needle!r} in prompt.md"
+
+    assert "equal_to_1" in ROLE_PROMPTS["auditor"]
+    assert "launch_dependents" in ROLE_PROMPTS["auditor"]
+    assert "kiln certify" in ROLE_PROMPTS["auditor"]
+    assert "--cascade-ast" in ROLE_PROMPTS["auditor"]
+    assert ":patch1" in ROLE_PROMPTS["synthesizer"]

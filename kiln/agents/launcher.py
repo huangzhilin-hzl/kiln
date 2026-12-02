@@ -30,19 +30,22 @@ ROLE_PROMPTS: dict[str, str] = {
     ),
     "auditor": (
         "Focus on bitwise/numerical verification, tight shape specialization, isolating standalone gains "
-        "via ablation, catching numerical drift across widths, and withdrawing/reporting invalid candidates."
+        "via ablation, catching numerical drift across widths, checking Triton `T==1` `equal_to_1` hazards, "
+        "sampled (`temperature=1.0`) speculative parity, and multi-wave PDL `launch_dependents` tail placement. "
+        "Attach AST certificates with `kiln certify <id> --patch <name>` and withdraw defective ASTs with "
+        "`kiln withdraw <id> --cascade-ast <patch>`."
     ),
     "integrator": (
         "Focus on pulling verified winning candidates via `kiln checkout <job_id>` / `kiln pull <job_id>` and "
         "`kiln diff [id_a] <id_b>`, inspecting `kiln archive --tier fast` for orthogonal stepping stones, "
-        "combining orthogonal wins cleanly via `kiln merge <id_a> <id_b> -o forward.py`, and checking stacked end-to-end speedups."
+        "combining orthogonal wins cleanly via `kiln merge <id_a>[:patch] <id_b>[:patch] -o forward.py`, and checking stacked end-to-end speedups."
     ),
     "synthesizer": (
         "Dedicated Synthesizer / Ensembler slot: continuously monitor `kiln archive --tier fast` and `kiln board` "
-        "for orthogonal stepping stones across regimes (`M<=48`, `65..256`, `M>512`) and submodule tags "
+        "for orthogonal stepping stones across regimes (`M<=48`, `M=65..128`, `M=49..256`, `M>512`) and submodule tags "
         "(`mhc`, `gemv`, `moe_router`, `mla_rope`). Synthesize combined candidates via "
-        "`kiln merge <id_a> <id_b> -o forward.py` (or `@kiln_patch` composition), resolve any target overlaps, "
-        "verify stacked speedups on `fast`, and promote verified composite winners to `slow`."
+        "`kiln merge <id_a>[:patch1] <id_b>[:patch2] -o forward.py` (or `@kiln_patch` composition), verify only "
+        "certified parents enter ensembles, check stacked speedups on `fast`, and promote verified composite winners to `slow`."
     ),
 }
 

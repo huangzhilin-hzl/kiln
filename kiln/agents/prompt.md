@@ -47,15 +47,23 @@ real traffic) without changing outputs.
 - A job is rejected as `incorrect` if greedy outputs or logprobs diverge from baseline.
 - Run-to-run noise is reported as `variance_pct`; don't trust gains smaller than that.
 
+## Hardware, CUDA-Graph & Speculative Guardrails
+- **Full-Prefill CUDA Graphs**: inspect `kiln_info` (`has_prefill_cuda_graph`, `cuda_graph_backend_prefill`); when `full` prefill CUDA graphs are active, prefill patches must have zero `.item()` / `.cpu()` D2H syncs and zero uncaptured dynamic stream allocations (otherwise graph capture fails or silently falls back).
+- **PDL (`griddepcontrol`) Placement**: in multi-wave producer kernels (`grid_ctas > sm_count`), emit `launch_dependents` / `cudaTriggerProgrammaticLaunchCompletion` near **kernel exit**, never at kernel entry (launching consumer CTAs early causes them to occupy all SMs spinning on `griddepcontrol.wait` and starves remaining producer waves). After `griddepcontrol.wait()`, load dynamic activations with `has_side_effects=True` / `ld.global.cg` so LLVM cannot hoist loads ahead of the wait.
+- **Empirical `M`-Regime Crossovers**: benchmark `M<=32`, `M=33..64`, `M=65..128` (`decode_verify_65_128`, high-concurrency DSpark verify), and `M>=1024` (prefill) separately before extending custom GEMV or Triton `tl.dot` cutoffs over vendor sorted Marlin or cuBLAS WGMMA.
+- **Triton `T==1` & Sampled Speculative Parity**: never call `<scalar_arg>.to(tl.int64)` on a `@triton.jit` parameter (crashes when `T == 1` because Triton `equal_to_1` specializes it to Python `int`; use `tl.zeros((), tl.int64) + T` instead). When patching speculative decoding, update target worker, proposer, and draft sampler state atomically so `temperature=1.0` sampled traffic stays synchronized with `temperature=0` greedy probes.
+
 ## Coordinate, Lineage & Ensembling (important)
 - `kiln board` reads the shared board. `kiln board --post "..."` posts to it.
 - Read the board before each experiment. Post often: what you're about to try, results (job id +
   speedup), and dead ends. Don't duplicate someone else's in-flight idea; build on winners instead.
-- `kiln archive --tier fast` shows the Multi-Island Archive (overall + regime buckets `M<=48`, `65..256`, `M>512` +
+- `kiln archive --tier fast` shows the Multi-Island Archive (overall + regime buckets `M<=48`, `M=49..256`, `M=65..128`, `M>512` +
   submodule islands + conflict-free `merge_suggestions`).
 - `kiln checkout <job_id>` pulls a candidate into `forward.py` and records its parent lineage automatically for your next `kiln submit`.
 - `kiln diff <job_id>` (parent -> child) or `kiln diff <id_a> <id_b>` inspects diffs; `kiln lineage <job_id>` shows ancestry;
-  `kiln merge <id_a> <id_b> -o forward.py` composes orthogonal winners (or `kiln merge --prefill <id_p> --decode <id_d> -o forward.py`
-  for asymmetric PD pairs); `kiln cancel <job_id>` / `kiln withdraw <job_id> --reason "..."` cleans up bad jobs.
+  `kiln merge <id_a>[:patch1,patch2] <id_b>[:patch3] -o forward.py` composes orthogonal winners or cherry-picks specific `@kiln_patch` subsets
+  (or `kiln merge --prefill <id_p> --decode <id_d> -o forward.py` for asymmetric PD pairs);
+  `kiln certify <job_id> --patch <name> --scope "..."` records AST-bound audit certificates;
+  `kiln cancel <job_id>` / `kiln withdraw <job_id> --cascade-ast <patch> --reason "..."` cleans up bad jobs and cascades across merged ensembles.
 
 Keep iterating until you are stopped. Spend your time on optimization, not bookkeeping.

@@ -1,0 +1,30 @@
+kiln/engine/sglang_server.py
+  s_d618e6163e8fff::t_a2d232e1afcf66 385-386,389
+  s_d618e6163e8fff::t_3a51c74c3a39bb 48
+kiln/micro/snapshots.py
+  s_e77d85ff98922d::t_976fd0a69f4228 18,22-23,99,103,107-117,139,141,146-150,152-153,157,174,176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "75729079486253437e5041a71ea1cf6cae4661e4",
+  "prompts": {},
+  "sessions": {
+    "s_d618e6163e8fff": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23630-4d40-7b53-bc6c-5c4764a1a0e2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    },
+    "s_e77d85ff98922d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23634-c76c-7ee1-a9d5-c8e9e2b87417",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

@@ -679,7 +679,17 @@ def cmd_tunnel(a):
 
 
 def cmd_costmodel(a):
-    from kiln.costmodel.model import CHIPS, GB, MODELS, Workload, rank, rank_disagg
+    from kiln.costmodel.model import (
+        CHIPS,
+        GB,
+        MODELS,
+        Workload,
+        prune,
+        rank,
+        rank_disagg,
+        search_space,
+        search_spec_budget,
+    )
     if a.profile:
         from kiln.costmodel.probe import HardwareProfile
         prof = HardwareProfile.load(a.profile)
@@ -706,6 +716,49 @@ def cmd_costmodel(a):
     w = Workload(isl=a.isl, osl=a.osl, cache_hit=a.cache_hit,
                  ttft_sla_s=a.ttft, decode_tps_sla=a.tps)
     model_spec = MODELS[a.model]
+    if getattr(a, "spec_search", False):
+        top_rows = rank(model_spec, chip, w, max_chips=a.max_chips, k=1)
+        admissible = [c for c in search_space(model_spec, a.max_chips) if not prune(model_spec, c, chip)]
+        if top_rows:
+            chosen = next((c for c in admissible if c.label() == top_rows[0]["config"]), admissible[0])
+        elif admissible:
+            chosen = admissible[0]
+        else:
+            raise SystemExit("no admissible parallelism config fits this model and chip")
+        batches = [int(a.batch)] if getattr(a, "batch", None) else [1, 4, 8, 16, 32, 64, 128]
+        ctx = w.isl + w.osl
+        sweeps = [
+            search_spec_budget(
+                model_spec,
+                chosen,
+                chip,
+                b,
+                ctx,
+                max_draft_tokens=int(a.max_draft_tokens),
+                accept_rate=a.accept_rate,
+            )
+            for b in batches
+        ]
+        if a.json:
+            _print({
+                "mode": "spec_search",
+                "model": model_spec.name,
+                "chip": chip.name,
+                "config": chosen.label(),
+                "ctx_len": ctx,
+                "sweeps": [{k: v for k, v in s.items() if k != "candidates"} for s in sweeps],
+            })
+            return
+        print(f"[spec-search: {model_spec.name} on {chip.name} | {chosen.label()} | ctx={ctx}]")
+        for s in sweeps:
+            print(
+                f"B={s['batch']:<4} N*={s['optimal_draft_tokens']:<2} "
+                f"tau={s['optimal_tau']:<5.2f} "
+                f"T_draft={s['t_draft_ms']:>6.2f}ms T_verify={s['t_verify_ms']:>6.2f}ms "
+                f"S(N*)={s['optimal_speedup_vs_ar']:>5.2f}x "
+                f"TPS/u={s['optimal_tps_user']:>7.1f} TPS/tot={s['optimal_tps_total']:>9.1f}"
+            )
+        return
     if a.disagg:
         max_chips = a.max_chips if a.cluster_gpus is None else min(a.max_chips, a.cluster_gpus)
         coloc = rank(model_spec, chip, w, max_chips=max_chips, k=1)
@@ -1017,6 +1070,10 @@ def main(argv=None):
     s.add_argument("--disagg", action="store_true", help="search asymmetric xPyD Prefill/Decode disaggregated configs")
     s.add_argument("--kv-bw-gbps", type=float, default=50.0, help="inter-node KV transfer bandwidth per GPU in GB/s (default: 50)")
     s.add_argument("--cluster-gpus", type=int, help="optional total GPU budget to fit integer xPyD replicas (e.g. 16, 32)")
+    s.add_argument("--spec-search", action="store_true", help="sweep draft budgets N* across batch sizes for speculative decoding")
+    s.add_argument("--batch", type=int, help="single batch size for --spec-search (default: sweep 1..128)")
+    s.add_argument("--max-draft-tokens", type=int, default=12, help="max draft token budget N for --spec-search (default: 12)")
+    s.add_argument("--accept-rate", type=float, help="override per-position geometric acceptance probability alpha in [0, 1]")
     s.add_argument("--json", action="store_true", help="output rankings as JSON")
     s.set_defaults(f=cmd_costmodel)
 

@@ -500,3 +500,141 @@ def test_fast_tier_spec_acceptance_gate_blocks_silent_degradation_and_honors_spe
     worker._run_job(j_col)
     assert j_col.status == "incorrect"
     assert "collapsed acceptance below floor" in (j_col.error or "")
+
+
+# --------------------------------------------------------------------------- Commit 3: Speculative CostModel N* search & Profiler stage / 3-factor ceiling attribution
+def test_costmodel_spec_step_time_and_batch_dependent_budget_search(capsys):
+    import json
+    import kiln.cli as cli_mod
+    from kiln.costmodel.model import (
+        CHIPS,
+        MODELS,
+        ParallelConfig,
+        expected_accept_length,
+        search_spec_budget,
+        spec_step_time,
+    )
+    from kiln.costmodel.probe import HardwareProfile
+
+    m_ink = MODELS["inkling2-mini"]
+    assert expected_accept_length(m_ink, 0) == pytest.approx(1.0)
+    assert expected_accept_length(m_ink, m_ink.spec_draft_tokens) == pytest.approx(m_ink.mtp_accept)
+    assert expected_accept_length(m_ink, 1) > 1.0
+    assert expected_accept_length(m_ink, 12) >= expected_accept_length(m_ink, m_ink.spec_draft_tokens)
+
+    # Analytical verification width inflates MoE expert activation at B=1 and amortizes strongly at B=16
+    b300 = HardwareProfile.load("profiles/b300_hw_profile.json").to_chip_spec()
+    c1 = ParallelConfig(1, 1, 1, 1)
+    s0_b1 = spec_step_time(m_ink, c1, b300, batch=1, ctx_len=8192, draft_tokens=0)
+    s7_b1 = spec_step_time(m_ink, c1, b300, batch=1, ctx_len=8192, draft_tokens=7)
+    assert s0_b1["t_draft_s"] == 0.0 and s0_b1["speedup_vs_ar"] == pytest.approx(1.0)
+    assert s7_b1["t_draft_s"] > 0.0
+    assert s7_b1["t_verify_s"] > s0_b1["t_verify_s"]
+    assert s7_b1["verify_width"] == 8
+
+    s7_b16 = spec_step_time(m_ink, c1, b300, batch=16, ctx_len=8192, draft_tokens=7)
+    assert s7_b16["speedup_vs_ar"] > 2.5
+
+    # As batch scales into compute/MoE saturation on H20-3e, optimal draft budget N* shrinks cleanly
+    h20 = HardwareProfile.load("profiles/h20_3e_hw_profile.json").to_chip_spec()
+    m_dsv = MODELS["deepseek-v4.1-flash"]
+    c8 = ParallelConfig(8, 1, 1, 8)
+    low_b = search_spec_budget(m_dsv, c8, h20, batch=1, ctx_len=9216, max_draft_tokens=10)
+    high_b = search_spec_budget(m_dsv, c8, h20, batch=128, ctx_len=9216, max_draft_tokens=10)
+    assert low_b["optimal_draft_tokens"] > 0
+    assert low_b["optimal_speedup_vs_ar"] > 1.3
+    assert low_b["optimal_draft_tokens"] >= high_b["optimal_draft_tokens"]
+    assert low_b["optimal_speedup_vs_ar"] > high_b["optimal_speedup_vs_ar"]
+
+    # CLI `--spec-search --json` outputs sweep across batch sizes
+    cli_mod.main([
+        "costmodel",
+        "--model", "inkling2-mini",
+        "-p", "profiles/b300_hw_profile.json",
+        "--max-chips", "1",
+        "--spec-search",
+        "--max-draft-tokens", "8",
+        "--json",
+    ])
+    out = json.loads(capsys.readouterr().out)
+    assert out["mode"] == "spec_search"
+    assert out["model"] == "inkling2-mini"
+    assert len(out["sweeps"]) == 7
+    assert all("optimal_draft_tokens" in row and "optimal_speedup_vs_ar" in row for row in out["sweeps"])
+
+
+def test_profiler_spec_stage_attribution_and_three_factor_ceiling():
+    from kiln.costmodel.probe import HardwareProfile
+    from kiln.engine.vllm_profiler import (
+        analyze_trace_events,
+        compute_roofline_attribution,
+        diff_traces,
+        format_trace_report,
+    )
+
+    # Trace combining CPU user_annotation spans + CUDA-graph kernel naming (draft / verify / sample_bookkeeping)
+    base_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "dspark_propose_step", "ts": 0.0, "dur": 400.0},
+        {"ph": "X", "cat": "kernel", "name": "cutlass_fp8_gemm_small", "ts": 10.0, "dur": 180.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "dspark_embed_block_kernel", "ts": 200.0, "dur": 150.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "gumbel_rejection_sample_kernel", "ts": 410.0, "dur": 90.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "flashinfer_mla_verify_attn", "ts": 600.0, "dur": 500.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "humming_moe_grouped_gemm", "ts": 1120.0, "dur": 680.0, "args": {"stream": 7}},
+    ]
+    cand_events = [
+        {"ph": "X", "cat": "user_annotation", "name": "dspark_propose_step", "ts": 0.0, "dur": 250.0},
+        {"ph": "X", "cat": "kernel", "name": "cutlass_fp8_gemm_small", "ts": 10.0, "dur": 120.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "dspark_embed_block_kernel", "ts": 140.0, "dur": 60.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "gumbel_rejection_sample_kernel", "ts": 260.0, "dur": 40.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "flashinfer_mla_verify_attn", "ts": 350.0, "dur": 500.0, "args": {"stream": 7}},
+        {"ph": "X", "cat": "kernel", "name": "humming_moe_grouped_gemm", "ts": 860.0, "dur": 640.0, "args": {"stream": 7}},
+    ]
+
+    base_ana = analyze_trace_events(base_events, trace_path="base.json")
+    cand_ana = analyze_trace_events(cand_events, trace_path="cand.json")
+    assert base_ana is not None and cand_ana is not None
+
+    # Annotation span assigned `cutlass_fp8_gemm_small` inside `dspark_propose_step` to "draft"!
+    assert base_ana.stage_us["draft"] == pytest.approx(330.0)
+    assert base_ana.stage_us["sample_bookkeeping"] == pytest.approx(90.0)
+    assert base_ana.stage_us["verify"] == pytest.approx(1180.0)
+    assert base_ana.stage_launches == {"draft": 2, "sample_bookkeeping": 1, "verify": 2}
+
+    # Round-trip serialization preserves stage breakdown
+    restored = type(cand_ana).from_dict(cand_ana.to_dict())
+    assert restored.stage_us == pytest.approx(cand_ana.stage_us)
+    assert restored.stage_launches == cand_ana.stage_launches
+
+    td = diff_traces(cand_ana, base_ana)
+    assert td["stage_delta_ms"]["draft"] == pytest.approx(-0.15)
+    assert td["stage_delta_ms"]["sample_bookkeeping"] == pytest.approx(-0.05)
+    assert td["stage_delta_ms"]["verify"] == pytest.approx(-0.04)
+
+    hw = HardwareProfile.load("profiles/b300_hw_profile.json")
+    rf = compute_roofline_attribution(
+        cand_ana,
+        hw,
+        model_name="inkling2-mini",
+        tp_size=1,
+        decode_tps=2400.0,
+        prefill_tps=80_000.0,
+        batch_size=16,
+        spec_accept_length=3.6,
+        spec_verify_tokens=8,
+    )
+    assert rf is not None
+    sc = rf["spec_ceiling"]
+    assert sc is not None
+    assert sc["tau"] == pytest.approx(3.6)
+    assert sc["tau_best"] == pytest.approx(8.0)
+    assert sc["f_tau"] == pytest.approx(8.0 / 3.6, rel=1e-3)
+    assert sc["f_kernel"] >= 1.0
+    assert sc["f_engine"] >= 1.0
+    assert sc["f_ceiling"] == pytest.approx(sc["f_tau"] * sc["f_kernel"] * sc["f_engine"], rel=1e-2)
+    assert sc["primary_direction"] in ("spec_policy_or_drafter", "kernel", "engine_or_graph")
+    assert set(sc["stage_share_pct"]) == {"draft", "verify", "sample_bookkeeping"}
+
+    rep = format_trace_report(cand_ana, base_ana, rf)
+    assert "[Spec Stages]" in rep
+    assert "[Spec Ceiling]" in rep
+    assert "focus=" in rep

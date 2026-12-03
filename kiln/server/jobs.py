@@ -1167,6 +1167,12 @@ class TierWorker:
                     extra["union_busy_ms"] = td["cand_union_busy_ms"]
                 if td.get("delta_bubble_pct") is not None:
                     extra["bubble_delta_pct"] = td["delta_bubble_pct"]
+            eff_bt = extra.get("effective_batch_tokens")
+            spec_verify_toks = (
+                max(1, int(eff_bt) // max(1, len(self.requests)))
+                if isinstance(eff_bt, (int, float)) and eff_bt > 0 and self.requests
+                else None
+            )
             rf = compute_roofline_attribution(
                 cand_trace,
                 self.hw_profile,
@@ -1175,6 +1181,8 @@ class TierWorker:
                 decode_tps=m.decode_tps,
                 prefill_tps=m.prefill_tps,
                 batch_size=len(self.requests),
+                spec_accept_length=extra.get("spec_accept_length"),
+                spec_verify_tokens=spec_verify_toks,
             )
             if rf is not None:
                 extra["roofline"] = rf

@@ -8,7 +8,7 @@ import re
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("collective_mhc", ("nccl", "all_reduce", "allreduce", "reduce_scatter", "all_gather", "all_to_all", "alltoall", "multicast", "mhc", "lamport", "symm")),
@@ -18,6 +18,27 @@ _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("norm_rope_act", ("rmsnorm", "layernorm", "rope", "rotary", "silu", "swiglu", "gelu", "norm", "softmax")),
 )
 
+_SPEC_DRAFT_NEEDLES: tuple[str, ...] = (
+    "dspark",
+    "draft",
+    "markov",
+    "eagle",
+    "mtp",
+    "embed_block",
+    "propose",
+    "dflash",
+    "dfly",
+)
+_SPEC_SAMPLE_NEEDLES: tuple[str, ...] = (
+    "gumbel",
+    "rejection_sample",
+    "spec_sample",
+    "verify_accept",
+    "draft_logits",
+    "bonus_token",
+)
+_SPEC_ANNOTATION_CATS = frozenset({"user_annotation", "gpu_user_annotation", "python_function", "cpu_op"})
+
 
 def classify_kernel_category(name: str) -> str:
     """Map a CUDA/Triton kernel name to a coarse execution category."""
@@ -26,6 +47,24 @@ def classify_kernel_category(name: str) -> str:
         if any(tok in low for tok in needles):
             return category
     return "other"
+
+
+def classify_spec_stage(name: str, active_annotations: Sequence[str] = ()) -> str:
+    """Classify a kernel into speculative stage: `'draft'`, `'verify'`, or `'sample_bookkeeping'`."""
+    for ann in active_annotations:
+        alow = ann.lower()
+        if any(tok in alow for tok in ("rejection", "spec_sample", "verify_accept", "gumbel")):
+            return "sample_bookkeeping"
+        if any(tok in alow for tok in _SPEC_DRAFT_NEEDLES) or "speculator" in alow:
+            return "draft"
+        if "verify" in alow or "target_forward" in alow:
+            return "verify"
+    low = name.lower()
+    if any(tok in low for tok in _SPEC_SAMPLE_NEEDLES):
+        return "sample_bookkeeping"
+    if any(tok in low for tok in _SPEC_DRAFT_NEEDLES):
+        return "draft"
+    return "verify"
 
 
 @dataclass
@@ -53,6 +92,8 @@ class TraceAnalysis:
     num_streams: int
     category_us: dict[str, float]
     kernels: list[KernelStat]
+    stage_us: dict[str, float] = field(default_factory=dict)
+    stage_launches: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +110,8 @@ class TraceAnalysis:
             "comm_contention_pct": round(self.comm_contention_pct, 3),
             "num_streams": int(self.num_streams),
             "category_us": {k: round(v, 3) for k, v in self.category_us.items()},
+            "stage_us": {k: round(v, 3) for k, v in self.stage_us.items()},
+            "stage_launches": {k: int(v) for k, v in self.stage_launches.items()},
             "kernels": [asdict(k) for k in self.kernels],
         }
 
@@ -98,6 +141,8 @@ class TraceAnalysis:
             comm_contention_pct=float(data.get("comm_contention_pct", 0.0)),
             num_streams=int(data.get("num_streams", 0)),
             category_us={str(k): float(v) for k, v in (data.get("category_us") or {}).items()},
+            stage_us={str(k): float(v) for k, v in (data.get("stage_us") or {}).items()},
+            stage_launches={str(k): int(v) for k, v in (data.get("stage_launches") or {}).items()},
             kernels=kernels,
         )
 
@@ -179,11 +224,39 @@ def analyze_trace_events(
     events: Iterable[dict[str, Any]],
     trace_path: str = "<memory>",
 ) -> TraceAnalysis | None:
-    """Aggregate kernel durations, launch counts, bubbles, and multi-stream contention."""
+    """Aggregate kernel durations, launch counts, bubbles, speculative stages, and stream contention."""
+    event_list = list(events)
+    ann_spans: list[tuple[float, float, str]] = []
+    for ev in event_list:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("cat") or "").lower() not in _SPEC_ANNOTATION_CATS:
+            continue
+        ts = ev.get("ts")
+        dur = ev.get("dur")
+        if not (isinstance(ts, (int, float)) and not isinstance(ts, bool)):
+            continue
+        if not (isinstance(dur, (int, float)) and not isinstance(dur, bool) and float(dur) > 0):
+            continue
+        aname = str(ev.get("name") or "")
+        alow = aname.lower()
+        if (
+            any(tok in alow for tok in _SPEC_DRAFT_NEEDLES)
+            or any(tok in alow for tok in _SPEC_SAMPLE_NEEDLES)
+            or "speculator" in alow
+            or "rejection" in alow
+            or "verify" in alow
+            or "target_forward" in alow
+        ):
+            s = float(ts)
+            ann_spans.append((s, s + float(dur), aname))
+
     dur_by_kernel: dict[str, float] = defaultdict(float)
     launches_by_kernel: dict[str, int] = defaultdict(int)
     streams_by_kernel: dict[str, set[str]] = defaultdict(set)
     category_us: dict[str, float] = defaultdict(float)
+    stage_us: dict[str, float] = defaultdict(float)
+    stage_launches: dict[str, int] = defaultdict(int)
 
     all_intervals: list[tuple[float, float]] = []
     stream_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -191,7 +264,7 @@ def analyze_trace_events(
     stream_compute_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
     stream_comm_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
 
-    for ev in events:
+    for ev in event_list:
         if not isinstance(ev, dict) or ev.get("cat") != "kernel" or "dur" not in ev:
             continue
         try:
@@ -204,13 +277,22 @@ def analyze_trace_events(
         cat = classify_kernel_category(name)
         stream = _event_stream(ev)
 
+        active_anns: list[str] = []
+        ts = ev.get("ts")
+        if ann_spans and isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            ks = float(ts)
+            ke = ks + max(dur, 0.0)
+            active_anns = [aname for s, e, aname in ann_spans if ks < e and ke > s]
+        stage = classify_spec_stage(name, active_anns)
+
         dur_by_kernel[name] += dur
         launches_by_kernel[name] += 1
         streams_by_kernel[name].add(stream)
         category_us[cat] += dur
+        stage_us[stage] += dur
+        stage_launches[stage] += 1
         stream_dur[stream] += dur
 
-        ts = ev.get("ts")
         if isinstance(ts, (int, float)) and not isinstance(ts, bool) and dur > 0:
             start = float(ts)
             end = start + dur
@@ -282,6 +364,8 @@ def analyze_trace_events(
         comm_contention_pct=comm_contention_pct,
         num_streams=max(len(stream_dur), 1),
         category_us=dict(sorted(category_us.items(), key=lambda kv: kv[1], reverse=True)),
+        stage_us=dict(sorted(stage_us.items(), key=lambda kv: kv[1], reverse=True)),
+        stage_launches=dict(stage_launches),
         kernels=kernels,
     )
 
@@ -320,6 +404,7 @@ def diff_traces(
             "comm_contention_pct": round(candidate.comm_contention_pct, 2),
             "kernel_deltas": [],
             "category_delta_ms": {},
+            "stage_delta_ms": {},
         }
 
     cand_map = {k.name: k for k in candidate.kernels}
@@ -362,6 +447,11 @@ def diff_traces(
         cat: round((candidate.category_us.get(cat, 0.0) - baseline.category_us.get(cat, 0.0)) / 1000.0, 3)
         for cat in sorted(cats)
     }
+    stages = set(candidate.stage_us) | set(baseline.stage_us)
+    stage_delta_ms = {
+        st: round((candidate.stage_us.get(st, 0.0) - baseline.stage_us.get(st, 0.0)) / 1000.0, 3)
+        for st in sorted(stages)
+    }
     cand_ms_tot = candidate.total_kernel_us / 1000.0
     base_ms_tot = baseline.total_kernel_us / 1000.0
     k_speedup = (base_ms_tot / cand_ms_tot) if cand_ms_tot > 0 and base_ms_tot > 0 else None
@@ -390,6 +480,7 @@ def diff_traces(
         "overlap_pct": round(candidate.overlap_pct, 2),
         "comm_contention_pct": round(candidate.comm_contention_pct, 2),
         "category_delta_ms": cat_delta_ms,
+        "stage_delta_ms": stage_delta_ms,
         "kernel_deltas": deltas[:top_k],
     }
 
@@ -434,6 +525,92 @@ def _interp_curve(rows: list[dict[str, Any]], x_key: str, y_key: str, x: float) 
     return pts[-1][1]
 
 
+def compute_spec_ceiling_factors(
+    analysis: TraceAnalysis | None,
+    *,
+    m_spec: Any | None = None,
+    hbm_peak_gbps: float | None = None,
+    active_bytes_per_rank: float | None = None,
+    decode_tps: float | None = None,
+    batch_size: int | None = None,
+    spec_accept_length: float | None = None,
+    spec_verify_tokens: int | None = None,
+    spec_max_draft_tokens: int | None = None,
+) -> dict[str, Any] | None:
+    """Compute SpecPilot / LiveSpec 3-factor ceiling decomposition: `F_ceiling = F_tau * F_kernel * F_engine`."""
+    has_spec_stages = bool(
+        analysis is not None
+        and (analysis.stage_us.get("draft", 0.0) > 0 or analysis.stage_us.get("sample_bookkeeping", 0.0) > 0)
+    )
+    has_spec_accept = bool(spec_accept_length is not None and float(spec_accept_length) > 1.0)
+    has_model_spec = bool(m_spec is not None and getattr(m_spec, "mtp_accept", 1.0) > 1.0)
+    if not (has_spec_stages or has_spec_accept or has_model_spec):
+        return None
+
+    tau = (
+        float(spec_accept_length)
+        if (spec_accept_length is not None and float(spec_accept_length) > 0)
+        else max(1.0, float(getattr(m_spec, "mtp_accept", 1.0) if m_spec is not None else 1.0))
+    )
+    verify_toks = max(1, int(spec_verify_tokens or 1))
+    if spec_max_draft_tokens is not None:
+        max_draft = max(0, int(spec_max_draft_tokens))
+    elif m_spec is not None and int(getattr(m_spec, "spec_draft_tokens", 0) or 0) > 0:
+        max_draft = int(m_spec.spec_draft_tokens)
+    else:
+        max_draft = max(0, verify_toks - 1)
+    tau_best = max(tau, float(max_draft + 1) if max_draft > 0 else tau)
+    f_tau = tau_best / max(tau, 1e-6)
+
+    t_kernel_floor_us: float | None = None
+    t_step_wall_us: float | None = None
+    if active_bytes_per_rank and hbm_peak_gbps and hbm_peak_gbps > 0:
+        # 90% achieved HBM ceiling lower bound for active per-step weight bytes moved.
+        t_kernel_floor_us = (float(active_bytes_per_rank) / (0.90 * float(hbm_peak_gbps) * 1e9)) * 1e6
+    if decode_tps and decode_tps > 0 and batch_size and batch_size > 0:
+        t_step_wall_us = (float(batch_size) * tau / float(decode_tps)) * 1e6
+
+    f_engine = 1.0
+    f_kernel = 1.0
+    if analysis is not None and analysis.busy_us > 0:
+        span = max(float(analysis.span_us), float(analysis.busy_us))
+        busy_frac = min(1.0, max(1e-3, float(analysis.busy_us) / span))
+        f_engine = max(1.0, 1.0 / busy_frac)
+        if t_kernel_floor_us is not None and t_kernel_floor_us > 0:
+            t_prof_step_us = (t_step_wall_us * busy_frac) if t_step_wall_us is not None else float(analysis.busy_us)
+            f_kernel = max(1.0, t_prof_step_us / t_kernel_floor_us)
+    elif t_step_wall_us is not None and t_kernel_floor_us is not None and t_kernel_floor_us > 0:
+        f_kernel = max(1.0, t_step_wall_us / t_kernel_floor_us)
+
+    f_ceiling = f_tau * f_kernel * f_engine
+    primary_direction = max(
+        (
+            ("spec_policy_or_drafter", f_tau),
+            ("kernel", f_kernel),
+            ("engine_or_graph", f_engine),
+        ),
+        key=lambda kv: kv[1],
+    )[0]
+
+    stage_share_pct: dict[str, float] = {}
+    if analysis is not None and analysis.total_kernel_us > 0 and analysis.stage_us:
+        for st, us in analysis.stage_us.items():
+            stage_share_pct[st] = round(100.0 * float(us) / float(analysis.total_kernel_us), 2)
+
+    return {
+        "tau": round(tau, 4),
+        "tau_best": round(tau_best, 4),
+        "f_tau": round(f_tau, 4),
+        "f_kernel": round(f_kernel, 4),
+        "f_engine": round(f_engine, 4),
+        "f_ceiling": round(f_ceiling, 4),
+        "primary_direction": primary_direction,
+        "t_step_wall_us": round(t_step_wall_us, 2) if t_step_wall_us is not None else None,
+        "t_kernel_floor_us": round(t_kernel_floor_us, 2) if t_kernel_floor_us is not None else None,
+        "stage_share_pct": stage_share_pct,
+    }
+
+
 def compute_roofline_attribution(
     analysis: TraceAnalysis | None,
     hw_profile: Any | None,
@@ -443,6 +620,9 @@ def compute_roofline_attribution(
     decode_tps: float | None = None,
     prefill_tps: float | None = None,
     batch_size: int | None = None,
+    spec_accept_length: float | None = None,
+    spec_verify_tokens: int | None = None,
+    spec_max_draft_tokens: int | None = None,
 ) -> dict[str, Any] | None:
     """Attribute trace and throughput metrics against measured `hw_profile.json` hardware ceilings."""
     if hw_profile is None:
@@ -490,20 +670,39 @@ def compute_roofline_attribution(
     achieved_decode_hbm_gbps: float | None = None
     hbm_roofline_pct: float | None = None
     hbm_headroom_pct: float | None = None
+    active_bytes_per_rank: float | None = None
     m_spec = _match_model_spec(model_name)
+    verify_toks = max(1, int(spec_verify_tokens or 1))
+    eff_accept = (
+        float(spec_accept_length)
+        if (spec_accept_length is not None and float(spec_accept_length) > 0)
+        else float(getattr(m_spec, "mtp_accept", 1.0) if m_spec is not None else 1.0)
+    )
     if m_spec is not None and decode_tps and decode_tps > 0 and batch_size and batch_size > 0 and hbm_peak_gbps:
         tp = max(1, int(tp_size))
         attn_bytes = m_spec.attn_params() * m_spec.bytes_per_param / tp
         if m_spec.is_moe:
-            touched = min(m_spec.experts, batch_size * m_spec.top_k) + m_spec.shared_experts
+            touched = min(m_spec.experts, batch_size * verify_toks * m_spec.top_k) + m_spec.shared_experts
             ffn_bytes = 3 * m_spec.hidden * m_spec.expert_inter * touched * m_spec.bytes_per_param / tp
         else:
             ffn_bytes = m_spec.ffn_params_total() * m_spec.bytes_per_param / tp
         active_bytes_per_rank = m_spec.layers * (attn_bytes + ffn_bytes)
-        steps_per_s = float(decode_tps) / max(1.0, float(batch_size) * float(getattr(m_spec, "mtp_accept", 1.0)))
+        steps_per_s = float(decode_tps) / max(1.0, float(batch_size) * max(1.0, eff_accept))
         achieved_decode_hbm_gbps = (active_bytes_per_rank * steps_per_s) / 1e9
         hbm_roofline_pct = 100.0 * achieved_decode_hbm_gbps / hbm_peak_gbps
         hbm_headroom_pct = max(0.0, 100.0 - hbm_roofline_pct)
+
+    spec_ceiling = compute_spec_ceiling_factors(
+        analysis,
+        m_spec=m_spec,
+        hbm_peak_gbps=hbm_peak_gbps,
+        active_bytes_per_rank=active_bytes_per_rank,
+        decode_tps=decode_tps,
+        batch_size=batch_size,
+        spec_accept_length=spec_accept_length,
+        spec_verify_tokens=spec_verify_tokens,
+        spec_max_draft_tokens=spec_max_draft_tokens,
+    )
 
     bottleneck_flags: list[str] = []
     hints: list[str] = []
@@ -567,6 +766,7 @@ def compute_roofline_attribution(
         "cudagraph_per_kernel_us": round(cg_per_kernel_us, 2) if cg_per_kernel_us is not None else None,
         "eager_launch_us": round(eager_launch_us, 2) if eager_launch_us is not None else None,
         "prefill_tps": round(float(prefill_tps), 2) if prefill_tps else None,
+        "spec_ceiling": spec_ceiling,
         "bottleneck_flags": bottleneck_flags,
         "hints": hints,
     }
@@ -594,6 +794,17 @@ def format_trace_report(
             f"bubble={analysis.bubble_pct:.1f}% overlap={analysis.overlap_pct:.1f}% "
             f"comm_contention={analysis.comm_contention_pct:.1f}%"
         )
+
+    if analysis.stage_us and (
+        analysis.stage_us.get("draft", 0.0) > 0 or analysis.stage_us.get("sample_bookkeeping", 0.0) > 0
+    ):
+        st_parts = [
+            f"{st}={us / 1000.0:.2f}ms ({100.0 * us / total:.1f}%, x{analysis.stage_launches.get(st, 0)})"
+            for st, us in analysis.stage_us.items()
+            if us > 0
+        ]
+        if st_parts:
+            lines.append("[Spec Stages] " + " | ".join(st_parts))
 
     if baseline is not None:
         td = diff_traces(analysis, baseline, top_k=min(top_k, 8))
@@ -627,6 +838,14 @@ def format_trace_report(
             parts.append("flags=" + ",".join(roofline["bottleneck_flags"]))
         if parts:
             lines.append("[Roofline Gap] " + " | ".join(parts))
+        sc = roofline.get("spec_ceiling")
+        if isinstance(sc, dict):
+            lines.append(
+                f"[Spec Ceiling] F_ceiling={sc['f_ceiling']:.2f}x "
+                f"(F_tau={sc['f_tau']:.2f}x [{sc['tau']:.2f}/{sc['tau_best']:.2f}], "
+                f"F_kernel={sc['f_kernel']:.2f}x, F_engine={sc['f_engine']:.2f}x) -> "
+                f"focus={sc['primary_direction']}"
+            )
         for h in roofline.get("hints", ())[:3]:
             lines.append(f"  hint: {h}")
 

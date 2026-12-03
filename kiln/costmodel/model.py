@@ -14,6 +14,7 @@ replace `ChipSpec` numbers with *measured* GEMM / HBM / collective throughput
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import asdict, dataclass, field
 
 GB = 1e9
@@ -75,6 +76,9 @@ class ModelSpec:
     bytes_per_param: float = 2.0
     kv_bytes: float = 2.0
     mtp_accept: float = 1.0     # tokens per decode step (speculative / MTP acceptance)
+    spec_draft_tokens: int = 0  # default draft tokens K (verify width = K + 1; 0 when non-speculative)
+    draft_layer_frac: float = 0.04  # draft compute/bytes per step relative to 1 target decode pass
+    draft_parallel: bool = False    # True for block-parallel drafters (DFlash/DFly/DSpark block); False for K-step sequential
     # Optional architectural overrides (e.g. DeepSeek-V4.1-Flash CED + CSA2 + Engram):
     total_weight_bytes: float | None = None
     prefill_layer_frac: float = 1.0
@@ -287,6 +291,147 @@ def pass_time(m: ModelSpec, c: ParallelConfig, chip: ChipSpec, batch: int,
     return eff_layers * (t_layer + comm) + lm_head
 
 
+# --------------------------------------------------------------------------- speculative modeling
+def _infer_spec_alpha(m: ModelSpec) -> float:
+    """Solve geometric per-position acceptance rate `alpha` matching `(m.mtp_accept, base_k)`."""
+    if m.mtp_accept <= 1.0:
+        return 0.0
+    base_k = m.spec_draft_tokens if m.spec_draft_tokens > 0 else max(1, math.ceil(m.mtp_accept - 1.0))
+    target = min(float(m.mtp_accept), float(base_k + 1))
+    if target >= base_k + 1 - 1e-9:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        val = (1.0 - mid ** (base_k + 1)) / (1.0 - mid) if mid < 1.0 - 1e-12 else float(base_k + 1)
+        if val < target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def expected_accept_length(
+    m: ModelSpec,
+    draft_tokens: int,
+    accept_rate: float | None = None,
+) -> float:
+    """Expected accepted tokens per verify step `tau(N)` under a geometric acceptance curve."""
+    n_draft = max(0, int(draft_tokens))
+    if n_draft == 0:
+        return 1.0
+    if accept_rate is not None:
+        alpha = max(0.0, min(1.0, float(accept_rate)))
+        if alpha >= 1.0 - 1e-9:
+            return float(n_draft + 1)
+        return (1.0 - alpha ** (n_draft + 1)) / (1.0 - alpha)
+    if m.mtp_accept <= 1.0:
+        return 1.0
+    base_k = m.spec_draft_tokens if m.spec_draft_tokens > 0 else max(1, math.ceil(m.mtp_accept - 1.0))
+    if n_draft == base_k:
+        return float(m.mtp_accept)
+    alpha = _infer_spec_alpha(m)
+    if alpha >= 1.0 - 1e-9:
+        return float(n_draft + 1)
+    return (1.0 - alpha ** (n_draft + 1)) / (1.0 - alpha)
+
+
+def spec_step_time(
+    m: ModelSpec,
+    c: ParallelConfig,
+    chip: ChipSpec,
+    batch: int,
+    ctx_len: int,
+    draft_tokens: int | None = None,
+    accept_rate: float | None = None,
+) -> dict[str, float]:
+    """Model one speculative cycle: `T_step(N) = T_draft(N) + T_verify(N+1)` and `S(N)` vs AR."""
+    if draft_tokens is not None:
+        n_draft = max(0, int(draft_tokens))
+    elif m.mtp_accept <= 1.0 and m.spec_draft_tokens <= 0:
+        n_draft = 0
+    else:
+        n_draft = m.spec_draft_tokens if m.spec_draft_tokens > 0 else max(1, math.ceil(m.mtp_accept - 1.0))
+
+    t_ar = pass_time(m, c, chip, batch, 1, ctx_len, prefill=False)
+    if n_draft == 0:
+        t_verify = t_ar
+        t_draft = 0.0
+        tau = 1.0
+    else:
+        verify_width = n_draft + 1
+        t_verify = pass_time(m, c, chip, batch, verify_width, ctx_len, prefill=False)
+        draft_passes = 1 if m.draft_parallel else n_draft
+        draft_toks_per_seq = verify_width if m.draft_parallel else 1
+        t_draft_one = pass_time(m, c, chip, batch, draft_toks_per_seq, ctx_len, prefill=False) * max(
+            0.0, float(m.draft_layer_frac)
+        )
+        t_draft = draft_passes * t_draft_one
+        tau = expected_accept_length(m, n_draft, accept_rate=accept_rate)
+
+    t_step = t_draft + t_verify
+    decode_tps_user = tau / max(t_step, 1e-12)
+    decode_tps_total = batch * decode_tps_user
+    speedup_vs_ar = (tau * t_ar) / max(t_step, 1e-12)
+    return {
+        "draft_tokens": n_draft,
+        "verify_width": n_draft + 1,
+        "tau": tau,
+        "t_ar_s": t_ar,
+        "t_draft_s": t_draft,
+        "t_verify_s": t_verify,
+        "t_step_s": t_step,
+        "decode_tps_user": decode_tps_user,
+        "decode_tps_total": decode_tps_total,
+        "speedup_vs_ar": speedup_vs_ar,
+    }
+
+
+def search_spec_budget(
+    m: ModelSpec,
+    c: ParallelConfig,
+    chip: ChipSpec,
+    batch: int,
+    ctx_len: int,
+    *,
+    max_draft_tokens: int = 12,
+    accept_rate: float | None = None,
+) -> dict:
+    """Sweep draft token budgets `N in 0..max_draft_tokens` and return optimal `N* = argmax S(N)`."""
+    n_max = max(0, int(max_draft_tokens))
+    candidates = [
+        spec_step_time(m, c, chip, batch, ctx_len, draft_tokens=n, accept_rate=accept_rate)
+        for n in range(0, n_max + 1)
+    ]
+    best = max(candidates, key=lambda row: (row["speedup_vs_ar"], -row["draft_tokens"]))
+    return {
+        "config": c.label(),
+        "batch": int(batch),
+        "ctx_len": int(ctx_len),
+        "optimal_draft_tokens": int(best["draft_tokens"]),
+        "optimal_verify_width": int(best["verify_width"]),
+        "optimal_tau": round(float(best["tau"]), 4),
+        "optimal_speedup_vs_ar": round(float(best["speedup_vs_ar"]), 4),
+        "optimal_tps_user": round(float(best["decode_tps_user"]), 2),
+        "optimal_tps_total": round(float(best["decode_tps_total"]), 2),
+        "t_ar_ms": round(float(best["t_ar_s"]) * 1000.0, 4),
+        "t_draft_ms": round(float(best["t_draft_s"]) * 1000.0, 4),
+        "t_verify_ms": round(float(best["t_verify_s"]) * 1000.0, 4),
+        "t_step_ms": round(float(best["t_step_s"]) * 1000.0, 4),
+        "candidates": candidates,
+    }
+
+
+def _best_decode_step(m: ModelSpec, c: ParallelConfig, chip: ChipSpec, batch: int, ctx_len: int) -> tuple[float, float]:
+    """Return `(t_step_s, tau)` for decode, falling back to `N=0` AR if speculation hurts at large batch."""
+    if m.mtp_accept <= 1.0 and m.spec_draft_tokens <= 0:
+        return pass_time(m, c, chip, batch, 1, ctx_len, prefill=False), 1.0
+    step_spec = spec_step_time(m, c, chip, batch, ctx_len)
+    step_ar = spec_step_time(m, c, chip, batch, ctx_len, draft_tokens=0)
+    best = step_spec if step_spec["decode_tps_user"] >= step_ar["decode_tps_user"] else step_ar
+    return float(best["t_step_s"]), float(best["tau"])
+
+
 # --------------------------------------------------------------------------- throughput
 @dataclass
 class Estimate:
@@ -322,20 +467,20 @@ def estimate(m: ModelSpec, c: ParallelConfig, chip: ChipSpec, w: Workload) -> Es
         cp, tp_ = b, t
         b *= 2
     # decode: largest batch meeting per-user TPS
-    cd, td = 0, None
+    cd, td, tau_eff = 0, None, 1.0
     b = 1
     while b <= c_mem:
-        t = pass_time(m, c, chip, b, 1, ctx, prefill=False)
-        if m.mtp_accept / t < w.decode_tps_sla:
+        t, tau_b = _best_decode_step(m, c, chip, b, ctx)
+        if tau_b / t < w.decode_tps_sla:
             break
-        cd, td = b, t
+        cd, td, tau_eff = b, t, tau_b
         b *= 2
     if not cp or not cd:
         return None
     tau_p = c.n * tp_ * 1 / cp
-    tau_d = c.n * td * (w.osl / m.mtp_accept) / cd
+    tau_d = c.n * td * (w.osl / tau_eff) / cd
     tpm = 60 * (w.isl + w.osl) / (tau_p + tau_d)
-    return Estimate(c.label(), c.n, cp, cd, tp_, m.mtp_accept / td, tpm)
+    return Estimate(c.label(), c.n, cp, cd, tp_, tau_eff / td, tpm)
 
 
 def rank(m: ModelSpec, chip: ChipSpec, w: Workload, max_chips: int = 64, k: int = 5) -> list[dict]:
@@ -406,13 +551,13 @@ def estimate_disagg(
         b *= 2
 
     # Decode: largest batch meeting per-user interactivity SLA.
-    cd, td = 0, None
+    cd, td, tau_eff = 0, None, 1.0
     b = 1
     while b <= c_mem_d:
-        t = pass_time(m, c_d, chip, b, 1, ctx, prefill=False)
-        if m.mtp_accept / t < w.decode_tps_sla:
+        t, tau_b = _best_decode_step(m, c_d, chip, b, ctx)
+        if tau_b / t < w.decode_tps_sla:
             break
-        cd, td = b, t
+        cd, td, tau_eff = b, t, tau_b
         b *= 2
 
     if not cp or not cd or tp_ is None or td is None:
@@ -420,7 +565,7 @@ def estimate_disagg(
 
     # Steady-state replica request rates (async KV DMA overlaps subsequent prefill compute).
     p_step = max(tp_, tkv_)
-    d_total = td * (w.osl / m.mtp_accept)
+    d_total = td * (w.osl / tau_eff)
     r_p = cp / max(p_step, 1e-12)
     r_d = cd / max(d_total, 1e-12)
 
@@ -462,7 +607,7 @@ def estimate_disagg(
         decode_batch=cd,
         ttft_s=tp_ + tkv_,
         kv_xfer_ms=tkv_ * 1000.0,
-        decode_tps_user=m.mtp_accept / td,
+        decode_tps_user=tau_eff / td,
         tpm_per_chip=best_tpm,
         tpm_ideal_per_chip=tpm_ideal,
     )
@@ -512,6 +657,7 @@ MODELS = {
         "deepseek-v4.1-flash", layers=40, hidden=5120, heads=64, kv_heads=1, head_dim=128,
         vocab=129280, experts=256, top_k=8, expert_inter=2304, shared_experts=1,
         bytes_per_param=0.7, kv_bytes=0.5, mtp_accept=3.2,
+        spec_draft_tokens=5, draft_layer_frac=0.05, draft_parallel=True,
         total_weight_bytes=510 * GB, prefill_layer_frac=0.5, kv_bytes_per_tok=890.0, dsv41_dspark=True,
     ),
     # Amazon Ergo: 1.1T MoE (55B active, 256 non-gated ReLU^2 MXFP4 routed experts + 1 BF16 shared,
@@ -521,6 +667,7 @@ MODELS = {
         "ergo", layers=64, hidden=8192, heads=64, kv_heads=8, head_dim=128,
         vocab=262144, experts=256, top_k=8, expert_inter=4096, shared_experts=1,
         bytes_per_param=0.6, kv_bytes=1.0, mtp_accept=3.5,
+        spec_draft_tokens=7, draft_layer_frac=0.04, draft_parallel=True,
         total_weight_bytes=816 * GB, kv_bytes_per_tok=32768.0,
     ),
     # Thinking Machines Inkling-2-Mini: 26.4B MoE (3.4B active/visit, 128 NVFP4/MXFP8 routed experts top-8,
@@ -530,6 +677,7 @@ MODELS = {
         "inkling2-mini", layers=48, hidden=2304, heads=24, kv_heads=8, head_dim=128,
         vocab=201024, experts=128, top_k=8, expert_inter=1152, shared_experts=0,
         bytes_per_param=0.6, kv_bytes=2.0, mtp_accept=3.6,
+        spec_draft_tokens=7, draft_layer_frac=0.04, draft_parallel=True,
         total_weight_bytes=20 * GB, kv_bytes_per_tok=32768.0,
         no_dp=True, moe_ep_only=True,
     ),

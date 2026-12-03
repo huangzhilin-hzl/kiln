@@ -1,0 +1,30 @@
+kiln/bench/correctness.py
+  h_7339bf36ecd0bc 1,5,7,20-105
+kiln/config.py
+  h_7339bf36ecd0bc 201-203
+kiln/engine/base.py
+  h_7339bf36ecd0bc 300
+kiln/engine/mock.py
+  h_7339bf36ecd0bc 32-39,69-72,81,138-142,151
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 598
+kiln/engine/vllm_server.py
+  h_7339bf36ecd0bc 31,69-91,245-253,331,339,343-351,459-558
+kiln/patches.py
+  h_7339bf36ecd0bc 819,852,945-947,1140-1146,1155
+kiln/server/jobs.py
+  h_7339bf36ecd0bc 26-30,260,267,417,921-926,953,984-997,1112-1136
+tests/test_spec_decode_improvements.py
+  h_7339bf36ecd0bc 298-502
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ac97764b85847a4ec8ba95864b86edc977c6a411",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

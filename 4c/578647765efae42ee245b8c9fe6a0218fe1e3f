@@ -1,0 +1,24 @@
+kiln/engine/patching.py
+  h_7339bf36ecd0bc 1,4-5,7-70,79-84,86-209
+kiln/engine/sglang_ext.py
+  h_7339bf36ecd0bc 34-39,41-49,489,502-521,585,590-591,653-655,662,671,752,754-755,758,760,771,782
+kiln/engine/vllm_ext.py
+  h_7339bf36ecd0bc 33-38,40-48,54,62-78,118,123-124,165-167,173,182,243,246,248,262,272,276,283-284,306,309-313
+kiln/micro/snapshots.py
+  h_7339bf36ecd0bc 16-17
+kiln/patches.py
+  h_7339bf36ecd0bc 7,17-18,40-69,74-79,86-91,125-129,175,178,180,182,186,191,195,201,221,225-226,235-238,1086-1087
+tests/test_spec_decode_improvements.py
+  h_7339bf36ecd0bc 1-297
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4c578647765efae42ee245b8c9fe6a0218fe1e3f",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

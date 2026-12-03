@@ -1,0 +1,22 @@
+kiln/cli.py
+  h_7339bf36ecd0bc 682-692,719-761,1073-1076
+kiln/costmodel/model.py
+  h_7339bf36ecd0bc 17,79-81,294-434,470,473-474,476,481,483,554,557-558,560,568,610,660,670,680
+kiln/engine/vllm_profiler.py
+  h_7339bf36ecd0bc 11,21-41,52-69,95-96,113-114,144-145,227-253,258-259,267,280-287,292-293,367-368,407,450-454,483,528-613,623-625,673,675-680,685,690,695-706,769,798-808,841-848
+kiln/server/jobs.py
+  h_7339bf36ecd0bc 1170-1175,1184-1185
+tests/test_spec_decode_improvements.py
+  h_7339bf36ecd0bc 503-640
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "86906a82012b65bbf9891ab87be17aba53841ac3",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

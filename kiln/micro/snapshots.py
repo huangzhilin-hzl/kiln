@@ -13,6 +13,8 @@ import numpy as np
 DEFAULT_M_BUCKETS: tuple[int, ...] = (1, 8, 32, 64, 256, 1024)
 
 _TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dspark", ("dspark", "markov_head", "embed_block")),
+    ("mtp", ("mtp", "eagle", "dflash", "dfly")),
     ("mhc", ("mhc",)),
     ("mla", ("mla", "flashmla", "sparse_mla")),
     ("attn_res", ("attn_res", "attnres")),

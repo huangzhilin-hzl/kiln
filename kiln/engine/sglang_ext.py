@@ -31,9 +31,22 @@ import types
 from pathlib import Path
 
 from kiln.bench.correctness import logprob_value
-from kiln.patches import inspect_candidate_source, normalize_pd_role
+from kiln.patches import (
+    DECODE_SIDE_PHASES,
+    inspect_candidate_source,
+    invoke_with_optional_spec,
+    normalize_pd_role,
+)
 
-from .patching import restore_forwards, snapshot_forwards
+from .patching import (
+    SpecContext,
+    attach_spec_context,
+    detach_spec_context,
+    restore_forwards,
+    restore_speculator_bindings,
+    snapshot_forwards,
+    snapshot_speculator_bindings,
+)
 from .prebuild import ensure_extension_cache_env
 
 KILN_RPC_PREFIX = "__kiln_rpc__:"
@@ -473,6 +486,7 @@ class SGLangHotReloadController:
         self.owner = owner
         self.scheduler = getattr(owner, "scheduler", None) or owner
         self._kiln_patched: list | None = None
+        self._kiln_spec_patched: list | None = None
         self._kiln_module: types.ModuleType | None = None
         self._kiln_temp_path: Path | None = None
         self._kiln_dirty: bool = False
@@ -484,6 +498,26 @@ class SGLangHotReloadController:
         self._capture_draft_graphs = False
         self._kiln_snapshot_collector: object | None = None
         self._kiln_snapshot_graph_restores: list = []
+
+    def _build_spec_context(self, target_runner, spec_worker, draft_runners, server_args) -> SpecContext:
+        draft_models: list = []
+        seen: set[int] = set()
+        for dr in draft_runners or ():
+            try:
+                dm = _get_raw_model(dr)
+            except Exception:
+                continue
+            if dm is not None and id(dm) not in seen:
+                seen.add(id(dm))
+                draft_models.append(dm)
+        return SpecContext(
+            engine="sglang",
+            speculator=spec_worker,
+            draft_model=draft_models[0] if draft_models else None,
+            draft_models=tuple(draft_models),
+            draft_runners=tuple(draft_runners or ()),
+            spec_config=server_args,
+        )
 
     def dispatch(self, method: str, args: list, kwargs: dict):
         if method == "kiln_hot_reload":
@@ -548,12 +582,13 @@ class SGLangHotReloadController:
         if not info.get("syntax_ok"):
             return False
         eff_phase = info.get("effective_phase", "all")
+        eff_role = "decode" if eff_phase in DECODE_SIDE_PHASES else eff_phase
         norm_role = normalize_pd_role(role)
         if (
             info.get("only_kiln_patches")
             and norm_role in ("prefill", "decode")
-            and eff_phase in ("prefill", "decode")
-            and eff_phase != norm_role
+            and eff_role in ("prefill", "decode")
+            and eff_role != norm_role
         ):
             return True
         if eff_phase == "prefill" and self._is_decode_only_graph_engine(server_args, spec_worker):
@@ -615,13 +650,16 @@ class SGLangHotReloadController:
                     temp_path.unlink(missing_ok=True)
                 raise
 
-        self._kiln_patched = snapshot_forwards(model)
+        spec_ctx = self._build_spec_context(target_runner, spec_worker, draft_runners, server_args)
+        self._kiln_patched = snapshot_forwards(model, *spec_ctx.draft_models)
+        self._kiln_spec_patched = snapshot_speculator_bindings(spec_ctx)
         self._kiln_module = mod
         self._kiln_temp_path = temp_path
         try:
             model._kiln_pd_role = role
         except Exception:
             pass
+        attach_spec_context(model, spec_ctx)
         sys.modules[name] = mod
         rebuild_started = False
         had_env = "KILN_PD_ROLE" in os.environ
@@ -630,7 +668,7 @@ class SGLangHotReloadController:
             os.environ["KILN_PD_ROLE"] = role
             try:
                 spec.loader.exec_module(mod)
-                new_fwd = mod.make_forward(model)
+                new_fwd = invoke_with_optional_spec(mod.make_forward, model, spec_ctx)
                 if new_fwd is not None:
                     model.forward = new_fwd
             finally:
@@ -711,12 +749,15 @@ class SGLangHotReloadController:
         temp_path = self._kiln_temp_path
         model = None
         try:
-            _, target_runner, _, _ = _resolve_workers(self.owner)
+            _, target_runner, spec_worker, draft_runners = _resolve_workers(self.owner)
             model = _get_raw_model(target_runner)
+            server_args = getattr(target_runner, "server_args", None) or getattr(self.scheduler, "server_args", None)
+            spec_ctx = self._build_spec_context(target_runner, spec_worker, draft_runners, server_args)
             try:
                 if mod is not None and hasattr(mod, "restore"):
-                    mod.restore(model)
+                    invoke_with_optional_spec(mod.restore, model, spec_ctx)
             finally:
+                restore_speculator_bindings(self._kiln_spec_patched)
                 restore_forwards(self._kiln_patched)
             if rebuild:
                 self._rebuild()
@@ -727,6 +768,7 @@ class SGLangHotReloadController:
             self._kiln_dirty = True
             raise RuntimeError("Kiln candidate rollback failed; restart the engine") from exc
         finally:
+            detach_spec_context(model)
             self._clear_pd_context(model)
             if mod is not None:
                 linecache.cache.pop(getattr(mod, "__file__", None), None)
@@ -737,6 +779,7 @@ class SGLangHotReloadController:
             self._kiln_module = None
             self._kiln_temp_path = None
             self._kiln_patched = None
+            self._kiln_spec_patched = None
 
     def kiln_info(self) -> dict:
         _, target_runner, spec_worker, draft_runners = _resolve_workers(self.owner)

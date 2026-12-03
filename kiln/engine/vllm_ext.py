@@ -30,21 +30,51 @@ import time
 import types
 from pathlib import Path
 
-from kiln.patches import inspect_candidate_source, normalize_pd_role
+from kiln.patches import (
+    DECODE_SIDE_PHASES,
+    inspect_candidate_source,
+    invoke_with_optional_spec,
+    normalize_pd_role,
+)
 
-from .patching import restore_forwards as _restore_forwards
-from .patching import snapshot_forwards as _snapshot_forwards
+from .patching import (
+    SpecContext,
+    attach_spec_context,
+    detach_spec_context,
+    restore_forwards as _restore_forwards,
+    restore_speculator_bindings as _restore_speculator_bindings,
+    snapshot_forwards as _snapshot_forwards,
+    snapshot_speculator_bindings as _snapshot_speculator_bindings,
+)
 
 
 class HotReloadExt:
     # Attribute names must not collide with anything on vLLM's Worker (it asserts).
     _kiln_patched: list | None = None
+    _kiln_spec_patched: list | None = None
     _kiln_module: types.ModuleType | None = None
     _kiln_dirty: bool = False
     _kiln_baseline_graphs_valid: bool = True
     _kiln_graphs_released: bool = False
     _kiln_last_skipped_graph_rebuild: bool = False
     _kiln_snapshot_collector: object | None = None
+
+    def _kiln_build_spec_context(self) -> SpecContext:
+        runner = getattr(self, "model_runner", None)
+        spec = getattr(runner, "speculator", None) if runner is not None else None
+        raw_draft = getattr(spec, "model", None) if spec is not None else None
+        draft = getattr(raw_draft, "_orig_mod", raw_draft) if raw_draft is not None else None
+        draft_models = (draft,) if draft is not None else ()
+        vllm_cfg = getattr(self, "vllm_config", None)
+        spec_cfg = getattr(vllm_cfg, "speculative_config", None) if vllm_cfg is not None else None
+        return SpecContext(
+            engine="vllm",
+            speculator=spec,
+            draft_model=draft,
+            draft_models=draft_models,
+            draft_runners=(),
+            spec_config=spec_cfg,
+        )
 
     # ------------------------------------------------------------------ phase / graph guards
     def _kiln_is_decode_only_graph_engine(self) -> bool:
@@ -85,12 +115,13 @@ class HotReloadExt:
         if not info.get("syntax_ok"):
             return False
         eff_phase = info.get("effective_phase", "all")
+        eff_role = "decode" if eff_phase in DECODE_SIDE_PHASES else eff_phase
         role = normalize_pd_role(pd_role)
         if (
             info.get("only_kiln_patches")
             and role in ("prefill", "decode")
-            and eff_phase in ("prefill", "decode")
-            and eff_phase != role
+            and eff_role in ("prefill", "decode")
+            and eff_role != role
         ):
             return True
         if eff_phase == "prefill" and self._kiln_is_decode_only_graph_engine():
@@ -131,12 +162,15 @@ class HotReloadExt:
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot load candidate module from {path}")
         mod = importlib.util.module_from_spec(spec)
-        self._kiln_patched = _snapshot_forwards(model)
+        spec_ctx = self._kiln_build_spec_context()
+        self._kiln_patched = _snapshot_forwards(model, *spec_ctx.draft_models)
+        self._kiln_spec_patched = _snapshot_speculator_bindings(spec_ctx)
         self._kiln_module = mod
         try:
             model._kiln_pd_role = role
         except Exception:
             pass
+        attach_spec_context(model, spec_ctx)
         sys.modules[name] = mod
         rebuild_started = False
         had_env = "KILN_PD_ROLE" in os.environ
@@ -145,7 +179,7 @@ class HotReloadExt:
             os.environ["KILN_PD_ROLE"] = role
             try:
                 spec.loader.exec_module(mod)
-                new_fwd = mod.make_forward(model)
+                new_fwd = invoke_with_optional_spec(mod.make_forward, model, spec_ctx)
                 if new_fwd is not None:
                     model.forward = new_fwd
             finally:
@@ -206,10 +240,12 @@ class HotReloadExt:
         model = None
         try:
             model = self.model_runner.get_model()
+            spec_ctx = self._kiln_build_spec_context()
             try:
                 if mod is not None and hasattr(mod, "restore"):
-                    mod.restore(model)
+                    invoke_with_optional_spec(mod.restore, model, spec_ctx)
             finally:
+                _restore_speculator_bindings(self._kiln_spec_patched)
                 _restore_forwards(self._kiln_patched)
             if rebuild:
                 self._kiln_rebuild()
@@ -223,6 +259,7 @@ class HotReloadExt:
             self._kiln_dirty = True
             raise RuntimeError("Kiln candidate rollback failed; restart the engine") from exc
         finally:
+            detach_spec_context(model)
             if model is not None and hasattr(model, "_kiln_pd_role"):
                 try:
                     delattr(model, "_kiln_pd_role")
@@ -232,15 +269,19 @@ class HotReloadExt:
                 sys.modules.pop(mod.__name__, None)
             self._kiln_module = None
             self._kiln_patched = None
+            self._kiln_spec_patched = None
 
     def kiln_info(self) -> dict:
         r = self.model_runner
+        spec_ctx = self._kiln_build_spec_context()
         return {
             "model_cls": type(r.get_model()).__name__,
             "enforce_eager": self.model_config.enforce_eager,
             "compile_mode": str(self.vllm_config.compilation_config.mode),
             "cudagraph_mode": str(self.vllm_config.compilation_config.cudagraph_mode),
             "has_speculator": r.speculator is not None,
+            "speculator_cls": type(spec_ctx.speculator).__name__ if spec_ctx.speculator is not None else None,
+            "draft_model_cls": type(spec_ctx.draft_model).__name__ if spec_ctx.draft_model is not None else None,
             "num_graphs": len(getattr(r.cudagraph_manager, "graphs", {}) or {}),
             "baseline_graphs_valid": self._kiln_baseline_graphs_valid,
             "last_skipped_graph_rebuild": self._kiln_last_skipped_graph_rebuild,
@@ -262,8 +303,14 @@ class HotReloadExt:
         else:
             buckets = list(DEFAULT_M_BUCKETS)
         model = self.model_runner.get_model()
+        spec_ctx = self._kiln_build_spec_context()
         collector = SnapshotCollector(snapshot_dir, m_buckets=buckets, max_snapshot_mb=float(max_snapshot_mb))
         attached = collector.attach(model)
+        seen_models = {id(model)}
+        for draft in spec_ctx.draft_models:
+            if draft is not None and id(draft) not in seen_models:
+                seen_models.add(id(draft))
+                attached.extend(collector.attach(draft, prefix="draft."))
         self._kiln_snapshot_collector = collector
         return {"rank": 0, "attached": attached}
 

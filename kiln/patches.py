@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
+import inspect
 import math
 import os
 import re
@@ -13,7 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 
-VALID_PATCH_PHASES = ("all", "prefill", "decode")
+VALID_PATCH_PHASES = ("all", "prefill", "decode", "draft", "verify", "spec_policy")
+DECODE_SIDE_PHASES = ("decode", "draft", "verify", "spec_policy")
 
 
 def normalize_pd_role(role: str | None) -> str:
@@ -35,16 +37,58 @@ def current_pd_role(model: Any = None) -> str:
     return normalize_pd_role(os.environ.get("KILN_PD_ROLE"))
 
 
+def current_spec_context(model: Any = None) -> Any:
+    """Return the active `SpecContext` attached to `model`, or `None` if absent."""
+    if model is None:
+        return None
+    return getattr(model, "_kiln_spec", None)
+
+
+def invoke_with_optional_spec(fn: Callable, model: Any, spec_ctx: Any = None) -> Any:
+    """Call `fn(model)` or `fn(model, spec_ctx)` depending on `fn`'s signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(model)
+    params = list(sig.parameters.values())
+    pos_count = sum(
+        1
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+    has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+    if pos_count >= 2 or has_varargs:
+        return fn(model, spec_ctx)
+    names = {p.name for p in params}
+    if "spec_ctx" in names:
+        return fn(model, spec_ctx=spec_ctx)
+    if "spec" in names:
+        return fn(model, spec=spec_ctx)
+    return fn(model)
+
+
 def _resolve_patch_phase(phase: str, regime: str) -> str:
     p = str(phase or "all").strip().lower() or "all"
     if p == "both":
         p = "all"
+    elif p in ("propose", "drafter"):
+        p = "draft"
+    elif p == "target_verify":
+        p = "verify"
+    elif p == "policy":
+        p = "spec_policy"
     if p == "all":
         reg = str(regime or "").strip().lower()
         if reg in ("prefill", "prefill_only"):
             p = "prefill"
         elif reg in ("decode", "decode_only"):
             p = "decode"
+        elif reg in ("draft", "draft_only"):
+            p = "draft"
+        elif reg in ("verify", "verify_only"):
+            p = "verify"
+        elif reg == "spec_policy":
+            p = "spec_policy"
     if p not in VALID_PATCH_PHASES:
         raise ValueError(f"Unsupported patch phase {phase!r}; expected one of {VALID_PATCH_PHASES}")
     return p
@@ -78,7 +122,11 @@ def patch_matches_pd_role(spec: PatchSpec | None, pd_role: str) -> bool:
     role = normalize_pd_role(pd_role)
     if spec is None or role == "both" or spec.phase == "all":
         return True
-    return spec.phase == role
+    if role == "prefill":
+        return spec.phase == "prefill"
+    if role == "decode":
+        return spec.phase in DECODE_SIDE_PHASES
+    return False
 
 
 def kiln_patch(
@@ -124,31 +172,33 @@ def _discover_patches(namespace_or_patches: Mapping[str, Any] | Sequence[Callabl
 
 def make_composite_forward(
     namespace_or_patches: Mapping[str, Any] | Sequence[Callable],
-) -> tuple[Callable[[Any], Any], Callable[[Any], None]]:
+) -> tuple[Callable[..., Any], Callable[..., None]]:
     """Build `(make_forward, restore)` from `@kiln_patch` functions with LIFO rollback."""
     patches = _discover_patches(namespace_or_patches)
-    applied_undos: list[Callable[[Any], Any]] = []
+    applied_undos: list[Callable[..., Any]] = []
 
-    def _run_undos(model: Any) -> list[BaseException]:
+    def _run_undos(model: Any, spec_ctx: Any = None) -> list[BaseException]:
         errors: list[BaseException] = []
+        eff_spec = spec_ctx if spec_ctx is not None else current_spec_context(model)
         while applied_undos:
             undo = applied_undos.pop()
             try:
-                undo(model)
+                invoke_with_optional_spec(undo, model, eff_spec)
             except BaseException as exc:
                 errors.append(exc)
         return errors
 
-    def make_forward(model: Any):
+    def make_forward(model: Any, spec_ctx: Any = None):
         applied_undos.clear()
         root_forward = None
         active_role = current_pd_role(model)
+        eff_spec = spec_ctx if spec_ctx is not None else current_spec_context(model)
         try:
             for patch_fn in patches:
                 spec = getattr(patch_fn, "__kiln_patch__", None)
                 if isinstance(spec, PatchSpec) and not patch_matches_pd_role(spec, active_role):
                     continue
-                res = patch_fn(model)
+                res = invoke_with_optional_spec(patch_fn, model, eff_spec)
                 undo_fn = None
                 if isinstance(spec, PatchSpec) and spec.returns_forward:
                     if isinstance(res, tuple) and len(res) == 2:
@@ -168,12 +218,12 @@ def make_composite_forward(
                 if callable(undo_fn):
                     applied_undos.append(undo_fn)
         except BaseException:
-            _run_undos(model)
+            _run_undos(model, eff_spec)
             raise
         return root_forward
 
-    def restore(model: Any) -> None:
-        errors = _run_undos(model)
+    def restore(model: Any, spec_ctx: Any = None) -> None:
+        errors = _run_undos(model, spec_ctx)
         if errors:
             raise errors[0]
 
@@ -182,6 +232,10 @@ def make_composite_forward(
 
 # --------------------------------------------------------------------------- Static AST inspection
 _CANONICAL_TAG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("dspark", ("dspark", "markov_head", "embed_block")),
+    ("mtp", ("mtp", "multi_token", "eagle", "dflash", "dfly")),
+    ("spec_verify", ("spec_verify", "tree_verify", "rejection_sampler", "spec_sampler", "gumbel")),
+    ("spec_policy", ("spec_policy", "num_speculative", "draft_steps", "tree_mask")),
     ("mhc", ("mhc", "post_collapse", "coefficients", "all_reduce_mhc")),
     ("gemv", ("gemv", "mxfp8_gemv", "wo_a", "wo_b")),
     ("moe_router", ("router", "topk", "dsv4_topk")),
@@ -1029,8 +1083,8 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
         patch_phases = {p["phase"] for p in patches}
         if patch_phases == {"prefill"}:
             effective_phase = "prefill"
-        elif patch_phases == {"decode"}:
-            effective_phase = "decode"
+        elif patch_phases and patch_phases.issubset(set(DECODE_SIDE_PHASES)):
+            effective_phase = next(iter(patch_phases)) if len(patch_phases) == 1 else "decode"
         else:
             effective_phase = "all"
     else:

@@ -816,6 +816,7 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
             "phases": [],
             "effective_phase": "all",
             "only_kiln_patches": False,
+            "allows_spec_drop": False,
             "needs_prebuild": False,
             "build_triggers": [],
             "patches": [],
@@ -848,6 +849,7 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
     explicit_phase: str | None = None
     explicit_only_patches: bool | None = None
     explicit_prebuild: bool | None = None
+    explicit_allow_spec_drop: bool = False
     has_custom_make_forward = False
     has_toplevel_mutation = False
     imports_subprocess = False
@@ -940,6 +942,9 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
                 elif tgt.id == "KILN_PREBUILD":
                     if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
                         explicit_prebuild = stmt.value.value
+                elif tgt.id == "KILN_ALLOW_SPEC_DROP":
+                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                        explicit_allow_spec_drop = stmt.value.value
                 elif tgt.id == "SPEEDUP":
                     num = _literal_num(stmt.value)
                     if num is not None:
@@ -1132,6 +1137,13 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
                     seen_warnings.add(w)
                     warnings.append(w)
 
+    allows_spec_drop = bool(
+        explicit_allow_spec_drop
+        or effective_phase == "spec_policy"
+        or "spec_policy" in seen_tags
+        or "spec_policy" in seen_phases
+    )
+
     return {
         "syntax_ok": True,
         "tags": tags,
@@ -1140,6 +1152,7 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
         "phases": phases,
         "effective_phase": effective_phase,
         "only_kiln_patches": only_kiln_patches,
+        "allows_spec_drop": allows_spec_drop,
         "needs_prebuild": needs_prebuild,
         "build_triggers": build_triggers,
         "patches": patches,

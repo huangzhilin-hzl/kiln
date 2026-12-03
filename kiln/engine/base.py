@@ -297,6 +297,7 @@ class Engine(abc.ABC):
         check_single_token: bool = True,
         check_sampled_speculative: bool = True,
         baseline_meta: dict | None = None,
+        spec_probe_seed: int = 42,
     ) -> tuple[bool, str, dict]:
         """Optional backend-specific edge probes (e.g. T=1 single-token & sampled speculative smoke)."""
         return True, "", {}

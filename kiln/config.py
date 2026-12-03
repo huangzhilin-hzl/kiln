@@ -198,6 +198,9 @@ class CorrectnessConfig(BaseModel):
     max_new_tokens: int = 64
     check_single_token: bool = True
     check_sampled_speculative: bool = True
+    min_spec_accept_ratio: float = Field(default=0.90, gt=0.0, le=1.0)
+    spec_policy_min_accept_ratio: float = Field(default=0.35, gt=0.0, le=1.0)
+    spec_probe_seed: int = 42
 
 
 AgentProvider = Literal["agy", "codex", "claude", "custom"]

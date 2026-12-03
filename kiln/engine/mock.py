@@ -29,6 +29,14 @@ class MockEngine(Engine):
         self.mock_trace_events: list[dict] | None = None
         self.corrupt = False
         self.logit_diff = 0.0
+        ov = tier.engine_overrides or {}
+        self._spec_enabled = bool(ov.get("speculative_algorithm") or ov.get("speculative_config"))
+        self._base_spec_accept_length: float | None = (
+            float(ov.get("mock_baseline_spec_accept_length", 3.6))
+            if self._spec_enabled
+            else None
+        )
+        self.spec_accept_length: float | None = self._base_spec_accept_length
 
     def start(self) -> None:
         time.sleep(0.05)
@@ -58,6 +66,10 @@ class MockEngine(Engine):
         self.mock_trace_events = list(raw_trace) if isinstance(raw_trace, list) else None
         self.corrupt = bool(ns.get("CORRUPT", False))
         self.logit_diff = float(ns.get("LOGIT_DIFF", 0.0))
+        if "SPEC_ACCEPT_LENGTH" in ns and ns["SPEC_ACCEPT_LENGTH"] is not None:
+            self.spec_accept_length = float(ns["SPEC_ACCEPT_LENGTH"])
+        else:
+            self.spec_accept_length = self._base_spec_accept_length
 
     def teardown_candidate(self) -> None:
         self.speedup = 1.0
@@ -66,6 +78,7 @@ class MockEngine(Engine):
         self.mock_trace_events = None
         self.corrupt = False
         self.logit_diff = 0.0
+        self.spec_accept_length = self._base_spec_accept_length
 
     def _trace_events(self) -> list[dict]:
         if self.mock_trace_events is not None:
@@ -122,6 +135,11 @@ class MockEngine(Engine):
             if ana is not None:
                 trace_analysis = ana.to_dict()
                 kernel_report = format_trace_report(ana)
+        extra: dict = {}
+        if bucket_tps:
+            extra["bucket_tps"] = bucket_tps
+        if self.spec_accept_length is not None:
+            extra["spec_accept_length"] = self.spec_accept_length
         return MeasureResult(
             decode_tps=decode_tps,
             prefill_tps=prefill_tps,
@@ -130,7 +148,7 @@ class MockEngine(Engine):
             runs_prefill_tps=runs_prefill,
             kernel_report=kernel_report,
             trace_analysis=trace_analysis,
-            extra=({"bucket_tps": bucket_tps} if bucket_tps else {}),
+            extra=extra,
         )
 
     def measure_more(self, requests: list[Request], repeats: int, trace: bool) -> MeasureResult:

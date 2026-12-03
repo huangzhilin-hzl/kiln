@@ -28,7 +28,7 @@ from kiln.bench.agentx import (
     agentx_result_to_extra,
     run_agentx_profile,
 )
-from kiln.bench.correctness import collect_probe_logprobs, logprob_value
+from kiln.bench.correctness import collect_probe_logprobs, logprob_value, validate_probe_logprobs
 from kiln.bench.traffic import Request
 from kiln.config import EngineConfig, TierConfig
 
@@ -63,6 +63,29 @@ def _cli_args(d: dict) -> list[str]:
                 out += [flag, *(json.dumps(x) if isinstance(x, dict) else str(x) for x in v)]
         else:
             out += [flag, str(v)]
+    return out
+
+
+def _compute_spec_metrics_delta(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
+    """Compute exact per-window speculative metrics from cumulative Prometheus counters when available."""
+    out = dict(after)
+    b_acc = before.get("spec_decode_accepted_tokens")
+    a_acc = after.get("spec_decode_accepted_tokens")
+    b_drafts = before.get("spec_decode_num_drafts")
+    a_drafts = after.get("spec_decode_num_drafts")
+    if (
+        isinstance(b_acc, (int, float))
+        and isinstance(a_acc, (int, float))
+        and isinstance(b_drafts, (int, float))
+        and isinstance(a_drafts, (int, float))
+    ):
+        d_acc = float(a_acc) - float(b_acc)
+        d_drafts = float(a_drafts) - float(b_drafts)
+        if d_drafts > 0 and d_acc >= 0:
+            out["spec_decode_accepted_tokens"] = round(d_acc, 6)
+            out["spec_decode_num_drafts"] = round(d_drafts, 6)
+            out["spec_decode_acc_per_draft"] = round(d_acc / d_drafts, 6)
+            out["spec_accept_length"] = round(1.0 + d_acc / d_drafts, 6)
     return out
 
 
@@ -219,6 +242,15 @@ class VLLMServerEngine(Engine):
     def _complete_one(self, prompt_ids: list[int], max_tokens: int) -> int:
         return self._complete_one_stats(prompt_ids, max_tokens, stream=False)[0]
 
+    def _spec_verify_width(self) -> int:
+        merged = {**self.cfg.extra_args, **self.tier.engine_overrides}
+        sc = merged.get("speculative_config")
+        if isinstance(sc, dict):
+            n_spec = sc.get("num_speculative_tokens")
+            if isinstance(n_spec, (int, float)) and int(n_spec) >= 1:
+                return 1 + int(n_spec)
+        return 1
+
     def _read_spec_metrics(self) -> dict[str, float]:
         raw = read_prometheus_metrics(
             self.http,
@@ -296,6 +328,7 @@ class VLLMServerEngine(Engine):
 
             decode_runs = []
             itl_samples: list[float] = []
+            spec_before = self._read_spec_metrics() if repeats > 0 else {}
             for _ in range(repeats):
                 t0 = time.perf_counter()
                 batch_stats = list(pool.map(lambda r: self._complete_one_stats(r.prompt_ids, r.output_len), requests))
@@ -303,11 +336,19 @@ class VLLMServerEngine(Engine):
                 ntok = sum(tok for tok, _ in batch_stats)
                 decode_runs.append(ntok / dt)
                 itl_samples.extend(itl for _, itl in batch_stats if itl is not None)
+            spec_after = self._read_spec_metrics() if repeats > 0 else {}
 
             report, trace_analysis = self._kernel_report(pool, requests) if trace else (None, None)
         decode_tps = sum(decode_runs) / len(decode_runs) if decode_runs else 0.0
-        spec_metrics = self._read_spec_metrics() if repeats > 0 else {}
-        extra = build_server_replay_extra(requests, decode_tps, prefill_tps, itl_samples, spec_metrics)
+        spec_metrics = _compute_spec_metrics_delta(spec_before, spec_after) if repeats > 0 else {}
+        extra = build_server_replay_extra(
+            requests,
+            decode_tps,
+            prefill_tps,
+            itl_samples,
+            spec_metrics,
+            spec_tokens_per_req=self._spec_verify_width(),
+        )
         return MeasureResult(
             decode_tps=decode_tps,
             prefill_tps=prefill_tps,
@@ -415,3 +456,103 @@ class VLLMServerEngine(Engine):
 
     def greedy_outputs(self, prompts: list[list[int]], max_new_tokens: int) -> list[list[int]]:
         return self.greedy_probe(prompts, max_new_tokens)[0]
+
+    def _probe_completion_ids_and_logprobs(self, payload: dict) -> tuple[list[int], list[dict[int, float]] | None]:
+        r = self.http.post(f"{self.url}/v1/completions", json=payload)
+        r.raise_for_status()
+        ch = r.json()["choices"][0]
+        ids = ch.get("token_ids")
+        if ids is None:
+            raise RuntimeError("vLLM did not return token IDs for probe")
+        toks = list(ids)
+        lp_obj = ch.get("logprobs") or {}
+        tok_lps = lp_obj.get("token_logprobs")
+        if tok_lps is None:
+            lps = None
+        elif isinstance(tok_lps, list) and len(tok_lps) == len(toks):
+            lps = [{int(tid): logprob_value(lp)} for tid, lp in zip(toks, tok_lps)]
+        else:
+            lps = []
+        return toks, lps
+
+    def extra_correctness_probe(
+        self,
+        prompts: list[list[int]],
+        *,
+        check_single_token: bool = True,
+        check_sampled_speculative: bool = True,
+        baseline_meta: dict | None = None,
+        spec_probe_seed: int = 42,
+    ) -> tuple[bool, str, dict]:
+        """Run T=1 single-token and seeded temperature=1.0 speculative smoke probes against vLLM."""
+        if "greedy_outputs" in self.__dict__ or not prompts or not prompts[0]:
+            return True, "", {}
+        if not self._candidate_active and self._baseline_graphs_dirty:
+            self.ensure_baseline()
+        meta: dict = {}
+
+        if check_single_token:
+            try:
+                self._reset_cache()
+                ids, lps = self._probe_completion_ids_and_logprobs({
+                    "model": self.served_name,
+                    "prompt": [int(prompts[0][0])],
+                    "max_tokens": 2,
+                    "temperature": 0.0,
+                    "ignore_eos": True,
+                    "return_token_ids": True,
+                    "logprobs": 1,
+                })
+                if not ids:
+                    return False, "T=1 single-token probe failed: empty token_ids", meta
+                lp_err = validate_probe_logprobs([ids], collect_probe_logprobs([lps]))
+                if lp_err:
+                    return False, f"T=1 single-token probe failed: {lp_err}", meta
+            except Exception as exc:
+                return False, f"T=1 single-token probe failed: {exc}", meta
+
+        merged = {**self.cfg.extra_args, **self.tier.engine_overrides}
+        has_spec = bool(merged.get("speculative_config"))
+        if check_sampled_speculative and has_spec:
+            try:
+                self._reset_cache()
+                before = self._read_spec_metrics()
+                for p in prompts[:2]:
+                    ids, lps = self._probe_completion_ids_and_logprobs({
+                        "model": self.served_name,
+                        "prompt": p,
+                        "max_tokens": 16,
+                        "temperature": 1.0,
+                        "top_p": 0.95,
+                        "seed": int(spec_probe_seed),
+                        "ignore_eos": True,
+                        "return_token_ids": True,
+                        "logprobs": 1,
+                    })
+                    if not ids:
+                        return False, "Sampled speculative probe failed: empty token_ids", meta
+                    lp_err = validate_probe_logprobs([ids], collect_probe_logprobs([lps]))
+                    if lp_err:
+                        return False, f"Sampled speculative probe failed: {lp_err}", meta
+                after = self._read_spec_metrics()
+                delta = _compute_spec_metrics_delta(before, after)
+                acc_len = delta.get("spec_accept_length")
+                if isinstance(acc_len, (int, float)) and math.isfinite(acc_len):
+                    meta["sampled_spec_accept_length"] = round(float(acc_len), 4)
+                    meta["spec_probe_seed"] = int(spec_probe_seed)
+                    base_len = (baseline_meta or {}).get("sampled_spec_accept_length")
+                    if (
+                        isinstance(base_len, (int, float))
+                        and math.isfinite(base_len)
+                        and float(base_len) > 1.15
+                        and (float(acc_len) <= 1.01 or float(acc_len) < 0.35 * float(base_len))
+                    ):
+                        return (
+                            False,
+                            f"Sampled speculative probe collapsed: accept_length={acc_len:.3f} vs baseline {base_len:.3f}",
+                            meta,
+                        )
+            except Exception as exc:
+                return False, f"Sampled speculative probe failed: {exc}", meta
+
+        return True, "", meta

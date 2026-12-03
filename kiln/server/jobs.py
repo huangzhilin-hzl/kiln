@@ -23,7 +23,11 @@ from tempfile import NamedTemporaryFile
 from typing import Callable
 
 from kiln.bench.agentx import compare_agentx_paired, detect_spec_acceptance_collapse
-from kiln.bench.correctness import evaluate_correctness, validate_probe_logprobs
+from kiln.bench.correctness import (
+    evaluate_correctness,
+    evaluate_spec_acceptance_gate,
+    validate_probe_logprobs,
+)
 from kiln.bench.traffic import Request
 from kiln.config import RunConfig, TierConfig
 from kiln.engine import Engine, make_engine
@@ -253,12 +257,14 @@ class SharedEngineAdapter(Engine):
         check_single_token: bool = True,
         check_sampled_speculative: bool = True,
         baseline_meta: dict | None = None,
+        spec_probe_seed: int = 42,
     ) -> tuple[bool, str, dict]:
         return self.owner.engine.extra_correctness_probe(
             prompts,
             check_single_token=check_single_token,
             check_sampled_speculative=check_sampled_speculative,
             baseline_meta=baseline_meta,
+            spec_probe_seed=spec_probe_seed,
         )
 
     def is_alive(self) -> bool:
@@ -408,6 +414,7 @@ class TierWorker:
             probe,
             check_single_token=cc.check_single_token,
             check_sampled_speculative=cc.check_sampled_speculative,
+            spec_probe_seed=cc.spec_probe_seed,
         )
         if not extra_ok:
             raise RuntimeError(f"Baseline extra correctness probe failed: {extra_err}")
@@ -911,6 +918,12 @@ class TierWorker:
         )
         teardown_timeout = min(reload_timeout, 60.0) if reload_timeout > 0 else 0.0
 
+        cand_allows_spec_drop = False
+        try:
+            cand_src = Path(job.candidate_path).read_text(encoding="utf-8")
+            cand_allows_spec_drop = bool(inspect_candidate_source(cand_src).get("allows_spec_drop", False))
+        except OSError:
+            pass
         _run_with_timeout(
             lambda: eng.hot_reload(job.candidate_path),
             reload_timeout,
@@ -937,6 +950,7 @@ class TierWorker:
                     check_single_token=cc.check_single_token,
                     check_sampled_speculative=cc.check_sampled_speculative,
                     baseline_meta=self.baseline_probe_meta,
+                    spec_probe_seed=cc.spec_probe_seed,
                 ),
                 reload_timeout,
                 f"{self.tier.name} extra_correctness_probe",
@@ -966,6 +980,20 @@ class TierWorker:
                             "invalid",
                             f"Candidate {self.score_metric_name} must be finite and positive",
                         )
+                        return
+                    s1_gate = evaluate_spec_acceptance_gate(
+                        self.baseline_extra,
+                        m1.extra,
+                        cc,
+                        allow_spec_drop=cand_allows_spec_drop,
+                    )
+                    if not s1_gate.ok:
+                        fail_extra = {**base_job_extra, **(m1.extra or {})}
+                        if s1_gate.ratio is not None:
+                            fail_extra["spec_accept_ratio"] = round(s1_gate.ratio, 4)
+                        fail_extra["spec_policy_exempt"] = s1_gate.policy_exempt
+                        fail_extra["spec_acceptance_gate"] = asdict(s1_gate)
+                        job.status, job.error, job.extra = "incorrect", s1_gate.detail, fail_extra
                         return
                     s1_speedup = s1_score / self.baseline_tps
                     steady_s1 = self._steady_stage_speedup(m1)
@@ -1081,16 +1109,31 @@ class TierWorker:
                 paired = compare_agentx_paired(self.baseline_extra["export"], extra["export"])
                 if paired is not None:
                     extra["paired"] = paired
-            base_acc = self.baseline_extra.get("spec_decode_acc_per_draft")
-            cand_acc = extra.get("spec_decode_acc_per_draft")
-            if isinstance(base_acc, (int, float)) and isinstance(cand_acc, (int, float)):
-                ax_cfg = self.tier.agentx or {}
-                min_ratio = ax_cfg.get("spec_collapse_min_ratio", 0.30)
-                collapsed, detail = detect_spec_acceptance_collapse(cand_acc, base_acc, min_ratio=min_ratio)
-                extra["spec_acceptance_collapsed"] = collapsed
-                if collapsed:
-                    extra["spec_collapse_detail"] = detail
-                    job.status, job.error, job.extra = "invalid", detail, extra
+            if self.tier.agentx is not None:
+                base_acc = self.baseline_extra.get("spec_decode_acc_per_draft")
+                cand_acc = extra.get("spec_decode_acc_per_draft")
+                if isinstance(base_acc, (int, float)) and isinstance(cand_acc, (int, float)):
+                    ax_cfg = self.tier.agentx or {}
+                    min_ratio = ax_cfg.get("spec_collapse_min_ratio", 0.30)
+                    collapsed, detail = detect_spec_acceptance_collapse(cand_acc, base_acc, min_ratio=min_ratio)
+                    extra["spec_acceptance_collapsed"] = collapsed
+                    if collapsed:
+                        extra["spec_collapse_detail"] = detail
+                        job.status, job.error, job.extra = "invalid", detail, extra
+                        return
+            else:
+                gate = evaluate_spec_acceptance_gate(
+                    self.baseline_extra,
+                    extra,
+                    cc,
+                    allow_spec_drop=cand_allows_spec_drop,
+                )
+                if gate.ratio is not None:
+                    extra["spec_accept_ratio"] = round(gate.ratio, 4)
+                    extra["spec_policy_exempt"] = gate.policy_exempt
+                    extra["spec_acceptance_gate"] = asdict(gate)
+                if not gate.ok:
+                    job.status, job.error, job.extra = "incorrect", gate.detail, extra
                     return
 
             bucket_tps = extra.get("bucket_tps")

@@ -595,6 +595,7 @@ class SGLangServerEngine(Engine):
         check_single_token: bool = True,
         check_sampled_speculative: bool = True,
         baseline_meta: dict | None = None,
+        spec_probe_seed: int = 42,
     ) -> tuple[bool, str, dict]:
         """Run T=1 single-token and temperature=1.0 speculative smoke probes against SGLang."""
         if "greedy_outputs" in self.__dict__ or not prompts or not prompts[0]:

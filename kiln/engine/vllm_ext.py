@@ -328,6 +328,20 @@ class HotReloadExt:
         from vllm.config import set_current_vllm_config
         from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
+        # vLLM's AllReduceFusionPass.__del__ destroys the process-global
+        # FlashInfer allreduce workspace singleton whenever a retired pass
+        # instance is GC'd (e.g. during gc.unfreeze() after recapture),
+        # leaving freshly captured CUDA graphs referencing unmapped memory.
+        try:
+            from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
+                AllReduceFusionPass,
+            )
+
+            if hasattr(AllReduceFusionPass, "__del__"):
+                AllReduceFusionPass.__del__ = lambda self: None  # type: ignore[method-assign]
+        except Exception:
+            pass
+
         runner = self.model_runner
         if runner.cudagraph_manager is not None:
             runner.cudagraph_manager.release_graphs()
@@ -339,20 +353,116 @@ class HotReloadExt:
         replay = getattr(getattr(runner, "model_state", None), "replay_cudagraphs", None)
         if isinstance(replay, CudaGraphManager):
             replay.release_graphs()
+        try:
+            from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+            CUDAGraphWrapper.clear_all_graphs()
+        except Exception:
+            pass
 
         # Drop compiled code so torch.compile re-traces the *patched* modules.
         torch.compiler.reset()
         with set_current_vllm_config(self.vllm_config):
             reset_compile_wrapper(runner.get_model())
-            if draft := getattr(spec, "model", None):
+        if draft := getattr(spec, "model", None):
+            draft_inner = (
+                draft.model
+                if not hasattr(draft, "vllm_config") and hasattr(draft, "model")
+                else draft
+            )
+            draft_cfg = getattr(draft_inner, "vllm_config", None) or self.vllm_config
+            with set_current_vllm_config(draft_cfg):
                 reset_compile_wrapper(draft)
 
+        # Unfreeze GC heap (frozen by Worker._compile_or_warm_up_model) so old
+        # backends/graphs are collected before recapture rather than after.
+        if hasattr(gc, "unfreeze"):
+            gc.unfreeze()
         gc.collect()
         torch.accelerator.synchronize()
+        self._kiln_reset_custom_allreduce()
         torch.accelerator.empty_cache()
         if not self._kiln_graphs_released:
             self._kiln_fresh_graph_pool()
         self._kiln_graphs_released = True
+
+    def _kiln_reset_custom_allreduce(self) -> None:
+        """Reset vLLM CustomAllreduce C++ state so graph buffer tuples don't overflow 8 MiB rank_data."""
+        try:
+            import ctypes
+            import torch
+            import torch.distributed as dist
+            from vllm import _custom_ops as ops
+            from vllm.distributed.parallel_state import (
+                get_dp_group,
+                get_ep_group,
+                get_pp_group,
+                get_tp_group,
+            )
+        except Exception:
+            return
+
+        seen: set[int] = set()
+        comms = []
+        for getter in (get_tp_group, get_pp_group, get_dp_group, get_ep_group):
+            try:
+                grp = getter()
+            except Exception:
+                continue
+            dev_comm = getattr(grp, "device_communicator", None)
+            ca = getattr(dev_comm, "ca_comm", None)
+            if (
+                ca is None
+                or id(ca) in seen
+                or getattr(ca, "disabled", True)
+                or getattr(ca, "mnnvl_only", False)
+                or not getattr(ca, "_ptr", 0)
+            ):
+                continue
+            seen.add(id(ca))
+            comms.append(ca)
+
+        if not comms:
+            return
+
+        libcuda = None
+        try:
+            libcuda = ctypes.CDLL("libcuda.so.1")
+            libcuda.cuMemsetD8_v2.argtypes = [ctypes.c_uint64, ctypes.c_ubyte, ctypes.c_size_t]
+            libcuda.cuMemsetD8_v2.restype = ctypes.c_int
+        except Exception:
+            libcuda = None
+
+        meta_sz = int(ops.meta_size())
+        for ca in comms:
+            grp = getattr(ca, "group", None)
+            torch.accelerator.synchronize()
+            if grp is not None:
+                dist.barrier(group=grp)
+            ops.dispose(ca._ptr)
+            ca._ptr = 0
+            if libcuda is not None and getattr(ca, "meta_ptrs", None):
+                rc = libcuda.cuMemsetD8_v2(
+                    ctypes.c_uint64(int(ca.meta_ptrs[ca.rank])),
+                    ctypes.c_ubyte(0),
+                    ctypes.c_size_t(meta_sz),
+                )
+                if rc != 0:
+                    raise RuntimeError(f"cuMemsetD8_v2 failed clearing CustomAllreduce Signal (rc={rc})")
+            ca.rank_data.zero_()
+            torch.accelerator.synchronize()
+            if grp is not None:
+                dist.barrier(group=grp)
+            ca._ptr = ops.init_custom_ar(
+                ca.meta_ptrs, ca.rank_data, ca.rank, ca.fully_connected
+            )
+            ops.register_buffer(ca._ptr, ca.buffer_ptrs)
+            peer_buffers = getattr(ca, "mnnvl_peer_buffers", None)
+            stage_size = getattr(ca, "mnnvl_buffer_size", 0)
+            if peer_buffers and stage_size:
+                ptrs = [pb.data_ptr() for pb in peer_buffers]
+                ops.register_buffer(ca._ptr, ptrs)
+                ops.register_buffer(ca._ptr, [p + stage_size * 3 for p in ptrs])
 
     def _kiln_fresh_graph_pool(self) -> None:
         """Capture into a fresh pool (the old one may still be referenced)."""

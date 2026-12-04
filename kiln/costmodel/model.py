@@ -681,6 +681,27 @@ MODELS = {
         total_weight_bytes=20 * GB, kv_bytes_per_tok=32768.0,
         no_dp=True, moe_ep_only=True,
     ),
+    # Alibaba Qwen4-35B-A3B FP8: ~35B main / ~3.8B active MoE (256 routed experts top-8 + 1 shared) + ~20.5B PLE
+    # n-gram table + ~2B NextN MTP draft (~58 GB total in FP8), 40 layers (30 Gated DeltaNet + 10 QSA global,
+    # GQA 16Q/2KV head_dim=256 -> ~20 KiB/tok BF16 KV), 3-step sequential NEXTN speculative decode.
+    "qwen4-35b-a3b": ModelSpec(
+        "qwen4-35b-a3b", layers=40, hidden=2048, heads=16, kv_heads=2, head_dim=256,
+        vocab=248320, experts=256, top_k=8, expert_inter=512, shared_experts=1,
+        bytes_per_param=1.0, kv_bytes=2.0, mtp_accept=2.8,
+        spec_draft_tokens=3, draft_layer_frac=0.05, draft_parallel=False,
+        total_weight_bytes=58 * GB, kv_bytes_per_tok=20480.0,
+        no_dp=True,
+    ),
+    # RadixArk Qwen4-35B-A3B NVFP4: experts-only NVFP4 W4A4 + FP8 PLE + NextN MTP (~40 GB total),
+    # requiring full expert input width (`moe_ep_only=True`, `EP == TP`) on Blackwell SM100/103.
+    "qwen4-35b-a3b-nvfp4": ModelSpec(
+        "qwen4-35b-a3b-nvfp4", layers=40, hidden=2048, heads=16, kv_heads=2, head_dim=256,
+        vocab=248320, experts=256, top_k=8, expert_inter=512, shared_experts=1,
+        bytes_per_param=0.6, kv_bytes=2.0, mtp_accept=2.8,
+        spec_draft_tokens=3, draft_layer_frac=0.05, draft_parallel=False,
+        total_weight_bytes=40 * GB, kv_bytes_per_tok=20480.0,
+        no_dp=True, moe_ep_only=True,
+    ),
 }
 MODELS["deepseek4.1-flash"] = MODELS["deepseek-v4.1-flash"]
 MODELS["dsv41-flash"] = MODELS["deepseek-v4.1-flash"]
@@ -688,3 +709,5 @@ MODELS["amazon-ergo"] = MODELS["ergo"]
 MODELS["argo"] = MODELS["ergo"]
 MODELS["inkling-2-mini"] = MODELS["inkling2-mini"]
 MODELS["inkling2_mini"] = MODELS["inkling2-mini"]
+MODELS["qwen4_35b_a3b"] = MODELS["qwen4-35b-a3b"]
+MODELS["qwen4-35b-a3b-fp8"] = MODELS["qwen4-35b-a3b"]

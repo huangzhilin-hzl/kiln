@@ -64,6 +64,8 @@ Keep `.venv-agentx/bin` on `PATH` (or set `agentx.binary` in the slow tier confi
 | `configs/ergo_b300.yaml` | 1×8 B300 (or 2×8), Amazon Ergo (`Amazon-FMR/Ergo`) TP8+EP8 `deep_gemm_mega_moe` + selective FP8 KV + DSpark K=8 |
 | `configs/ergo_h20_3e.yaml` | 1×8 H20-3e (or 2×8), Amazon Ergo (`Amazon-FMR/Ergo` MXFP4) TP8+EP8 `marlin` + BF16 KV + DSpark K=8 |
 | `configs/inkling2_mini_h20_3e_sglang.yaml` | 1×8 H20-3e, SGLang `Inkling-2-Mini` concurrent TP4+EP4 (`fast` GPUs 0–3 + `slow` GPUs 4–7) `fa4` + SM90 `marlin` + DSpark |
+| `configs/qwen4_35b_a3b_h20_3e_sglang.yaml` | 1×8 H20-3e, SGLang `Qwen4-35B-A3B-FP8` concurrent TP4+EP4 (`fast` GPUs 0–3 + `slow` GPUs 4–7), FlashInfer GDN + FP8 QSA indexer + on-HBM PLE + `NEXTN` MTP |
+| `configs/qwen4_35b_a3b_b300_sglang.yaml` | 4× B300 (on 1×8 B300), SGLang `Qwen4-35B-A3B-NVFP4` concurrent TP2+EP2 (`fast` GPUs 0–1 + `slow` GPUs 2–3), FlashInfer GDN + FP8 QSA indexer + on-HBM PLE + `NEXTN` MTP |
 
 Both engines share the AgentX workload (`semianalysisai/cc-traces-weka-062126`, seed 42): `fast` replays offline requests exported with `kiln agentx-export`, while `slow` runs live `agentx profile` against `vllm_server` or `sglang_server`.
 

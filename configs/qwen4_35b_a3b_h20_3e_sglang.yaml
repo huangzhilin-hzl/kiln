@@ -1,0 +1,107 @@
+# Alibaba Qwen4-35B-A3B FP8 (~35B main / ~3.8B active MoE, 40 layers = 30 Gated DeltaNet + 10 QSA global,
+# 256 routed experts top-8 + 1 shared, ~20.5B PLE n-gram table, built-in ~2B NextN/MTP draft, 1M context)
+# on 1x8 NVIDIA H20-3e GPUs (Hopper SM90, 141 GiB / 150.1 GB HBM3e/GPU = 1,201 GB/node, NVSwitch NV18),
+# configured for lock-free concurrent Kiln search on SGLang.
+#
+# Runtime: SGLang with Qwen4 support (`lmsysorg/sglang:latest` or `pip install -U "sglang[all]"`).
+#
+# Hopper SM90 / H20-3e notes:
+#   - Uses `Qwen/Qwen4-35B-A3B-FP8` to hit native SM90 FP8 Tensor Cores (~2x BF16 TFLOP/s on prefill-bound
+#     H20-3e; NVFP4 W4A4 Tensor Cores are Blackwell SM100/103 only). To run BF16 instead, set `engine.model`
+#     to `Qwen/Qwen4-35B-A3B` (keeping `no_ple_offload_embedding: true` on 4x141 GiB HBM3e, or removing it to
+#     offload the BF16 PLE table to the 1.18 TB host RAM via `--ple-offload-backend pinned`).
+#   - Splits one 8x H20-3e node into two independent `TP4 + EP4` `sglang.launch_server` instances:
+#       GPUs 0-3 (`fast` tier, port 31400): concurrent `/generate` replay (16 AgentX requests) + real NEXTN
+#                                           ITL/acceptance metrics + conditional `/start_profile` kernel traces.
+#       GPUs 4-7 (`slow` tier, port 31401): full 900s live AgentX harness + idle auto-promotion from `fast`,
+#                                           running in parallel without engine-lock contention.
+#   - `TP4 + EP4`: divides 16 Q heads cleanly (4 Q heads/GPU), replicates 2 KV heads 2x (`4 % 2 == 0`), and
+#     assigns 64 full-width routed experts (`moe_intermediate_size=512`) per GPU without slicing tiny expert
+#     GEMMs. Leaves >120 GiB/GPU (~480 GiB KV + GDN state pool per 4-GPU instance) free for full 1M context
+#     (~20 KiB/tok across the 10 QSA layers).
+#   - `no_ple_offload_embedding: true` (`--no-ple-offload-embedding`) keeps the PLE table in 4.37 TB/s HBM3e
+#     instead of bottlenecking on 55 GB/s PCIe H2D host gather.
+#   - `NCCL_CUMEM_ENABLE=1` enables NVSwitch `symm_mem` multicast + 4-rank `oneshot_all_reduce`. Do NOT set
+#     `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on SM90 (breaks custom IPC/all-reduce).
+#
+# Single-node concurrent mode (default, 1x8 H20-3e):
+#   kiln serve -c configs/qwen4_35b_a3b_h20_3e_sglang.yaml
+# Shared TP8+EP8 mode (e.g. under sched/k8s w/ `gpus: []` or lowest cold-prefill TTFT):
+#   Set `tensor_parallel_size: 8`, `extra_args.ep_size: 8`, `fast.share_engine: slow`, `gpus: []`, and `port: 31400`.
+#
+# For offline/air-gapped clusters, replace `engine.model` with a local path (e.g. `/home/models/Qwen4-35B-A3B-FP8`)
+# and set `engine.tokenizer: Qwen/Qwen4-35B-A3B-FP8` backed by `HF_HUB_CACHE` when `HF_HUB_OFFLINE=1`.
+name: qwen4-35b-a3b-h20-3e-sglang-agentx
+engine:
+  kind: sglang_server
+  model: Qwen/Qwen4-35B-A3B-FP8
+  tensor_parallel_size: 4
+  max_model_len: 1048576
+  env:
+    NCCL_CUMEM_ENABLE: "1"
+  extra_args:
+    trust_remote_code: true
+    ep_size: 4
+    qsa_indexer_dtype: fp8_e4m3
+    linear_attn_prefill_backend: flashinfer
+    linear_attn_decode_backend: flashinfer
+    mamba_ssm_dtype: bfloat16
+    no_ple_offload_embedding: true
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+    mem_fraction_static: 0.85
+    max_running_requests: 64
+    enable_cache_report: true
+    reasoning_parser: qwen4
+    tool_call_parser: qwen4
+tiers:
+  - name: fast
+    engine_kind: sglang_server
+    gpus: [0, 1, 2, 3]
+    port: 31400
+    max_requests: 16
+    repeats: 3
+    warmup_decode_tokens: 2
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 900
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: sglang_server
+    gpus: [4, 5, 6, 7]
+    port: 31401
+    repeats: 1
+    trace_kernels: false
+    lazy_baseline: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    idle_auto_promote_require_certified: true
+    agentx:
+      concurrency: 16
+      public_dataset: semianalysis_cc_traces_weka_062126
+      random_seed: 42
+      benchmark_duration_s: 900
+      unsafe_override: false
+traffic_file: traffic/agentx_qwen4.jsonl   # kiln agentx-export --out traffic/agentx_qwen4.jsonl --tokenizer Qwen/Qwen4-35B-A3B-FP8 --max-context 262144
+correctness:
+  min_token_match: 0.85
+  num_prompts: 16
+  max_new_tokens: 8
+hw_profile: profiles/h20_3e_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

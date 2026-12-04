@@ -1,0 +1,105 @@
+# Alibaba Qwen4-35B-A3B NVFP4 (`RadixArk/Qwen4-35B-A3B-NVFP4`, experts-only NVFP4 W4A4 + FP8 PLE +
+# built-in NextN/MTP draft, ~40 GB total, 40 layers = 30 Gated DeltaNet + 10 QSA global, 1M context)
+# on NVIDIA B300 SXM6 AC GPUs (Blackwell Ultra SM103, 287.4 GB HBM3e/GPU, 6.97 TB/s HBM3e, NVSwitch NV18),
+# configured for lock-free concurrent Kiln search on SGLang.
+#
+# Runtime: SGLang with Qwen4 + Blackwell NVFP4 support (`lmsysorg/sglang:latest` or `pip install -U "sglang[all]"`).
+#
+# Blackwell SM103 / B300 notes:
+#   - Uses `TP2 + EP2` (`gpus: [0, 1]` for `fast` on port 31400, `gpus: [2, 3]` for `slow` on port 31401),
+#     matching RadixArk's official Blackwell `--tp 2` recipe:
+#       * Zero KV-head replication (`num_key_value_heads=2` -> 1 KV head/rank, 8 Q heads/rank).
+#       * Zero NVFP4 expert TP slicing (`ep_size: 2` keeps full `moe_intermediate_size=512` across 128 local
+#         routed experts/GPU).
+#       * >260 GB/GPU (>520 GB KV + GDN state pool per 2-GPU instance) free for full 1M context.
+#       * Maximizes `agentx_total_tput_per_gpu` (`total_tput / n_gpus`) while running `fast` and `slow`
+#         lock-free in parallel.
+#   - `no_ple_offload_embedding: true` (`--no-ple-offload-embedding`) keeps the PLE table in 6.97 TB/s HBM3e
+#     and prevents host cgroup OOM on B300 containers with ~137 GB host RAM (`profiles/b300_hw_profile.json`),
+#     including when swapping `engine.model` to `Qwen/Qwen4-35B-A3B` (BF16) or `Qwen/Qwen4-35B-A3B-FP8`.
+#   - `NCCL_CUMEM_ENABLE=1` + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` match the B300 runbook.
+#
+# Single-node concurrent mode (default, 4x B300 on a 1x8 B300 node):
+#   kiln serve -c configs/qwen4_35b_a3b_b300_sglang.yaml
+# Full 8-GPU concurrent TP4+EP4 mode:
+#   Set `tensor_parallel_size: 4`, `extra_args.ep_size: 4`, `fast.gpus: [0, 1, 2, 3]`, `slow.gpus: [4, 5, 6, 7]`.
+# Shared TP8+EP8 mode (e.g. under sched/k8s w/ `gpus: []`):
+#   Set `tensor_parallel_size: 8`, `extra_args.ep_size: 8`, `fast.share_engine: slow`, `gpus: []`, and `port: 31400`.
+#
+# For offline/air-gapped clusters, replace `engine.model` with a local path (e.g. `/home/models/Qwen4-35B-A3B-NVFP4`)
+# and set `engine.tokenizer: RadixArk/Qwen4-35B-A3B-NVFP4` backed by `HF_HUB_CACHE` when `HF_HUB_OFFLINE=1`.
+name: qwen4-35b-a3b-b300-sglang-agentx
+engine:
+  kind: sglang_server
+  model: RadixArk/Qwen4-35B-A3B-NVFP4
+  tensor_parallel_size: 2
+  max_model_len: 1048576
+  env:
+    NCCL_CUMEM_ENABLE: "1"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  extra_args:
+    trust_remote_code: true
+    ep_size: 2
+    qsa_indexer_dtype: fp8_e4m3
+    linear_attn_prefill_backend: flashinfer
+    linear_attn_decode_backend: flashinfer
+    mamba_ssm_dtype: bfloat16
+    no_ple_offload_embedding: true
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+    mem_fraction_static: 0.88
+    max_running_requests: 64
+    enable_cache_report: true
+    reasoning_parser: qwen4
+    tool_call_parser: qwen4
+tiers:
+  - name: fast
+    engine_kind: sglang_server
+    gpus: [0, 1]
+    port: 31400
+    max_requests: 16
+    repeats: 3
+    warmup_decode_tokens: 2
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 900
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: sglang_server
+    gpus: [2, 3]
+    port: 31401
+    repeats: 1
+    trace_kernels: false
+    lazy_baseline: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    idle_auto_promote_require_certified: true
+    agentx:
+      concurrency: 16
+      public_dataset: semianalysis_cc_traces_weka_062126
+      random_seed: 42
+      benchmark_duration_s: 900
+      unsafe_override: false
+traffic_file: traffic/agentx_qwen4.jsonl   # kiln agentx-export --out traffic/agentx_qwen4.jsonl --tokenizer RadixArk/Qwen4-35B-A3B-NVFP4 --max-context 262144
+correctness:
+  min_token_match: 0.85
+  num_prompts: 16
+  max_new_tokens: 8
+hw_profile: profiles/b300_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

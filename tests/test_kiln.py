@@ -496,3 +496,119 @@ def test_inkling2_mini_h20_3e_sglang_config_and_costmodel(tmp_path: Path):
     assert {r["n"] for r in rows} == {2, 4, 8}
 
 
+def test_qwen4_35b_a3b_h20_3e_and_b300_sglang_configs_and_costmodel(tmp_path: Path):
+    from kiln.agents.launcher import _validate_offline_model_paths
+    from kiln.costmodel.model import prune, search_space
+    from kiln.costmodel.probe import HardwareProfile
+    from kiln.engine.sglang_server import SGLangServerEngine, _sglang_cli_args
+
+    h20 = RunConfig.load("configs/qwen4_35b_a3b_h20_3e_sglang.yaml")
+    b300 = RunConfig.load("configs/qwen4_35b_a3b_b300_sglang.yaml")
+
+    assert h20.engine.kind == "sglang_server"
+    assert h20.engine.model == "Qwen/Qwen4-35B-A3B-FP8"
+    assert h20.engine.tensor_parallel_size == 4
+    assert h20.engine.max_model_len == 1048576
+    assert h20.engine.env["NCCL_CUMEM_ENABLE"] == "1"
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in h20.engine.env
+    assert h20.resolve_hw_profile() == Path("profiles/h20_3e_hw_profile.json")
+    assert h20.tiers[0].gpus == [0, 1, 2, 3]
+    assert h20.tiers[1].gpus == [4, 5, 6, 7]
+    assert h20.tiers[0].share_engine is None
+    assert h20.tiers[1].lazy_baseline is True
+    assert h20.tiers[1].idle_auto_promote_from == "fast"
+    assert h20.tiers[1].idle_auto_promote_require_certified is True
+    assert h20.agents.num_agents == 5
+    for i in range(h20.agents.num_agents):
+        assert h20.agents.resolve_slot(i).argv
+
+    assert b300.engine.kind == "sglang_server"
+    assert b300.engine.model == "RadixArk/Qwen4-35B-A3B-NVFP4"
+    assert b300.engine.tensor_parallel_size == 2
+    assert b300.engine.max_model_len == 1048576
+    assert b300.engine.env["NCCL_CUMEM_ENABLE"] == "1"
+    assert b300.engine.env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert b300.resolve_hw_profile() == Path("profiles/b300_hw_profile.json")
+    assert b300.tiers[0].gpus == [0, 1]
+    assert b300.tiers[1].gpus == [2, 3]
+    assert b300.tiers[0].share_engine is None
+    assert b300.tiers[1].lazy_baseline is True
+    assert b300.tiers[1].idle_auto_promote_from == "fast"
+    assert b300.tiers[1].idle_auto_promote_require_certified is True
+    assert b300.agents.num_agents == 5
+    for i in range(b300.agents.num_agents):
+        assert b300.agents.resolve_slot(i).argv
+
+    common_kv_flags = (
+        ("--qsa-indexer-dtype", "fp8_e4m3"),
+        ("--linear-attn-prefill-backend", "flashinfer"),
+        ("--linear-attn-decode-backend", "flashinfer"),
+        ("--mamba-ssm-dtype", "bfloat16"),
+        ("--speculative-algorithm", "NEXTN"),
+        ("--speculative-num-steps", "3"),
+        ("--speculative-eagle-topk", "1"),
+        ("--speculative-num-draft-tokens", "4"),
+        ("--reasoning-parser", "qwen4"),
+        ("--tool-call-parser", "qwen4"),
+    )
+    for cfg, ep_val in ((h20, "4"), (b300, "2")):
+        argv = _sglang_cli_args(cfg.engine.extra_args)
+        assert "--trust-remote-code" in argv
+        assert "--no-ple-offload-embedding" in argv
+        assert "--enable-cache-report" in argv
+        ep_idx = argv.index("--ep-size")
+        assert argv[ep_idx + 1] == ep_val
+        for flag, val in common_kv_flags:
+            idx = argv.index(flag)
+            assert argv[idx + 1] == val
+        eng = SGLangServerEngine(cfg.engine, cfg.tiers[0])
+        assert eng._spec_draft_gamma() == 3
+
+    for cfg, repo_id, cache_dir in (
+        (h20, "Qwen/Qwen4-35B-A3B-FP8", "models--Qwen--Qwen4-35B-A3B-FP8"),
+        (b300, "RadixArk/Qwen4-35B-A3B-NVFP4", "models--RadixArk--Qwen4-35B-A3B-NVFP4"),
+    ):
+        errs = _validate_offline_model_paths(
+            cfg, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "empty_hf")}
+        )
+        assert any(repo_id in e for e in errs)
+        (tmp_path / "ok_hf" / cache_dir).mkdir(parents=True, exist_ok=True)
+        assert _validate_offline_model_paths(
+            cfg, env={"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp_path / "ok_hf")}
+        ) == []
+
+    assert MODELS["qwen4_35b_a3b"] is MODELS["qwen4-35b-a3b"]
+    assert MODELS["qwen4-35b-a3b-fp8"] is MODELS["qwen4-35b-a3b"]
+
+    h20_chip = HardwareProfile.load("profiles/h20_3e_hw_profile.json").to_chip_spec()
+    b300_chip = HardwareProfile.load("profiles/b300_hw_profile.json").to_chip_spec()
+
+    m_fp8 = MODELS["qwen4-35b-a3b"]
+    h20_admissible = [c for c in search_space(m_fp8, 8) if not prune(m_fp8, c, h20_chip)]
+    assert (4, 1, 1, 4) in {(c.attn_tp, c.attn_dp, c.moe_tp, c.moe_ep) for c in h20_admissible}
+    h20_rows = rank(
+        m_fp8,
+        h20_chip,
+        Workload(isl=113280, osl=1024, cache_hit=0.75, ttft_sla_s=5.0, decode_tps_sla=30),
+        max_chips=8,
+    )
+    assert h20_rows and any(r["n"] == 4 for r in h20_rows)
+
+    m_nvfp4 = MODELS["qwen4-35b-a3b-nvfp4"]
+    b300_admissible = [c for c in search_space(m_nvfp4, 8) if not prune(m_nvfp4, c, b300_chip)]
+    assert {(c.attn_tp, c.attn_dp, c.moe_tp, c.moe_ep) for c in b300_admissible} == {
+        (1, 1, 1, 1),
+        (2, 1, 1, 2),
+        (4, 1, 1, 4),
+        (8, 1, 1, 8),
+    }
+    b300_rows = rank(
+        m_nvfp4,
+        b300_chip,
+        Workload(isl=113280, osl=1024, cache_hit=0.75, ttft_sla_s=2.0, decode_tps_sla=40),
+        max_chips=8,
+    )
+    assert b300_rows and any(r["n"] == 2 for r in b300_rows)
+
+
+

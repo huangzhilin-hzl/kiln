@@ -1,0 +1,14 @@
+kiln/engine/vllm_ext.py
+  h_7339bf36ecd0bc 331-344,356-361,367-374,377-380,383,389-466
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8bd88af0f0f12ed4a5b220d095b837c2ebafdb22",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

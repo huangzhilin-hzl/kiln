@@ -1,0 +1,14 @@
+candidates/ergo_h20_3e_tp8_vllm_forward.py
+  h_7339bf36ecd0bc 1-1092
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "57c888dc12dad4da943b5ec1fd5199a17ccb00e1",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

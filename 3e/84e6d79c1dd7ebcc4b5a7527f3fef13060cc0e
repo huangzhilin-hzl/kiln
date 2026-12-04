@@ -1,0 +1,19 @@
+tests/test_kiln.py
+  s_368b4a4c9d9668::t_f4f6dcfcb8b70c 499-614
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3e84e6d79c1dd7ebcc4b5a7527f3fef13060cc0e",
+  "prompts": {},
+  "sessions": {
+    "s_368b4a4c9d9668": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a24088-e72c-7672-b1f5-003f0b31a53a",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

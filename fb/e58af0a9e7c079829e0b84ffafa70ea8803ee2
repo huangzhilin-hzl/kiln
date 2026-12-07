@@ -1,0 +1,24 @@
+configs/dsv41_flash_h20_2p1d_v16_spec.yaml
+  h_7339bf36ecd0bc 1-218
+kiln/costmodel/model.py
+  h_7339bf36ecd0bc 86,531,655-656,660
+kiln/engine/base.py
+  h_7339bf36ecd0bc 15,139-141,166-276
+kiln/engine/sglang_pd.py
+  h_7339bf36ecd0bc 32,36-44,118-121,123,125-126,128,130-140,142-158,651-683,700-754,784-785,791,793,796,798,800-801,804,806-816,824,914-1014
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 37,310-318,320-322,327-328,332-334,362-366,461-465,478,481-486
+tests/test_sglang_pd.py
+  h_7339bf36ecd0bc 424-613
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fbe58af0a9e7c079829e0b84ffafa70ea8803ee2",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

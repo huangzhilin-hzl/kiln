@@ -12,6 +12,7 @@ import os
 import signal
 import statistics
 import subprocess
+from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -135,8 +136,9 @@ def percentile(values: list[float], p: float) -> float | None:
     return xs[lo] * (1.0 - frac) + xs[hi] * frac
 
 
-def parse_prometheus_metric(text: str, metric_names: tuple[str, ...]) -> float | None:
-    """Return the first finite Prometheus sample matching any metric name in `metric_names`."""
+def _iter_prometheus_samples(text: str, metric_names: tuple[str, ...]) -> list[float]:
+    """Extract all finite Prometheus sample values matching any metric name in `metric_names`."""
+    vals: list[float] = []
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -161,8 +163,117 @@ def parse_prometheus_metric(text: str, metric_names: tuple[str, ...]) -> float |
             except ValueError:
                 continue
             if math.isfinite(val):
-                return val
-    return None
+                vals.append(val)
+    return vals
+
+
+def parse_prometheus_metric(text: str, metric_names: tuple[str, ...]) -> float | None:
+    """Return the first finite Prometheus sample matching any metric name in `metric_names`."""
+    vals = _iter_prometheus_samples(text, metric_names)
+    return vals[0] if vals else None
+
+
+def sum_prometheus_metric(text: str, metric_names: tuple[str, ...]) -> float | None:
+    """Sum all finite Prometheus samples matching `metric_names` across labels (e.g. DP ranks)."""
+    vals = _iter_prometheus_samples(text, metric_names)
+    return sum(vals) if vals else None
+
+
+def mean_positive_prometheus_metric(text: str, metric_names: tuple[str, ...]) -> float | None:
+    """Average finite samples `> 0` across labels so idle DP ranks do not dilute active gauges."""
+    vals = _iter_prometheus_samples(text, metric_names)
+    if not vals:
+        return None
+    pos = [v for v in vals if v > 0.0]
+    return (sum(pos) / len(pos)) if pos else 0.0
+
+
+def compute_sglang_spec_metrics_delta(
+    before_texts: Sequence[str],
+    after_texts: Sequence[str],
+    gamma: int | None = None,
+) -> dict[str, float]:
+    """Compute window-exact SGLang speculative metrics across 1+ Decode nodes and DP ranks.
+
+    Prefers monotonic counter deltas (`spec_generated_tokens_total`, `spec_verify_steps_total`,
+    `spec_accepted_draft_tokens_total`, `spec_proposed_draft_tokens_total`) summed across all
+    ranks/nodes, and falls back to averaging positive `spec_accept_length`/`spec_accept_rate`
+    gauges when counters are unavailable.
+    """
+    out: dict[str, float] = {}
+    after_nonempty = [t for t in after_texts if t]
+    if not after_nonempty:
+        return out
+
+    def _sum_all(texts: Sequence[str], names: tuple[str, ...]) -> float | None:
+        total = 0.0
+        found = False
+        for t in texts:
+            if not t:
+                continue
+            s = sum_prometheus_metric(t, names)
+            if s is not None:
+                total += s
+                found = True
+        return total if found else None
+
+    def _delta(names: tuple[str, ...]) -> float | None:
+        if not before_texts or len(before_texts) != len(after_texts) or not any(before_texts):
+            return None
+        a = _sum_all(after_texts, names)
+        b = _sum_all(before_texts, names)
+        if a is None or b is None:
+            return None
+        d = a - b
+        return d if d >= 0.0 else None
+
+    # Check verify_steps_total first; only fall back to verify_calls_total when absent so both are
+    # never double-summed when exported simultaneously.
+    d_steps = _delta(("sglang:spec_verify_steps_total", "spec_verify_steps_total"))
+    if d_steps is None and _sum_all(after_texts, ("sglang:spec_verify_steps_total", "spec_verify_steps_total")) is None:
+        d_steps = _delta(("sglang:spec_verify_calls_total", "spec_verify_calls_total"))
+    d_gen = _delta(("sglang:spec_generated_tokens_total", "spec_generated_tokens_total"))
+    d_acc = _delta(("sglang:spec_accepted_draft_tokens_total", "spec_accepted_draft_tokens_total"))
+    d_prop = _delta(("sglang:spec_proposed_draft_tokens_total", "spec_proposed_draft_tokens_total"))
+
+    if d_steps is not None and d_steps > 0.0:
+        if d_gen is not None and d_gen > 0.0:
+            out["spec_accept_length"] = d_gen / d_steps
+        elif d_acc is not None and d_acc >= 0.0:
+            out["spec_accept_length"] = 1.0 + d_acc / d_steps
+
+    if d_prop is not None and d_prop > 0.0 and d_acc is not None and d_acc >= 0.0:
+        out["spec_accept_rate"] = max(0.0, min(1.0, d_acc / d_prop))
+
+    if "spec_accept_length" not in out:
+        vals = [
+            v
+            for t in after_nonempty
+            if (v := mean_positive_prometheus_metric(t, ("sglang:spec_accept_length", "spec_accept_length")))
+            is not None
+        ]
+        pos = [v for v in vals if v > 0.0]
+        if pos:
+            out["spec_accept_length"] = sum(pos) / len(pos)
+        elif vals:
+            out["spec_accept_length"] = 0.0
+
+    if "spec_accept_rate" not in out:
+        vals = [
+            v
+            for t in after_nonempty
+            if (v := mean_positive_prometheus_metric(t, ("sglang:spec_accept_rate", "spec_accept_rate")))
+            is not None
+        ]
+        pos = [v for v in vals if v > 0.0]
+        if pos:
+            out["spec_accept_rate"] = max(0.0, min(1.0, sum(pos) / len(pos)))
+        elif "spec_accept_length" in out and gamma is not None and gamma >= 1:
+            out["spec_accept_rate"] = max(0.0, min(1.0, (out["spec_accept_length"] - 1.0) / float(gamma)))
+        elif vals:
+            out["spec_accept_rate"] = 0.0
+
+    return out
 
 
 def read_prometheus_metrics(

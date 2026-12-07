@@ -29,11 +29,19 @@ from typing import Literal
 import httpx
 
 from kiln.bench.agentx import AgentXConfig, agentx_result_to_extra, run_agentx_profile
-from kiln.bench.correctness import collect_probe_logprobs
+from kiln.bench.correctness import collect_probe_logprobs, validate_probe_logprobs
 from kiln.bench.traffic import Request
 from kiln.config import EngineConfig, PDClusterConfig, PDNodeConfig, RunConfig, TierConfig
 
-from .base import Engine, InvalidBenchmark, MeasureResult, bucket_tps_for_requests, shutdown_process_group
+from .base import (
+    Engine,
+    InvalidBenchmark,
+    MeasureResult,
+    bucket_tps_for_requests,
+    build_server_replay_extra,
+    compute_sglang_spec_metrics_delta,
+    shutdown_process_group,
+)
 from .sglang_ext import (
     all_sglang_baseline_valid,
     any_sglang_rebuilt,
@@ -107,33 +115,48 @@ def validate_sglang_pd_args(
                     f"speculative_algorithm='DSPARK' ({role}[{idx}] has {a.get('speculative_algorithm')!r})"
                 )
             spec_blocks.add(int(a.get("speculative_dspark_block_size", 5)))
-            tp_sizes.add(int(a.get("tp_size", 1)))
-            if int(a.get("dp_size", 1)) != 1 or int(a.get("dcp_size", 1)) != 1:
+            tp = int(a.get("tp_size", 1))
+            dp = int(a.get("dp_size", 1))
+            tp_sizes.add(tp)
+            if int(a.get("dcp_size", 1)) != 1:
                 raise ValueError(
-                    f"DeepSeek-V4.1 DSpark PD requires dp_size=1 and dcp_size=1 ({role}[{idx}])"
+                    f"DeepSeek-V4.1 DSpark PD requires dcp_size=1 ({role}[{idx}])"
                 )
-            if role == "decode" and (
-                a.get("enable_prefill_cp")
-                or a.get("enable_dp_attention")
-                or int(a.get("attn_cp_size", 1)) != 1
-            ):
-                raise ValueError(
-                    f"decode[{idx}]: DeepSeek-V4.1 DSpark PD forbids CP / DP-attention on decode workers"
-                )
-            if role == "prefill" and a.get("enable_prefill_cp"):
-                cp_strat = str(a.get("cp_strategy") or "interleave")
-                if cp_strat != "interleave":
+            if role == "prefill":
+                if dp != 1:
                     raise ValueError(
-                        f"prefill[{idx}]: DeepSeek-V4.1 prefill CP only supports cp_strategy='interleave'"
+                        f"prefill[{idx}]: DeepSeek-V4.1 DSpark PD requires dp_size=1 on prefill workers"
                     )
-                if a.get("enable_dsa_cache_layer_split"):
+                if a.get("enable_prefill_cp"):
+                    cp_strat = str(a.get("cp_strategy") or "interleave")
+                    if cp_strat != "interleave":
+                        raise ValueError(
+                            f"prefill[{idx}]: DeepSeek-V4.1 prefill CP only supports cp_strategy='interleave'"
+                        )
+                    if a.get("enable_dsa_cache_layer_split"):
+                        raise ValueError(
+                            f"prefill[{idx}]: disable enable_dsa_cache_layer_split with DSpark PD prefill CP"
+                        )
+                elif a.get("enable_dp_attention"):
                     raise ValueError(
-                        f"prefill[{idx}]: disable enable_dsa_cache_layer_split with DSpark PD prefill CP"
+                        f"prefill[{idx}]: DeepSeek-V4.1 DSpark PD forbids enable_dp_attention without prefill CP"
                     )
-            elif role == "prefill" and a.get("enable_dp_attention"):
-                raise ValueError(
-                    f"prefill[{idx}]: DeepSeek-V4.1 DSpark PD forbids enable_dp_attention without prefill CP"
-                )
+            else:
+                if a.get("enable_prefill_cp") or int(a.get("attn_cp_size", 1)) != 1:
+                    raise ValueError(
+                        f"decode[{idx}]: DeepSeek-V4.1 DSpark PD forbids context parallelism (CP) on decode workers"
+                    )
+                if dp < 1:
+                    raise ValueError(f"decode[{idx}]: invalid dp_size={dp}")
+                if dp > 1 and not a.get("enable_dp_attention"):
+                    raise ValueError(
+                        f"decode[{idx}]: DeepSeek-V4.1 DSpark PD requires enable_dp_attention when dp_size > 1"
+                    )
+                if a.get("enable_dp_attention") and (dp > tp or tp % dp != 0):
+                    raise ValueError(
+                        f"decode[{idx}]: enable_dp_attention requires 1 <= dp_size <= tp_size and "
+                        f"tp_size % dp_size == 0 (got tp_size={tp}, dp_size={dp})"
+                    )
         if len(spec_blocks) > 1:
             raise ValueError(
                 f"DeepSeek-V4.1 DSpark PD requires matching speculative_dspark_block_size across P and D, got {sorted(spec_blocks)}"
@@ -625,7 +648,39 @@ class SGLangPDServerEngine(Engine):
         return bool(self._baseline_graphs_dirty)
 
     # ---------------------------------------------------------------- data plane (via router)
-    def _generate_one(self, prompt_ids: list[int], max_tokens: int) -> int:
+    def _spec_draft_gamma(self) -> int | None:
+        sources = [self.cfg.extra_args, self.tier.engine_overrides, *(self.decode_args or [])]
+        for src in reversed(sources):
+            if not isinstance(src, dict):
+                continue
+            dspark_bs = src.get("speculative_dspark_block_size")
+            if isinstance(dspark_bs, (int, float)) and int(dspark_bs) >= 1:
+                return int(dspark_bs)
+            n_draft = src.get("speculative_num_draft_tokens")
+            if isinstance(n_draft, (int, float)) and int(n_draft) > 1:
+                return int(n_draft) - 1
+        return None
+
+    def _has_spec(self) -> bool:
+        if self._spec_draft_gamma() is not None:
+            return True
+        sources = [self.cfg.extra_args, self.tier.engine_overrides, *(self.decode_args or [])]
+        return any(bool(src.get("speculative_algorithm")) for src in sources if isinstance(src, dict))
+
+    def _fetch_decode_metrics_texts(self) -> list[str]:
+        texts: list[str] = []
+        for u in self.decode_urls:
+            txt = ""
+            try:
+                r = self.http.get(f"{u}/metrics", timeout=2.0)
+                if r.status_code == 200 and r.text:
+                    txt = r.text
+            except Exception:
+                pass
+            texts.append(txt)
+        return texts
+
+    def _generate_one_stats(self, prompt_ids: list[int], max_tokens: int) -> dict:
         r = self.http.post(
             f"{self.url}/generate",
             json={
@@ -642,11 +697,61 @@ class SGLangPDServerEngine(Engine):
         body = r.json()
         meta = body.get("meta_info") or {}
         if meta.get("completion_tokens") is not None:
-            return int(meta["completion_tokens"])
-        ids = extract_output_ids(body)
-        if ids is not None:
-            return len(ids)
-        return max_tokens
+            ntok = int(meta["completion_tokens"])
+        else:
+            ids = extract_output_ids(body)
+            ntok = len(ids) if ids is not None else max_tokens
+        out: dict = {"tokens": ntok}
+        for key in (
+            "spec_verify_ct",
+            "spec_accept_length",
+            "spec_accept_rate",
+            "spec_num_correct_drafts",
+            "spec_num_proposed_drafts",
+        ):
+            val = meta.get(key)
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                out[key] = float(val)
+        return out
+
+    def _generate_one(self, prompt_ids: list[int], max_tokens: int) -> int:
+        return int(self._generate_one_stats(prompt_ids, max_tokens)["tokens"])
+
+    def _aggregate_spec_metrics(
+        self, stats_list: list[dict], prom_fallback: dict[str, float] | None = None
+    ) -> dict[str, float]:
+        out: dict[str, float] = {}
+        verify_stats = [s for s in stats_list if s.get("spec_verify_ct", 0) > 0]
+        if verify_stats:
+            tot_tokens = sum(int(s["tokens"]) for s in verify_stats)
+            tot_verify = sum(int(s["spec_verify_ct"]) for s in verify_stats)
+            out["spec_accept_length"] = tot_tokens / tot_verify
+        else:
+            lens = [float(s["spec_accept_length"]) for s in stats_list if "spec_accept_length" in s]
+            if lens:
+                out["spec_accept_length"] = sum(lens) / len(lens)
+
+        draft_stats = [
+            s
+            for s in stats_list
+            if s.get("spec_num_proposed_drafts", 0) > 0 and "spec_num_correct_drafts" in s
+        ]
+        if draft_stats:
+            tot_corr = sum(float(s["spec_num_correct_drafts"]) for s in draft_stats)
+            tot_prop = sum(float(s["spec_num_proposed_drafts"]) for s in draft_stats)
+            out["spec_accept_rate"] = max(0.0, min(1.0, tot_corr / tot_prop))
+        elif "spec_accept_length" in out and (gamma := self._spec_draft_gamma()):
+            out["spec_accept_rate"] = max(0.0, min(1.0, (out["spec_accept_length"] - 1.0) / gamma))
+        else:
+            rates = [float(s["spec_accept_rate"]) for s in stats_list if "spec_accept_rate" in s]
+            if rates:
+                out["spec_accept_rate"] = max(0.0, min(1.0, sum(rates) / len(rates)))
+
+        if prom_fallback:
+            for key in ("spec_accept_length", "spec_accept_rate"):
+                if key not in out and key in prom_fallback:
+                    out[key] = prom_fallback[key]
+        return out
 
     def _kernel_report(
         self, pool: concurrent.futures.ThreadPoolExecutor, requests: list[Request]
@@ -676,21 +781,39 @@ class SGLangPDServerEngine(Engine):
             self.ensure_baseline()
         isl = sum(len(r.prompt_ids) for r in requests)
         workers = min(max(len(requests), 1), 32)
+        gamma = self._spec_draft_gamma()
+        has_spec = self._has_spec()
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(lambda r: self._generate_one(r.prompt_ids, 1), requests))
             self._reset_all_caches()
             prefill_s, ttft_s = time_http_prefill(pool, requests, self._generate_one)
 
+            metrics_before = self._fetch_decode_metrics_texts() if (has_spec and repeats > 0) else []
             decode_runs = []
+            decode_stats: list[dict] = []
             for _ in range(repeats):
                 t0 = time.perf_counter()
-                ntok = sum(pool.map(lambda r: self._generate_one(r.prompt_ids, r.output_len), requests))
+                batch_stats = list(pool.map(lambda r: self._generate_one_stats(r.prompt_ids, r.output_len), requests))
                 dt = max(time.perf_counter() - t0, 1e-9)
+                ntok = sum(int(s["tokens"]) for s in batch_stats)
                 decode_runs.append(ntok / dt)
+                decode_stats.extend(batch_stats)
+            metrics_after = self._fetch_decode_metrics_texts() if (has_spec and repeats > 0) else []
 
             report, trace_analysis = self._kernel_report(pool, requests) if trace else (None, None)
-        decode_tps = sum(decode_runs) / len(decode_runs)
+        decode_tps = sum(decode_runs) / len(decode_runs) if decode_runs else 0.0
         prefill_tps = isl / prefill_s
+        prom_delta = (
+            compute_sglang_spec_metrics_delta(metrics_before, metrics_after, gamma=gamma)
+            if (has_spec and repeats > 0)
+            else None
+        )
+        spec_metrics = self._aggregate_spec_metrics(decode_stats, prom_fallback=prom_delta) if repeats > 0 else {}
+        spec_toks = (gamma + 1) if gamma else 1
+        extra = build_server_replay_extra(
+            requests, decode_tps, prefill_tps, [], spec_metrics, spec_tokens_per_req=spec_toks
+        )
+        extra["pd_topology"] = self.topology_summary()
         return MeasureResult(
             decode_tps=decode_tps,
             prefill_tps=prefill_tps,
@@ -698,10 +821,7 @@ class SGLangPDServerEngine(Engine):
             runs_decode_tps=decode_runs,
             kernel_report=report,
             trace_analysis=trace_analysis,
-            extra={
-                "bucket_tps": bucket_tps_for_requests(requests, decode_tps, prefill_tps),
-                "pd_topology": self.topology_summary(),
-            },
+            extra=extra,
         )
 
     def topology_summary(self) -> dict:
@@ -791,3 +911,104 @@ class SGLangPDServerEngine(Engine):
 
     def greedy_outputs(self, prompts: list[list[int]], max_new_tokens: int) -> list[list[int]]:
         return self.greedy_probe(prompts, max_new_tokens)[0]
+
+    def extra_correctness_probe(
+        self,
+        prompts: list[list[int]],
+        *,
+        check_single_token: bool = True,
+        check_sampled_speculative: bool = True,
+        baseline_meta: dict | None = None,
+        spec_probe_seed: int = 42,
+    ) -> tuple[bool, str, dict]:
+        """Run T=1 single-token and temperature=1.0 speculative smoke probes against SGLang PD."""
+        if "greedy_outputs" in self.__dict__ or not prompts or not prompts[0]:
+            return True, "", {}
+        if not self._candidate_active and self._baseline_graphs_dirty:
+            self.ensure_baseline()
+        meta: dict = {}
+
+        if check_single_token:
+            try:
+                self._reset_all_caches()
+                r = self.http.post(
+                    f"{self.url}/generate",
+                    json={
+                        "input_ids": [int(prompts[0][0])],
+                        "sampling_params": {
+                            "max_new_tokens": 2,
+                            "temperature": 0.0,
+                            "ignore_eos": True,
+                        },
+                        "return_logprob": True,
+                        "stream": False,
+                    },
+                )
+                r.raise_for_status()
+                data = r.json()
+                ids = extract_output_ids(data)
+                if not ids:
+                    return False, "T=1 single-token probe failed: empty output_ids", meta
+                lps = extract_output_logprobs(data)
+                lp_err = validate_probe_logprobs([ids], collect_probe_logprobs([lps]))
+                if lp_err:
+                    return False, f"T=1 single-token probe failed: {lp_err}", meta
+            except Exception as exc:
+                return False, f"T=1 single-token probe failed: {exc}", meta
+
+        if check_sampled_speculative and self._has_spec():
+            try:
+                self._reset_all_caches()
+                sampled_stats: list[dict] = []
+                for p in prompts[:2]:
+                    r = self.http.post(
+                        f"{self.url}/generate",
+                        json={
+                            "input_ids": p,
+                            "sampling_params": {
+                                "max_new_tokens": 16,
+                                "temperature": 1.0,
+                                "top_p": 0.95,
+                                "ignore_eos": True,
+                            },
+                            "return_logprob": True,
+                            "stream": False,
+                        },
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                    ids = extract_output_ids(data)
+                    if not ids:
+                        return False, "Sampled speculative probe failed: empty output_ids", meta
+                    lps = extract_output_logprobs(data)
+                    lp_err = validate_probe_logprobs([ids], collect_probe_logprobs([lps]))
+                    if lp_err:
+                        return False, f"Sampled speculative probe failed: {lp_err}", meta
+                    mi = data.get("meta_info") or {}
+                    stat: dict = {"tokens": len(ids)}
+                    for k in ("spec_verify_ct", "spec_accept_length", "spec_accept_rate"):
+                        v = mi.get(k)
+                        if isinstance(v, (int, float)) and math.isfinite(v):
+                            stat[k] = float(v)
+                    sampled_stats.append(stat)
+
+                agg = self._aggregate_spec_metrics(sampled_stats)
+                acc_len = agg.get("spec_accept_length")
+                if isinstance(acc_len, (int, float)) and math.isfinite(acc_len):
+                    meta["sampled_spec_accept_length"] = round(float(acc_len), 4)
+                    base_len = (baseline_meta or {}).get("sampled_spec_accept_length")
+                    if (
+                        isinstance(base_len, (int, float))
+                        and math.isfinite(base_len)
+                        and float(base_len) > 1.15
+                        and (float(acc_len) <= 1.01 or float(acc_len) < 0.35 * float(base_len))
+                    ):
+                        return (
+                            False,
+                            f"Sampled speculative probe collapsed: accept_length={acc_len:.3f} vs baseline {base_len:.3f}",
+                            meta,
+                        )
+            except Exception as exc:
+                return False, f"Sampled speculative probe failed: {exc}", meta
+
+        return True, "", meta

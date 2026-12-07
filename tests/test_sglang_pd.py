@@ -421,3 +421,193 @@ def test_fallback_random_policy_reports_and_uses_random_selection(monkeypatch):
     assert stats["policy"] == "random"
     assert stats["prefill_counts"] == {"http://p1": 0, "http://p2": 1}
     assert stats["decode_counts"] == {"http://d1": 0, "http://d2": 1}
+
+
+def test_deepseek_v41_dspark_allows_decode_dp_attention_v16_fix(capsys):
+    import kiln.cli as cli_mod
+
+    base_p = {
+        "tp_size": 8,
+        "dp_size": 1,
+        "enable_prefill_cp": True,
+        "cp_strategy": "interleave",
+        "speculative_algorithm": "DSPARK",
+        "speculative_dspark_block_size": 5,
+    }
+    base_d = {
+        "tp_size": 8,
+        "dp_size": 8,
+        "enable_dp_attention": True,
+        "enable_dp_lm_head": True,
+        "speculative_algorithm": "DSPARK",
+        "speculative_dspark_block_size": 5,
+    }
+    # Production v16-fix layout (2P TP8+CP + 1D TP8+DP8-attention + DSpark block_size=5) must pass
+    validate_sglang_pd_args("/models/DeepSeek-V4.1-Flash-1017", "mooncake", [base_p, base_p], [base_d])
+
+    # Prefill still forbids dp_size > 1
+    with pytest.raises(ValueError, match="dp_size=1 on prefill"):
+        validate_sglang_pd_args(
+            "/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [{**base_p, "dp_size": 8}],
+            [base_d],
+        )
+
+    # Decode forbids dp_size > 1 without enable_dp_attention
+    with pytest.raises(ValueError, match="requires enable_dp_attention"):
+        validate_sglang_pd_args(
+            "/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [base_p],
+            [{**base_d, "enable_dp_attention": False}],
+        )
+
+    # Decode requires dp_size dividing tp_size when enable_dp_attention is enabled
+    with pytest.raises(ValueError, match="tp_size % dp_size == 0"):
+        validate_sglang_pd_args(
+            "/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [base_p],
+            [{**base_d, "dp_size": 3}],
+        )
+
+    # Decode still forbids context parallelism
+    with pytest.raises(ValueError, match="forbids context parallelism"):
+        validate_sglang_pd_args(
+            "/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [base_p],
+            [{**base_d, "enable_prefill_cp": True}],
+        )
+
+    # Production-aligned v16-fix YAML loads and generates exact CLI/env for 2P1D (24 GPUs)
+    cfg_path = "configs/dsv41_flash_h20_2p1d_v16_spec.yaml"
+    run = RunConfig.load(cfg_path)
+    slow_tier = next(t for t in run.tiers if t.name == "slow")
+    assert slow_tier.pd is not None
+    assert len(slow_tier.pd.prefill) == 2 and len(slow_tier.pd.decode) == 1
+    total_gpus = sum(n.resolved_num_gpus(run.engine, slow_tier.engine_overrides) for n in slow_tier.pd.prefill) + sum(
+        n.resolved_num_gpus(run.engine, slow_tier.engine_overrides) for n in slow_tier.pd.decode
+    )
+    assert total_gpus == 24
+
+    cli_mod.main(["pd-node", "-c", cfg_path, "--role", "decode", "--host", "0.0.0.0", "--dry-run"])
+    d_spec = json.loads(capsys.readouterr().out)
+    d_cmd = d_spec["cmd"]
+    assert "--enable-dp-attention" in d_cmd
+    assert "--enable-dp-lm-head" in d_cmd
+    assert d_cmd[d_cmd.index("--dp-size") + 1] == "8"
+    assert d_cmd[d_cmd.index("--moe-runner-backend") + 1] == "humming"
+    assert d_cmd[d_cmd.index("--speculative-algorithm") + 1] == "DSPARK"
+    assert d_cmd[d_cmd.index("--speculative-dspark-block-size") + 1] == "5"
+    assert d_spec["env_overrides"]["SGLANG_OPT_DSV41_SM90"] == "1"
+
+    cli_mod.main(["pd-node", "-c", cfg_path, "--role", "prefill", "--index", "1", "--host", "0.0.0.0", "--dry-run"])
+    p_spec = json.loads(capsys.readouterr().out)
+    p_cmd = p_spec["cmd"]
+    assert "--enable-prefill-cp" in p_cmd
+    assert p_cmd[p_cmd.index("--cp-strategy") + 1] == "interleave"
+    assert p_cmd[p_cmd.index("--dp-size") + 1] == "1"
+    assert p_cmd[p_cmd.index("--port") + 1] == "31402"
+    assert p_spec["env_overrides"]["KILN_PD_ROLE"] == "prefill"
+
+
+def test_sglang_multi_dp_rank_window_delta_spec_metrics():
+    from kiln.bench.traffic import Request
+    from kiln.engine.base import compute_sglang_spec_metrics_delta
+
+    # 8 DP ranks where 6 are idle (gauge=0.0) and 2 are active; both verify_steps_total and
+    # verify_calls_total are exported simultaneously (must NOT double-sum denominator).
+    before = "\n".join([
+        'sglang:spec_generated_tokens_total{tp_rank="0"} 100',
+        'sglang:spec_generated_tokens_total{tp_rank="1"} 50',
+        'sglang:spec_verify_steps_total{tp_rank="0"} 25',
+        'sglang:spec_verify_steps_total{tp_rank="1"} 15',
+        'sglang:spec_verify_calls_total{tp_rank="0"} 25',
+        'sglang:spec_verify_calls_total{tp_rank="1"} 15',
+        'sglang:spec_accepted_draft_tokens_total{tp_rank="0"} 75',
+        'sglang:spec_accepted_draft_tokens_total{tp_rank="1"} 35',
+        'sglang:spec_proposed_draft_tokens_total{tp_rank="0"} 125',
+        'sglang:spec_proposed_draft_tokens_total{tp_rank="1"} 75',
+        'sglang:spec_accept_length{tp_rank="0"} 0.0',
+        'sglang:spec_accept_length{tp_rank="1"} 0.0',
+    ])
+    # Window adds: +400 gen tokens across +100 verify steps -> exact AL = 4.00;
+    # +300 accepted / +500 proposed drafts -> exact accept_rate = 0.60.
+    after = "\n".join([
+        'sglang:spec_generated_tokens_total{tp_rank="0"} 340',
+        'sglang:spec_generated_tokens_total{tp_rank="1"} 210',
+        'sglang:spec_verify_steps_total{tp_rank="0"} 85',
+        'sglang:spec_verify_steps_total{tp_rank="1"} 55',
+        'sglang:spec_verify_calls_total{tp_rank="0"} 85',
+        'sglang:spec_verify_calls_total{tp_rank="1"} 55',
+        'sglang:spec_accepted_draft_tokens_total{tp_rank="0"} 255',
+        'sglang:spec_accepted_draft_tokens_total{tp_rank="1"} 155',
+        'sglang:spec_proposed_draft_tokens_total{tp_rank="0"} 425',
+        'sglang:spec_proposed_draft_tokens_total{tp_rank="1"} 275',
+        'sglang:spec_accept_length{tp_rank="0"} 0.0',
+        'sglang:spec_accept_length{tp_rank="1"} 3.9',
+        'sglang:spec_accept_length{tp_rank="2"} 4.1',
+        'sglang:spec_accept_length{tp_rank="3"} 0.0',
+    ])
+    delta = compute_sglang_spec_metrics_delta([before], [after], gamma=5)
+    assert delta["spec_accept_length"] == pytest.approx(4.0)
+    assert delta["spec_accept_rate"] == pytest.approx(0.6)
+
+    # Gauge-only fallback averages ONLY positive active DP ranks (3.9 and 4.1 -> 4.0, ignoring 0.0)
+    gauge_only = "\n".join([
+        'sglang:spec_accept_length{tp_rank="0"} 0.0',
+        'sglang:spec_accept_length{tp_rank="1"} 3.9',
+        'sglang:spec_accept_length{tp_rank="2"} 4.1',
+        'sglang:spec_accept_length{tp_rank="3"} 0.0',
+    ])
+    g = compute_sglang_spec_metrics_delta([], [gauge_only], gamma=5)
+    assert g["spec_accept_length"] == pytest.approx(4.0)
+    assert g["spec_accept_rate"] == pytest.approx(0.6)
+
+    # End-to-end SGLangPDServerEngine.measure_requests scrapes decode /metrics window delta
+    scrape_count = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/flush_cache":
+            return httpx.Response(200, json={"ok": True})
+        if request.url.path == "/metrics":
+            scrape_count["n"] += 1
+            return httpx.Response(200, text=before if scrape_count["n"] == 1 else after)
+        if request.url.path == "/generate":
+            body = json.loads(request.content)
+            n_new = int(body["sampling_params"]["max_new_tokens"])
+            return httpx.Response(200, json={"output_ids": list(range(n_new)), "meta_info": {"completion_tokens": n_new}})
+        return httpx.Response(404)
+
+    cfg = EngineConfig(
+        kind="sglang_pd_server",
+        model="/models/DeepSeek-V4.1-Flash-1017",
+        tensor_parallel_size=8,
+        extra_args={"speculative_algorithm": "DSPARK", "speculative_dspark_block_size": 5},
+    )
+    tier = TierConfig(
+        name="slow",
+        engine_kind="sglang_pd_server",
+        pd=PDClusterConfig(
+            transfer_backend="mooncake",
+            router_url="http://router:31480",
+            prefill=[PDNodeConfig(url="http://p0:31401", bootstrap_port=8998, spawn=False)],
+            decode=[
+                PDNodeConfig(
+                    url="http://d0:31403",
+                    spawn=False,
+                    engine_overrides={"dp_size": 8, "enable_dp_attention": True},
+                )
+            ],
+        ),
+    )
+    eng = SGLangPDServerEngine(cfg, tier)
+    eng.http = httpx.Client(transport=httpx.MockTransport(handler))
+    res = eng.measure_requests([Request([1, 2, 3], 16), Request([4, 5, 6], 16)], repeats=1, trace=False)
+    assert scrape_count["n"] == 2
+    assert res.extra["spec_accept_length"] == pytest.approx(4.0)
+    assert res.extra["spec_accept_rate"] == pytest.approx(0.6)
+    assert res.extra["effective_batch_tokens"] == 12
+    assert res.extra["pd_topology"]["decode_instances"] == 1

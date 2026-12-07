@@ -34,6 +34,7 @@ from .base import (
     MeasureResult,
     bucket_tps_for_requests,
     build_server_replay_extra,
+    compute_sglang_spec_metrics_delta,
     read_prometheus_metrics,
     shutdown_process_group,
 )
@@ -306,17 +307,31 @@ class SGLangServerEngine(Engine):
             return int(n_draft) - 1
         return None
 
+    def _fetch_metrics_text(self) -> str:
+        try:
+            r = self.http.get(f"{self.url}/metrics", timeout=2.0)
+            if r.status_code == 200 and r.text:
+                return r.text
+        except Exception:
+            pass
+        return ""
+
     def _read_spec_metrics(self) -> dict[str, float]:
+        txt = self._fetch_metrics_text()
+        if txt:
+            return compute_sglang_spec_metrics_delta([], [txt], gamma=self._spec_draft_gamma())
         return read_prometheus_metrics(
             self.http,
             self.url,
             {
-                "spec_accept_length": ("sglang:spec_accept_length",),
-                "spec_accept_rate": ("sglang:spec_accept_rate",),
+                "spec_accept_length": ("sglang:spec_accept_length", "spec_accept_length"),
+                "spec_accept_rate": ("sglang:spec_accept_rate", "spec_accept_rate"),
             },
         )
 
-    def _aggregate_spec_metrics(self, stats_list: list[dict]) -> dict[str, float]:
+    def _aggregate_spec_metrics(
+        self, stats_list: list[dict], prom_fallback: dict[str, float] | None = None
+    ) -> dict[str, float]:
         out: dict[str, float] = {}
         verify_stats = [s for s in stats_list if s.get("spec_verify_ct", 0) > 0]
         if verify_stats:
@@ -343,6 +358,11 @@ class SGLangServerEngine(Engine):
             rates = [float(s["spec_accept_rate"]) for s in stats_list if "spec_accept_rate" in s]
             if rates:
                 out["spec_accept_rate"] = max(0.0, min(1.0, sum(rates) / len(rates)))
+
+        if prom_fallback:
+            for key in ("spec_accept_length", "spec_accept_rate"):
+                if key not in out and key in prom_fallback:
+                    out[key] = prom_fallback[key]
 
         if "spec_accept_length" not in out or "spec_accept_rate" not in out:
             prom = self._read_spec_metrics()
@@ -438,6 +458,11 @@ class SGLangServerEngine(Engine):
                     prefill_s, ttft_s = time_http_prefill(pool, requests, self._generate_one)
                     prefill_tps = isl / prefill_s
 
+            gamma = self._spec_draft_gamma()
+            merged_args = {**self.cfg.extra_args, **self.tier.engine_overrides}
+            has_spec = gamma is not None or bool(merged_args.get("speculative_algorithm"))
+            metrics_before = self._fetch_metrics_text() if (has_spec and repeats > 0) else ""
+
             decode_runs = []
             itl_samples: list[float] = []
             decode_stats: list[dict] = []
@@ -450,10 +475,15 @@ class SGLangServerEngine(Engine):
                 decode_stats.extend(batch_stats)
                 itl_samples.extend(s["itl_ms"] for s in batch_stats if s["itl_ms"] is not None)
 
+            metrics_after = self._fetch_metrics_text() if (has_spec and repeats > 0) else ""
             report, trace_analysis = self._kernel_report(pool, requests) if trace else (None, None)
         decode_tps = sum(decode_runs) / len(decode_runs) if decode_runs else 0.0
-        spec_metrics = self._aggregate_spec_metrics(decode_stats) if repeats > 0 else {}
-        gamma = self._spec_draft_gamma()
+        prom_delta = (
+            compute_sglang_spec_metrics_delta([metrics_before], [metrics_after], gamma=gamma)
+            if (has_spec and repeats > 0)
+            else None
+        )
+        spec_metrics = self._aggregate_spec_metrics(decode_stats, prom_fallback=prom_delta) if repeats > 0 else {}
         spec_toks = (gamma + 1) if gamma else 1
         extra = build_server_replay_extra(
             requests, decode_tps, prefill_tps, itl_samples, spec_metrics, spec_tokens_per_req=spec_toks

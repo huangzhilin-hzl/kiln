@@ -83,7 +83,7 @@ class ModelSpec:
     total_weight_bytes: float | None = None
     prefill_layer_frac: float = 1.0
     kv_bytes_per_tok: float | None = None
-    dsv41_dspark: bool = False  # SGLang PD uses matching TP across roles and forbids DP attention.
+    dsv41_dspark: bool = False  # SGLang PD uses matching world size across roles, forbids DP attention on prefill, and allows DP attention on decode.
     no_dp: bool = False         # Runtime rejects DP attention (`dp_size != 1`), e.g. SGLang Inkling2.
     moe_ep_only: bool = False   # NVFP4 routed experts require full input width (`moe_tp == 1`, `EP == TP`).
 
@@ -528,7 +528,7 @@ def estimate_disagg(
     max_replicas_per_role: int = 8,
 ) -> DisaggEstimate | None:
     """Analytical throughput & `xPyD` sizing for asymmetric Prefill (`c_p`) + Decode (`c_d`)."""
-    if m.dsv41_dspark and (c_p.attn_dp != 1 or c_d.attn_dp != 1 or c_p.attn_tp != c_d.attn_tp):
+    if m.dsv41_dspark and (c_p.attn_dp != 1 or c_p.n != c_d.n):
         return None
     ctx = w.isl + w.osl
     c_mem_p = _max_batch_memory(m, c_p, chip, max(1, w.isl))
@@ -652,11 +652,12 @@ MODELS = {
     "qwen3-30b-a3b": ModelSpec("qwen3-30b-a3b", layers=48, hidden=2048, heads=32, kv_heads=4,
                                head_dim=128, vocab=151936, experts=128, top_k=8, expert_inter=768),
     # 552B MoE (MXFP4 experts + FP8 dense) + 196.6B FP8 Engram (~510 GB checkpoint),
-    # 20 causal encoder + 20 decoder layers, CSA2 + FP4 KV (~890 B/tok), DSpark 5-tok spec decode.
+    # 20 causal encoder + 20 decoder layers, CSA2 + FP4 KV (~890 B/tok), DSpark 5-tok spec decode
+    # (calibrated to H20 2P1D DSpark block_size=5 pooled acceptance length ~4.0).
     "deepseek-v4.1-flash": ModelSpec(
         "deepseek-v4.1-flash", layers=40, hidden=5120, heads=64, kv_heads=1, head_dim=128,
         vocab=129280, experts=256, top_k=8, expert_inter=2304, shared_experts=1,
-        bytes_per_param=0.7, kv_bytes=0.5, mtp_accept=3.2,
+        bytes_per_param=0.7, kv_bytes=0.5, mtp_accept=4.0,
         spec_draft_tokens=5, draft_layer_frac=0.05, draft_parallel=True,
         total_weight_bytes=510 * GB, prefill_layer_frac=0.5, kv_bytes_per_tok=890.0, dsv41_dspark=True,
     ),

@@ -1,0 +1,37 @@
+README.md
+  s_f46a6987eb8294::t_5afd88af6c46b2 70-71
+configs/glm53_flash_h20_3e_4p1d_tp4.yaml
+  s_00dae23c1baa6f::t_e7deb10e58aaac 1-335
+configs/glm53_flash_h20_4p1d_tp8.yaml
+  s_00dae23c1baa6f::t_01a5146e195c10 1-336
+kiln/agents/refs_index.py
+  s_f46a6987eb8294::t_9e76f36d35a523 89-103,105-112,540-563
+kiln/engine/sglang_pd.py
+  s_f46a6987eb8294::t_d3ec3cc94d503f 72-78,101-104,199-332
+tests/test_sglang_pd.py
+  s_00dae23c1baa6f::t_d5c4b93ced947f 753-951
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6a5d991686ec3a7f7993673fb51704ba310b5e8d",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

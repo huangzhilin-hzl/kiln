@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field, FiniteFloat
 
-from kiln.bench.traffic import load_traffic
+from kiln.bench.traffic import is_media_traffic_file, load_media_traffic, load_traffic
 from kiln.config import RunConfig
 from kiln.micro.sandbox import MicroRunner
 from kiln.patches import PatchConflictError
@@ -78,6 +78,13 @@ class CompleteReq(BaseModel):
     speedup: FiniteFloat | None = None
     decode_tps: FiniteFloat | None = None
     prefill_tps: FiniteFloat | None = None
+    e2e_latency_s: FiniteFloat | None = None
+    denoise_step_ms: FiniteFloat | None = None
+    fps: FiniteFloat | None = None
+    rtf: FiniteFloat | None = None
+    latent_cosine: FiniteFloat | None = None
+    ssim: FiniteFloat | None = None
+    psnr_db: FiniteFloat | None = None
     variance_pct: FiniteFloat | None = None
     token_match: FiniteFloat | None = None
     max_logit_abs_diff: FiniteFloat | None = None
@@ -113,8 +120,11 @@ class PromoteReq(BaseModel):
 def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
     if run.hw_profile:
         run.resolve_hw_profile()
-    tok_name = None if run.engine.kind == "mock" else (run.engine.tokenizer or run.engine.model)
-    requests = load_traffic(run.traffic_file, model_name=tok_name)
+    if run.is_diffusion_run() or is_media_traffic_file(run.traffic_file):
+        requests = load_media_traffic(run.traffic_file)
+    else:
+        tok_name = None if run.engine.kind == "mock" else (run.engine.tokenizer or run.engine.model)
+        requests = load_traffic(run.traffic_file, model_name=tok_name)
     mgr = JobManager(run, requests, local_tiers=local_tiers)
     board = Board(mgr.root / "board.jsonl")
     micro = MicroRunner(run, mgr.root)

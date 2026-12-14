@@ -25,15 +25,22 @@ from typing import Callable
 from kiln.bench.agentx import compare_agentx_paired, detect_spec_acceptance_collapse
 from kiln.bench.correctness import (
     evaluate_correctness,
+    evaluate_diffusion_correctness,
     evaluate_spec_acceptance_gate,
     validate_probe_logprobs,
 )
-from kiln.bench.traffic import Request
-from kiln.config import RunConfig, TierConfig
+from kiln.bench.traffic import (
+    MediaRequest,
+    Request,
+    is_media_traffic_file,
+    load_media_traffic,
+)
+from kiln.config import RunConfig, TierConfig, is_lower_better_metric
 from kiln.engine import Engine, make_engine
 from kiln.engine.base import (
     InvalidBenchmark,
     MeasureResult,
+    bucket_latencies_for_media,
     bucket_tps_for_requests,
     evaluating_phase,
     replay_itl_metrics,
@@ -60,6 +67,25 @@ from kiln.patches import (
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _json_safe(val):
+    """Recursively convert scalars/containers into strict JSON-serializable values (no NaN/Inf)."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, dict):
+        return {str(k): _json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple, set)):
+        return [_json_safe(v) for v in val]
+    item_fn = getattr(val, "item", None)
+    if callable(item_fn):
+        try:
+            return _json_safe(item_fn())
+        except Exception:
+            pass
+    return str(val)
 
 
 @dataclass
@@ -95,6 +121,13 @@ class Job:
     worker_id: str | None = None
     attempt_id: str | None = None
     lease_expires_at: float | None = None
+    e2e_latency_s: float | None = None
+    denoise_step_ms: float | None = None
+    fps: float | None = None
+    rtf: float | None = None
+    latent_cosine: float | None = None
+    ssim: float | None = None
+    psnr_db: float | None = None
 
 
 REMOTE_LEASE_S = 90.0
@@ -267,6 +300,25 @@ class SharedEngineAdapter(Engine):
             spec_probe_seed=spec_probe_seed,
         )
 
+    @property
+    def is_diffusion(self) -> bool:
+        if self.owner.engine is not None:
+            return bool(getattr(self.owner.engine, "is_diffusion", False))
+        return self.tier.is_diffusion_for(self.owner._effective_engine_kind)
+
+    def diffusion_probe(
+        self,
+        requests,
+        *,
+        seed: int = 42,
+        steps: int | None = None,
+    ) -> dict:
+        with evaluating_phase(self.tier.phase):
+            return self.owner.engine.diffusion_probe(requests, seed=seed, steps=steps)
+
+    def health_probe(self) -> bool:
+        return self.owner.engine.health_probe() if self.owner.engine is not None else False
+
     def is_alive(self) -> bool:
         return self.owner.engine.is_alive() if self.owner.engine is not None else False
 
@@ -303,13 +355,20 @@ class TierWorker:
         self.baseline_decode_tps: float | None = None
         self.baseline_prefill_tps: float | None = None
         self.baseline_ttft_s: float | None = None
+        self.baseline_e2e_latency_s: float | None = None
+        self.baseline_denoise_step_ms: float | None = None
+        self.baseline_fps: float | None = None
+        self.baseline_rtf: float | None = None
         self.baseline_bucket_tps: dict[str, float] = {}
+        self.baseline_bucket_latencies: dict[str, float] = {}
+        self.baseline_stage_ms: dict[str, float] = {}
         self.baseline_trace: TraceAnalysis | None = None
         self.hw_profile = None
         self.baseline_extra: dict = {}
         self.baseline_tokens: list[list[int]] | None = None
         self.baseline_logprobs: list[list[dict[int, float]]] | None = None
         self.baseline_probe_meta: dict = {}
+        self.baseline_diffusion_probe: dict | None = None
         self.boot_id: str | None = None
         self.last_canary: dict | None = None
         self._jobs_since_canary: int = 0
@@ -354,20 +413,58 @@ class TierWorker:
             self.engine = None
 
     @property
+    def _is_diffusion(self) -> bool:
+        if self.tier.workload_kind == "llm":
+            return False
+        if self.tier.is_diffusion_for(self._effective_engine_kind):
+            return True
+        if self.engine is not None and bool(getattr(self.engine, "is_diffusion", False)):
+            return True
+        return bool(self.requests and isinstance(self.requests[0], MediaRequest))
+
+    def _has_baseline_probe(self) -> bool:
+        if self._is_diffusion:
+            return self.baseline_diffusion_probe is not None
+        return self.baseline_tokens is not None
+
+    @property
     def score_metric_name(self) -> str:
         if self.tier.agentx is not None:
             return "agentx_total_tput_per_gpu"
-        return self.tier.resolved_metric
+        if self.tier.metric is not None:
+            return self.tier.metric
+        if self._is_diffusion:
+            return "e2e_latency_s"
+        return self.tier.resolved_metric_for(self._effective_engine_kind)
 
     def _primary_score(self, m: MeasureResult) -> float:
         if self.tier.agentx is not None or (m.extra or {}).get("metric") == "agentx_total_tput_per_gpu":
             return float(m.decode_tps)
-        metric = self.tier.resolved_metric
+        metric = self.score_metric_name
         if metric == "prefill_tps":
             return float(m.prefill_tps)
         if metric == "ttft":
             return (1.0 / float(m.ttft_s)) if (m.ttft_s and m.ttft_s > 0) else 0.0
+        if metric == "e2e_latency_s":
+            return float(m.e2e_latency_s)
+        if metric == "denoise_step_ms":
+            return float(m.denoise_step_ms)
+        if metric == "throughput_rps":
+            if m.throughput_rps and m.throughput_rps > 0:
+                return float(m.throughput_rps)
+            return (1.0 / float(m.e2e_latency_s)) if (m.e2e_latency_s and m.e2e_latency_s > 0) else 0.0
+        if metric == "fps":
+            return float(m.fps)
+        if metric == "rtf":
+            return float(m.rtf)
         return float(m.decode_tps)
+
+    def _speedup(self, baseline: float, cand: float) -> float:
+        metric = self.score_metric_name
+        # Note: `_primary_score` for "ttft" returns `1.0 / ttft_s` (higher-is-better) for legacy parity.
+        if metric != "ttft" and is_lower_better_metric(metric):
+            return float(baseline) / float(cand)
+        return float(cand) / float(baseline)
 
     def _boot(self) -> None:
         with self.engine_lock:
@@ -384,7 +481,7 @@ class TierWorker:
                 if not self.owner.boot_id:
                     self.owner.boot_id = uuid.uuid4().hex[:8]
                 self.boot_id = self.owner.boot_id
-            if not self.tier.lazy_baseline and (self.baseline_tokens is None or self.baseline_tps is None):
+            if not self.tier.lazy_baseline and (not self._has_baseline_probe() or self.baseline_tps is None):
                 self._measure_baseline()
             snap_dir = self.jobs_dir.parent / "micro_snapshots"
             if (
@@ -403,6 +500,59 @@ class TierWorker:
     def _measure_baseline(self) -> None:
         self._ensure_baseline_ready()
         cc = self.run.correctness
+        if self._is_diffusion:
+            probe_reqs = self.requests[: cc.num_prompts]
+            probe = self.engine.diffusion_probe(
+                probe_reqs,
+                seed=cc.diffusion_seed,
+                steps=cc.diffusion_probe_steps,
+            )
+            if not isinstance(probe, dict) or not probe:
+                raise RuntimeError("Baseline returned empty diffusion correctness probe")
+            base = self.engine.measure(
+                self.requests,
+                self.tier.repeats,
+                trace=(self.tier.trace_kernels and self.tier.trace_policy != "never"),
+            )
+            primary = self._primary_score(base)
+            if not math.isfinite(primary) or primary <= 0:
+                raise RuntimeError(f"Baseline {self.score_metric_name} must be finite and positive")
+            self.baseline_diffusion_probe = probe
+            self.baseline_tps = primary
+            self.baseline_decode_tps = base.decode_tps
+            self.baseline_prefill_tps = base.prefill_tps
+            self.baseline_ttft_s = base.ttft_s
+            self.baseline_e2e_latency_s = float(base.e2e_latency_s) if base.e2e_latency_s > 0 else None
+            self.baseline_denoise_step_ms = float(base.denoise_step_ms) if base.denoise_step_ms > 0 else None
+            self.baseline_fps = float(base.fps) if base.fps > 0 else None
+            self.baseline_rtf = float(base.rtf) if base.rtf > 0 else None
+            self.baseline_extra = dict(base.extra or {})
+            raw_stages = base.stage_ms or self.baseline_extra.get("stage_ms") or {}
+            self.baseline_stage_ms = {
+                str(k): float(v)
+                for k, v in raw_stages.items()
+                if isinstance(v, (int, float)) and math.isfinite(v)
+            }
+            raw_bl = self.baseline_extra.get("bucket_latencies")
+            if not isinstance(raw_bl, dict) or not raw_bl:
+                raw_bl = bucket_latencies_for_media(
+                    self.requests, base.e2e_latency_s, base.denoise_step_ms
+                )
+                if raw_bl:
+                    self.baseline_extra["bucket_latencies"] = raw_bl
+            self.baseline_bucket_latencies = {
+                str(k): float(v)
+                for k, v in (raw_bl or {}).items()
+                if isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+            }
+            if base.trace_analysis:
+                self.baseline_trace = TraceAnalysis.from_dict(base.trace_analysis)
+            print(
+                f"[kiln] {self.tier.name} ({self.tier.phase}/{self.score_metric_name}): "
+                f"baseline {primary:.4f} (variance {base.variance_pct:.2f}%)"
+            )
+            return
+
         probe = [r.prompt_ids for r in self.requests[: cc.num_prompts]]
         tokens, logprobs = self.engine.greedy_probe(probe, cc.max_new_tokens)
         if not probe or len(tokens) != len(probe) or not all(tokens):
@@ -472,21 +622,31 @@ class TierWorker:
             not any(k in msg for k in _FATAL_KEYWORDS)
             and self.engine is not None
             and self.engine.is_alive()
-            and self.baseline_tokens
+            and self._has_baseline_probe()
         ):
             try:
                 wd = float(self.tier.timeout_s or 0)
                 td = min(wd, 60.0) if wd > 0 else 0.0
                 _run_with_timeout(self.engine.teardown_candidate, td, f"{self.tier.name} recover-teardown")
-                n_check = min(4, self.run.correctness.max_new_tokens)
-                got = _run_with_timeout(
-                    lambda: self.engine.greedy_outputs([self.requests[0].prompt_ids], n_check),
-                    td,
-                    f"{self.tier.name} recover-probe",
-                )
-                if self.baseline_tokens and got == [self.baseline_tokens[0][:n_check]] and len(got[0]) == n_check:
-                    print(f"[kiln] {self.tier.name}: recovered warm engine after non-fatal candidate error")
-                    return
+                if self._is_diffusion:
+                    healthy = _run_with_timeout(
+                        self.engine.health_probe,
+                        td,
+                        f"{self.tier.name} recover-health",
+                    )
+                    if healthy:
+                        print(f"[kiln] {self.tier.name}: recovered warm engine after non-fatal candidate error")
+                        return
+                else:
+                    n_check = min(4, self.run.correctness.max_new_tokens)
+                    got = _run_with_timeout(
+                        lambda: self.engine.greedy_outputs([self.requests[0].prompt_ids], n_check),
+                        td,
+                        f"{self.tier.name} recover-probe",
+                    )
+                    if self.baseline_tokens and got == [self.baseline_tokens[0][:n_check]] and len(got[0]) == n_check:
+                        print(f"[kiln] {self.tier.name}: recovered warm engine after non-fatal candidate error")
+                        return
             except Exception:
                 pass
         self._restart_engine()
@@ -799,8 +959,8 @@ class TierWorker:
         )
         tps = float(self._primary_score(m))
         if not math.isfinite(tps) or tps <= 0:
-            raise RuntimeError("Canary throughput must be finite and positive")
-        drift_pct = 100.0 * (tps - self.baseline_tps) / self.baseline_tps
+            raise RuntimeError(f"Canary {self.score_metric_name} must be finite and positive")
+        drift_pct = 100.0 * (self._speedup(self.baseline_tps, tps) - 1.0)
         rec = {
             "ts": time.time(),
             "tier": self.tier.name,
@@ -816,9 +976,10 @@ class TierWorker:
         with open(cpath, "a", encoding="utf-8") as cf:
             cf.write(json.dumps(rec) + "\n")
         if abs(drift_pct) > 3.0:
+            unit = self.score_metric_name if self._is_diffusion else "tok/s"
             print(
                 f"[kiln] WARNING {self.tier.name}: baseline canary drift {drift_pct:+.2f}% "
-                f"({tps:.1f} vs {self.baseline_tps:.1f} tok/s)"
+                f"({tps:.3f} vs {self.baseline_tps:.3f} {unit})"
             )
         return rec
 
@@ -866,6 +1027,49 @@ class TierWorker:
             n1, n2 = len(m1.runs_prefill_tps), len(m2.runs_prefill_tps)
             ttft_s = ((m1.ttft_s * n1 + m2.ttft_s * n2) / (n1 + n2)
                       if (n1 == 0 or m1.ttft_s > 0) and m2.ttft_s > 0 else 0.0)
+
+        runs_lat = list(m1.runs_latency_s) + list(m2.runs_latency_s)
+        e2e_latency_s = (
+            (sum(runs_lat) / len(runs_lat))
+            if runs_lat
+            else (float(m1.e2e_latency_s) if m1.e2e_latency_s > 0 else float(m2.e2e_latency_s))
+        )
+        n1_lat, n2_lat = len(m1.runs_latency_s), len(m2.runs_latency_s)
+
+        def _merge_scalar(v1: float, v2: float) -> float:
+            if n2_lat > 0 and v2 > 0:
+                if n1_lat > 0 and v1 > 0:
+                    return (float(v1) * n1_lat + float(v2) * n2_lat) / float(n1_lat + n2_lat)
+                return float(v2)
+            return float(v1) if v1 > 0 else float(v2)
+
+        denoise_step_ms = _merge_scalar(m1.denoise_step_ms, m2.denoise_step_ms)
+        throughput_rps = (
+            (1.0 / e2e_latency_s)
+            if e2e_latency_s > 0 and (m1.throughput_rps > 0 or m2.throughput_rps > 0)
+            else _merge_scalar(m1.throughput_rps, m2.throughput_rps)
+        )
+        fps = _merge_scalar(m1.fps, m2.fps)
+        rtf = _merge_scalar(m1.rtf, m2.rtf)
+        stage_ms = dict(m1.stage_ms or {})
+        if n2_lat > 0 and m2.stage_ms:
+            for sk, sv2 in m2.stage_ms.items():
+                sv1 = stage_ms.get(sk, 0.0)
+                stage_ms[sk] = _merge_scalar(sv1, sv2)
+        elif not stage_ms and m2.stage_ms:
+            stage_ms = dict(m2.stage_ms)
+        if stage_ms:
+            extra["stage_ms"] = dict(stage_ms)
+        if isinstance(extra.get("bucket_latencies"), dict):
+            bl = dict(extra["bucket_latencies"])
+            if m1.e2e_latency_s > 0 and e2e_latency_s > 0:
+                lat_ratio = e2e_latency_s / float(m1.e2e_latency_s)
+                for bkey, bval in list(bl.items()):
+                    if bkey == "denoise_step_ms" and denoise_step_ms > 0:
+                        bl[bkey] = denoise_step_ms
+                    elif isinstance(bval, (int, float)) and bval > 0:
+                        bl[bkey] = float(bval) * lat_ratio
+            extra["bucket_latencies"] = bl
         return MeasureResult(
             decode_tps=decode_tps,
             prefill_tps=prefill_tps,
@@ -876,6 +1080,13 @@ class TierWorker:
             kernel_report=m2.kernel_report if m2.kernel_report is not None else m1.kernel_report,
             trace_analysis=m2.trace_analysis if m2.trace_analysis is not None else m1.trace_analysis,
             extra=extra,
+            e2e_latency_s=e2e_latency_s,
+            denoise_step_ms=denoise_step_ms,
+            throughput_rps=throughput_rps,
+            fps=fps,
+            rtf=rtf,
+            runs_latency_s=runs_lat,
+            stage_ms=stage_ms,
         )
 
     def _steady_stage_speedup(self, m: MeasureResult) -> float | None:
@@ -898,6 +1109,98 @@ class TierWorker:
             return float(cand_steady) / float(base_steady)
         return None
 
+    def _apply_diffusion_correctness(
+        self,
+        eng: Engine,
+        job: Job,
+        extra: dict,
+        timeout_s: float,
+        *,
+        allow_lossy: bool,
+        label_prefix: str = "",
+    ):
+        cc = self.run.correctness
+        probe_reqs = self.requests[: cc.num_prompts]
+        lbl = f"{self.tier.name} {label_prefix}diffusion_probe".strip()
+        cand_probe = _run_with_timeout(
+            lambda: eng.diffusion_probe(
+                probe_reqs,
+                seed=cc.diffusion_seed,
+                steps=cc.diffusion_probe_steps,
+            ),
+            timeout_s,
+            lbl,
+        )
+        corr = evaluate_diffusion_correctness(
+            self.baseline_diffusion_probe or {},
+            cand_probe if isinstance(cand_probe, dict) else {},
+            cc,
+            allow_lossy=allow_lossy,
+        )
+        job.latent_cosine = (
+            float(corr.latent_cosine)
+            if corr.latent_cosine is not None and math.isfinite(corr.latent_cosine)
+            else None
+        )
+        job.ssim = (
+            float(corr.ssim)
+            if corr.ssim is not None and math.isfinite(corr.ssim)
+            else None
+        )
+        job.psnr_db = (
+            float(corr.psnr_db)
+            if corr.psnr_db is not None and math.isfinite(corr.psnr_db)
+            else None
+        )
+        for attr in ("sharpness_ratio", "temporal_ratio", "luma_delta", "audio_snr_db", "audio_mel_l1"):
+            val = getattr(corr, attr, None)
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                extra[attr] = float(val)
+        extra["diffusion_correctness"] = _json_safe(asdict(corr))
+        return corr
+
+    def _populate_diffusion_measure_fields(self, m: MeasureResult, job: Job, extra: dict) -> None:
+        job.e2e_latency_s = float(m.e2e_latency_s) if (m.e2e_latency_s and m.e2e_latency_s > 0) else None
+        job.denoise_step_ms = float(m.denoise_step_ms) if (m.denoise_step_ms and m.denoise_step_ms > 0) else None
+        job.fps = float(m.fps) if (m.fps and m.fps > 0) else None
+        job.rtf = float(m.rtf) if (m.rtf and m.rtf > 0) else None
+        if m.throughput_rps and m.throughput_rps > 0 and math.isfinite(m.throughput_rps):
+            extra["throughput_rps"] = round(float(m.throughput_rps), 6)
+        elif m.e2e_latency_s and m.e2e_latency_s > 0 and math.isfinite(m.e2e_latency_s):
+            extra["throughput_rps"] = round(1.0 / float(m.e2e_latency_s), 6)
+        raw_stage = m.stage_ms or extra.get("stage_ms") or {}
+        if isinstance(raw_stage, dict) and raw_stage:
+            extra["stage_ms"] = {
+                str(k): round(float(v), 3)
+                for k, v in raw_stage.items()
+                if isinstance(v, (int, float)) and math.isfinite(v)
+            }
+        bucket_latencies = extra.get("bucket_latencies")
+        if not isinstance(bucket_latencies, dict) or not bucket_latencies:
+            bucket_latencies = bucket_latencies_for_media(
+                self.requests, m.e2e_latency_s, m.denoise_step_ms
+            )
+        if isinstance(bucket_latencies, dict) and bucket_latencies:
+            clean_bl = {
+                str(k): round(float(v), 6)
+                for k, v in bucket_latencies.items()
+                if isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+            }
+            if clean_bl:
+                extra["bucket_latencies"] = clean_bl
+                bucket_speedups: dict[str, float] = {}
+                for bkey, bval in clean_bl.items():
+                    base_b = self.baseline_bucket_latencies.get(bkey)
+                    if base_b is None:
+                        if bkey == "denoise_step_ms":
+                            base_b = self.baseline_denoise_step_ms
+                        else:
+                            base_b = self.baseline_e2e_latency_s
+                    if base_b and base_b > 0:
+                        bucket_speedups[str(bkey)] = round(float(base_b) / float(bval), 4)
+                if bucket_speedups:
+                    extra["bucket_speedups"] = bucket_speedups
+
     def _run_job(self, job: Job) -> None:
         eng, cc = self.engine, self.run.correctness
         base_job_extra = dict(job.extra or {})
@@ -905,7 +1208,7 @@ class TierWorker:
         job.extra = dict(base_job_extra)
         if self.owner is not None and self.owner.boot_id:
             self.boot_id = self.owner.boot_id
-        if self.baseline_tokens is None or self.baseline_tps is None:
+        if not self._has_baseline_probe() or self.baseline_tps is None:
             self._measure_baseline()
         job.baseline_tps = self.baseline_tps
         job.engine_boot_id = self.boot_id
@@ -919,9 +1222,12 @@ class TierWorker:
         teardown_timeout = min(reload_timeout, 60.0) if reload_timeout > 0 else 0.0
 
         cand_allows_spec_drop = False
+        cand_allows_lossy = False
         try:
             cand_src = Path(job.candidate_path).read_text(encoding="utf-8")
-            cand_allows_spec_drop = bool(inspect_candidate_source(cand_src).get("allows_spec_drop", False))
+            cand_info = inspect_candidate_source(cand_src)
+            cand_allows_spec_drop = bool(cand_info.get("allows_spec_drop", False))
+            cand_allows_lossy = bool(cand_info.get("allows_lossy_diffusion", False))
         except OSError:
             pass
         _run_with_timeout(
@@ -930,37 +1236,53 @@ class TierWorker:
             f"{self.tier.name} hot_reload",
         )
         try:
-            probe = [r.prompt_ids for r in self.requests[: cc.num_prompts]]
-            cand_tokens, cand_logprobs = _run_with_timeout(
-                lambda: eng.greedy_probe(probe, cc.max_new_tokens),
-                reload_timeout,
-                f"{self.tier.name} greedy_probe",
-            )
-            corr = evaluate_correctness(
-                self.baseline_tokens, cand_tokens, cc, self.baseline_logprobs, cand_logprobs
-            )
-            job.token_match = corr.token_match
-            job.max_logit_abs_diff = corr.max_logit_abs_diff
-            if not corr.ok:
-                job.status, job.error = "incorrect", corr.detail
-                return
-            extra_ok, extra_err, cand_probe_meta = _run_with_timeout(
-                lambda: eng.extra_correctness_probe(
-                    probe,
-                    check_single_token=cc.check_single_token,
-                    check_sampled_speculative=cc.check_sampled_speculative,
-                    baseline_meta=self.baseline_probe_meta,
-                    spec_probe_seed=cc.spec_probe_seed,
-                ),
-                reload_timeout,
-                f"{self.tier.name} extra_correctness_probe",
-            )
-            if cand_probe_meta:
-                base_job_extra.update(cand_probe_meta)
+            if self._is_diffusion:
+                corr = self._apply_diffusion_correctness(
+                    eng,
+                    job,
+                    base_job_extra,
+                    reload_timeout,
+                    allow_lossy=cand_allows_lossy or cc.allow_lossy_diffusion,
+                )
                 job.extra = dict(base_job_extra)
-            if not extra_ok:
-                job.status, job.error = "incorrect", extra_err
-                return
+                if corr.inconclusive:
+                    job.status, job.error = "invalid", corr.detail
+                    return
+                if not corr.ok:
+                    job.status, job.error = "incorrect", corr.detail
+                    return
+            else:
+                probe = [r.prompt_ids for r in self.requests[: cc.num_prompts]]
+                cand_tokens, cand_logprobs = _run_with_timeout(
+                    lambda: eng.greedy_probe(probe, cc.max_new_tokens),
+                    reload_timeout,
+                    f"{self.tier.name} greedy_probe",
+                )
+                corr = evaluate_correctness(
+                    self.baseline_tokens, cand_tokens, cc, self.baseline_logprobs, cand_logprobs
+                )
+                job.token_match = corr.token_match
+                job.max_logit_abs_diff = corr.max_logit_abs_diff
+                if not corr.ok:
+                    job.status, job.error = "incorrect", corr.detail
+                    return
+                extra_ok, extra_err, cand_probe_meta = _run_with_timeout(
+                    lambda: eng.extra_correctness_probe(
+                        probe,
+                        check_single_token=cc.check_single_token,
+                        check_sampled_speculative=cc.check_sampled_speculative,
+                        baseline_meta=self.baseline_probe_meta,
+                        spec_probe_seed=cc.spec_probe_seed,
+                    ),
+                    reload_timeout,
+                    f"{self.tier.name} extra_correctness_probe",
+                )
+                if cand_probe_meta:
+                    base_job_extra.update(cand_probe_meta)
+                    job.extra = dict(base_job_extra)
+                if not extra_ok:
+                    job.status, job.error = "incorrect", extra_err
+                    return
             screening_meta: dict | None = None
             pre_cotenants = list(self.active_cotenant_fn()) if self.active_cotenant_fn else []
             try:
@@ -981,21 +1303,22 @@ class TierWorker:
                             f"Candidate {self.score_metric_name} must be finite and positive",
                         )
                         return
-                    s1_gate = evaluate_spec_acceptance_gate(
-                        self.baseline_extra,
-                        m1.extra,
-                        cc,
-                        allow_spec_drop=cand_allows_spec_drop,
-                    )
-                    if not s1_gate.ok:
-                        fail_extra = {**base_job_extra, **(m1.extra or {})}
-                        if s1_gate.ratio is not None:
-                            fail_extra["spec_accept_ratio"] = round(s1_gate.ratio, 4)
-                        fail_extra["spec_policy_exempt"] = s1_gate.policy_exempt
-                        fail_extra["spec_acceptance_gate"] = asdict(s1_gate)
-                        job.status, job.error, job.extra = "incorrect", s1_gate.detail, fail_extra
-                        return
-                    s1_speedup = s1_score / self.baseline_tps
+                    if not self._is_diffusion:
+                        s1_gate = evaluate_spec_acceptance_gate(
+                            self.baseline_extra,
+                            m1.extra,
+                            cc,
+                            allow_spec_drop=cand_allows_spec_drop,
+                        )
+                        if not s1_gate.ok:
+                            fail_extra = {**base_job_extra, **(m1.extra or {})}
+                            if s1_gate.ratio is not None:
+                                fail_extra["spec_accept_ratio"] = round(s1_gate.ratio, 4)
+                            fail_extra["spec_policy_exempt"] = s1_gate.policy_exempt
+                            fail_extra["spec_acceptance_gate"] = asdict(s1_gate)
+                            job.status, job.error, job.extra = "incorrect", s1_gate.detail, fail_extra
+                            return
+                    s1_speedup = self._speedup(self.baseline_tps, s1_score)
                     steady_s1 = self._steady_stage_speedup(m1)
                     gate_speedup = max(s1_speedup, steady_s1) if steady_s1 is not None else s1_speedup
                     threshold = self._effective_screen_threshold(threshold_override)
@@ -1020,7 +1343,10 @@ class TierWorker:
                         "stage1_speedup": round(s1_speedup, 4),
                         "threshold": round(threshold, 4),
                         "screen_repeats": self.tier.screen_repeats,
-                        "total_repeats": len(m.runs_decode_tps or m.runs_prefill_tps) or self.tier.screen_repeats,
+                        "total_repeats": (
+                            len(m.runs_decode_tps or m.runs_prefill_tps or m.runs_latency_s)
+                            or self.tier.screen_repeats
+                        ),
                         "traced": want_trace if promoted else False,
                         "forced_trace": bool(job.force_trace),
                     }
@@ -1044,7 +1370,7 @@ class TierWorker:
                             f"Candidate {self.score_metric_name} must be finite and positive",
                         )
                         return
-                    s1_speedup = s1_score / self.baseline_tps
+                    s1_speedup = self._speedup(self.baseline_tps, s1_score)
                     steady_s1 = self._steady_stage_speedup(m1)
                     gate_speedup = max(s1_speedup, steady_s1) if steady_s1 is not None else s1_speedup
                     threshold = self._effective_screen_threshold(threshold_override)
@@ -1064,7 +1390,10 @@ class TierWorker:
                         "stage1_speedup": round(s1_speedup, 4),
                         "threshold": round(threshold, 4),
                         "screen_repeats": self.tier.repeats,
-                        "total_repeats": len(m.runs_decode_tps or m.runs_prefill_tps) or self.tier.repeats,
+                        "total_repeats": (
+                            len(m.runs_decode_tps or m.runs_prefill_tps or m.runs_latency_s)
+                            or self.tier.repeats
+                        ),
                         "traced": promoted,
                         "forced_trace": False,
                     }
@@ -1105,60 +1434,63 @@ class TierWorker:
                 extra.setdefault("ttft_s", round(float(m.ttft_s), 6))
             if screening_meta is not None:
                 extra["screening"] = screening_meta
-            if self.baseline_extra.get("export") and extra.get("export"):
-                paired = compare_agentx_paired(self.baseline_extra["export"], extra["export"])
-                if paired is not None:
-                    extra["paired"] = paired
-            if self.tier.agentx is not None:
-                base_acc = self.baseline_extra.get("spec_decode_acc_per_draft")
-                cand_acc = extra.get("spec_decode_acc_per_draft")
-                if isinstance(base_acc, (int, float)) and isinstance(cand_acc, (int, float)):
-                    ax_cfg = self.tier.agentx or {}
-                    min_ratio = ax_cfg.get("spec_collapse_min_ratio", 0.30)
-                    collapsed, detail = detect_spec_acceptance_collapse(cand_acc, base_acc, min_ratio=min_ratio)
-                    extra["spec_acceptance_collapsed"] = collapsed
-                    if collapsed:
-                        extra["spec_collapse_detail"] = detail
-                        job.status, job.error, job.extra = "invalid", detail, extra
-                        return
+            if self._is_diffusion:
+                self._populate_diffusion_measure_fields(m, job, extra)
             else:
-                gate = evaluate_spec_acceptance_gate(
-                    self.baseline_extra,
-                    extra,
-                    cc,
-                    allow_spec_drop=cand_allows_spec_drop,
-                )
-                if gate.ratio is not None:
-                    extra["spec_accept_ratio"] = round(gate.ratio, 4)
-                    extra["spec_policy_exempt"] = gate.policy_exempt
-                    extra["spec_acceptance_gate"] = asdict(gate)
-                if not gate.ok:
-                    job.status, job.error, job.extra = "incorrect", gate.detail, extra
-                    return
+                if self.baseline_extra.get("export") and extra.get("export"):
+                    paired = compare_agentx_paired(self.baseline_extra["export"], extra["export"])
+                    if paired is not None:
+                        extra["paired"] = paired
+                if self.tier.agentx is not None:
+                    base_acc = self.baseline_extra.get("spec_decode_acc_per_draft")
+                    cand_acc = extra.get("spec_decode_acc_per_draft")
+                    if isinstance(base_acc, (int, float)) and isinstance(cand_acc, (int, float)):
+                        ax_cfg = self.tier.agentx or {}
+                        min_ratio = ax_cfg.get("spec_collapse_min_ratio", 0.30)
+                        collapsed, detail = detect_spec_acceptance_collapse(cand_acc, base_acc, min_ratio=min_ratio)
+                        extra["spec_acceptance_collapsed"] = collapsed
+                        if collapsed:
+                            extra["spec_collapse_detail"] = detail
+                            job.status, job.error, job.extra = "invalid", detail, extra
+                            return
+                else:
+                    gate = evaluate_spec_acceptance_gate(
+                        self.baseline_extra,
+                        extra,
+                        cc,
+                        allow_spec_drop=cand_allows_spec_drop,
+                    )
+                    if gate.ratio is not None:
+                        extra["spec_accept_ratio"] = round(gate.ratio, 4)
+                        extra["spec_policy_exempt"] = gate.policy_exempt
+                        extra["spec_acceptance_gate"] = asdict(gate)
+                    if not gate.ok:
+                        job.status, job.error, job.extra = "incorrect", gate.detail, extra
+                        return
 
-            bucket_tps = extra.get("bucket_tps")
-            if isinstance(bucket_tps, dict):
-                bucket_speedups: dict[str, float] = {}
-                for bkey, bval in bucket_tps.items():
-                    if not isinstance(bval, (int, float)) or bval <= 0:
-                        continue
-                    base_b = self.baseline_bucket_tps.get(bkey)
-                    if base_b is None and bkey == "prefill_large":
-                        base_b = self.baseline_prefill_tps
-                    elif base_b is None and bkey in ("decode_small", "decode_mid", "decode_verify_65_128"):
-                        base_b = self.baseline_decode_tps or self.baseline_tps
-                    if base_b and base_b > 0:
-                        bucket_speedups[str(bkey)] = round(float(bval) / float(base_b), 4)
-                if bucket_speedups:
-                    extra["bucket_speedups"] = bucket_speedups
+                bucket_tps = extra.get("bucket_tps")
+                if isinstance(bucket_tps, dict):
+                    bucket_speedups: dict[str, float] = {}
+                    for bkey, bval in bucket_tps.items():
+                        if not isinstance(bval, (int, float)) or bval <= 0:
+                            continue
+                        base_b = self.baseline_bucket_tps.get(bkey)
+                        if base_b is None and bkey == "prefill_large":
+                            base_b = self.baseline_prefill_tps
+                        elif base_b is None and bkey in ("decode_small", "decode_mid", "decode_verify_65_128"):
+                            base_b = self.baseline_decode_tps or self.baseline_tps
+                        if base_b and base_b > 0:
+                            bucket_speedups[str(bkey)] = round(float(bval) / float(base_b), 4)
+                    if bucket_speedups:
+                        extra["bucket_speedups"] = bucket_speedups
 
-            if self.tier.agentx is None and m.runs_decode_tps:
-                ws = split_warmup_steady_runs(m.runs_decode_tps)
-                extra.update(ws)
-                base_steady = self.baseline_extra.get("steady_decode_tps")
-                cand_steady = ws.get("steady_decode_tps")
-                if isinstance(base_steady, (int, float)) and base_steady > 0 and isinstance(cand_steady, (int, float)):
-                    extra["steady_speedup"] = round(float(cand_steady) / float(base_steady), 4)
+                if self.tier.agentx is None and m.runs_decode_tps:
+                    ws = split_warmup_steady_runs(m.runs_decode_tps)
+                    extra.update(ws)
+                    base_steady = self.baseline_extra.get("steady_decode_tps")
+                    cand_steady = ws.get("steady_decode_tps")
+                    if isinstance(base_steady, (int, float)) and base_steady > 0 and isinstance(cand_steady, (int, float)):
+                        extra["steady_speedup"] = round(float(cand_steady) / float(base_steady), 4)
             cand_trace = TraceAnalysis.from_dict(m.trace_analysis) if m.trace_analysis else None
             if cand_trace is not None:
                 td = diff_traces(cand_trace, self.baseline_trace)
@@ -1195,7 +1527,7 @@ class TierWorker:
                 else m.kernel_report
             )
             job.extra = extra
-            job.speedup = cand_score / self.baseline_tps
+            job.speedup = self._speedup(self.baseline_tps, cand_score)
         finally:
             teardown_fn = (
                 getattr(eng, "teardown_candidate_lazy", eng.teardown_candidate)
@@ -1203,6 +1535,120 @@ class TierWorker:
                 else eng.teardown_candidate
             )
             _run_with_timeout(teardown_fn, teardown_timeout, f"{self.tier.name} teardown")
+
+        if (
+            self._is_diffusion
+            and self.tier.final_cold_retest
+            and job.speedup is not None
+            and job.speedup > 1.0
+        ):
+            warm_speedup = float(job.speedup)
+            warm_e2e_latency_s = job.e2e_latency_s
+            warm_boot_id = self.boot_id
+            cold_extra = dict(job.extra or {})
+            self._restart_engine()
+            cold_eng = self.engine
+            job.engine_boot_id = self.boot_id
+            _run_with_timeout(
+                lambda: cold_eng.hot_reload(job.candidate_path),
+                reload_timeout,
+                f"{self.tier.name} cold-retest hot_reload",
+            )
+            try:
+                for k in (
+                    "sharpness_ratio",
+                    "temporal_ratio",
+                    "luma_delta",
+                    "audio_snr_db",
+                    "audio_mel_l1",
+                    "diffusion_correctness",
+                ):
+                    cold_extra.pop(k, None)
+                cold_corr = self._apply_diffusion_correctness(
+                    cold_eng,
+                    job,
+                    cold_extra,
+                    reload_timeout,
+                    allow_lossy=cand_allows_lossy or cc.allow_lossy_diffusion,
+                    label_prefix="cold-retest ",
+                )
+                if cold_corr.inconclusive or not cold_corr.ok:
+                    cold_extra["cold_retest"] = {
+                        "performed": True,
+                        "passed": False,
+                        "inconclusive": bool(cold_corr.inconclusive),
+                        "reason": cold_corr.detail,
+                        "warm_speedup": round(warm_speedup, 4),
+                        "warm_e2e_latency_s": round(float(warm_e2e_latency_s), 6) if warm_e2e_latency_s is not None else None,
+                        "warm_boot_id": warm_boot_id,
+                        "cold_boot_id": self.boot_id,
+                    }
+                    job.extra = cold_extra
+                    job.status = "invalid" if cold_corr.inconclusive else "incorrect"
+                    job.error = f"Cold retest failed: {cold_corr.detail}"
+                    return
+                try:
+                    cold_m = _run_with_timeout(
+                        lambda: cold_eng.measure(self.requests, self.tier.repeats, trace=False),
+                        measure_timeout,
+                        f"{self.tier.name} cold-retest measure",
+                    )
+                except InvalidBenchmark as exc:
+                    cold_extra["cold_retest"] = {
+                        "performed": True,
+                        "passed": False,
+                        "reason": str(exc),
+                        "warm_speedup": round(warm_speedup, 4),
+                        "warm_boot_id": warm_boot_id,
+                        "cold_boot_id": self.boot_id,
+                    }
+                    job.status, job.error, job.extra = (
+                        "invalid",
+                        f"Cold retest invalid: {exc}",
+                        {**cold_extra, **(exc.extra or {})},
+                    )
+                    return
+                cold_score = self._primary_score(cold_m)
+                if not math.isfinite(cold_score) or cold_score <= 0:
+                    cold_extra["cold_retest"] = {
+                        "performed": True,
+                        "passed": False,
+                        "reason": f"Cold retest {self.score_metric_name} must be finite and positive",
+                        "warm_speedup": round(warm_speedup, 4),
+                        "warm_boot_id": warm_boot_id,
+                        "cold_boot_id": self.boot_id,
+                    }
+                    job.status, job.error, job.extra = (
+                        "invalid",
+                        f"Cold retest {self.score_metric_name} must be finite and positive",
+                        cold_extra,
+                    )
+                    return
+                for k in ("bucket_latencies", "bucket_speedups", "stage_ms", "throughput_rps"):
+                    cold_extra.pop(k, None)
+                cold_extra.update(cold_m.extra or {})
+                self._populate_diffusion_measure_fields(cold_m, job, cold_extra)
+                cold_speedup = self._speedup(self.baseline_tps, cold_score)
+                job.speedup = cold_speedup
+                job.variance_pct = cold_m.variance_pct
+                cold_extra["cold_retest"] = {
+                    "performed": True,
+                    "passed": True,
+                    "warm_speedup": round(warm_speedup, 4),
+                    "cold_speedup": round(float(cold_speedup), 4),
+                    "warm_e2e_latency_s": round(float(warm_e2e_latency_s), 6) if warm_e2e_latency_s is not None else None,
+                    "cold_e2e_latency_s": round(float(cold_m.e2e_latency_s), 6) if cold_m.e2e_latency_s > 0 else None,
+                    "warm_boot_id": warm_boot_id,
+                    "cold_boot_id": self.boot_id,
+                }
+                job.extra = cold_extra
+            finally:
+                cold_teardown = (
+                    getattr(cold_eng, "teardown_candidate_lazy", cold_eng.teardown_candidate)
+                    if self.tier.lazy_teardown
+                    else cold_eng.teardown_candidate
+                )
+                _run_with_timeout(cold_teardown, teardown_timeout, f"{self.tier.name} cold-retest teardown")
         job.status = "done"
 
     # ------------------------------------------------------------------ api
@@ -1218,7 +1664,7 @@ class TierWorker:
             mode = "local" if self.local else "remote"
         with self.q.mutex:
             q_depth = sum(1 for j in self.q.queue if j is not None and j.status == "queued")
-        return {
+        out = {
             "tier": self.tier.name,
             "mode": mode,
             "phase": self.tier.phase,
@@ -1233,6 +1679,13 @@ class TierWorker:
             "crashes": self.crashes,
             "layers": self.tier.num_layers or "all",
         }
+        if self._is_diffusion:
+            out["workload_kind"] = "diffusion"
+            out["baseline_e2e_latency_s"] = self.baseline_e2e_latency_s
+            out["baseline_denoise_step_ms"] = self.baseline_denoise_step_ms
+            out["baseline_fps"] = self.baseline_fps
+            out["baseline_rtf"] = self.baseline_rtf
+        return out
 
     def _save(self, job: Job) -> None:
         d = self.jobs_dir / job.id
@@ -1917,6 +2370,8 @@ class JobManager:
             changes = {key: data[key] for key in (
                 "status", "speedup", "decode_tps", "prefill_tps", "variance_pct",
                 "token_match", "max_logit_abs_diff", "baseline_tps", "engine_boot_id",
+                "e2e_latency_s", "denoise_step_ms", "fps", "rtf",
+                "latent_cosine", "ssim", "psnr_db",
                 "kernel_report", "extra", "error",
             ) if key in data}
             result = replace(job, finished_at=time.time(), lease_expires_at=None, **changes)
@@ -2028,6 +2483,14 @@ class JobManager:
         "spec_acc_per_draft",
         "paired_speedup",
         "paired_output_tps_speedup",
+        "e2e_latency_s",
+        "denoise_step_ms",
+        "rtf",
+        "fps",
+        "throughput_rps",
+        "latent_cosine",
+        "ssim",
+        "psnr_db",
     }
 
     _PARETO_OBJECTIVES: tuple[tuple[str, bool], ...] = (
@@ -2038,6 +2501,11 @@ class JobManager:
         ("itl_p50_ms", True),
         ("itl_p90_ms", True),
         ("ttft_p50_ms", True),
+        ("e2e_latency_s", True),
+        ("denoise_step_ms", True),
+        ("fps", False),
+        ("rtf", True),
+        ("ssim", False),
     )
 
     @staticmethod
@@ -2048,6 +2516,20 @@ class JobManager:
             return j.decode_tps
         if key == "prefill_tps":
             return j.prefill_tps
+        if key in ("e2e_latency_s", "denoise_step_ms", "fps", "rtf", "latent_cosine", "ssim", "psnr_db"):
+            attr_val = getattr(j, key, None)
+            if isinstance(attr_val, (int, float)):
+                return float(attr_val)
+            ex_val = j.extra.get(key) if isinstance(j.extra, dict) else None
+            return float(ex_val) if isinstance(ex_val, (int, float)) else None
+        if key == "throughput_rps":
+            ex = j.extra if isinstance(j.extra, dict) else {}
+            v = ex.get("throughput_rps")
+            if isinstance(v, (int, float)):
+                return float(v)
+            if j.e2e_latency_s is not None and j.e2e_latency_s > 0:
+                return 1.0 / float(j.e2e_latency_s)
+            return None
         if key in ("decode_small", "decode_mid", "decode_verify_65_128", "prefill_large"):
             bs = j.extra.get("bucket_speedups") if isinstance(j.extra, dict) else None
             if isinstance(bs, dict) and isinstance(bs.get(key), (int, float)):
@@ -2082,6 +2564,18 @@ class JobManager:
                 round(j.max_logit_abs_diff, 4) if j.max_logit_abs_diff is not None else None
             ),
         }
+        for attr, digits in (
+            ("e2e_latency_s", 4),
+            ("denoise_step_ms", 3),
+            ("fps", 3),
+            ("rtf", 4),
+            ("latent_cosine", 5),
+            ("ssim", 4),
+            ("psnr_db", 2),
+        ):
+            val = getattr(j, attr, None)
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                row[attr] = round(float(val), digits)
         ex = j.extra if isinstance(j.extra, dict) else {}
         for key, digits in (
             ("output_tput", 2),
@@ -2103,6 +2597,12 @@ class JobManager:
             ("warmup_gap_pct", 2),
             ("union_busy_ms", 3),
             ("bubble_delta_pct", 2),
+            ("throughput_rps", 4),
+            ("sharpness_ratio", 4),
+            ("temporal_ratio", 4),
+            ("luma_delta", 3),
+            ("audio_snr_db", 2),
+            ("audio_mel_l1", 4),
         ):
             val = ex.get(key)
             if isinstance(val, (int, float)):
@@ -2119,6 +2619,15 @@ class JobManager:
         bs = ex.get("bucket_speedups")
         if isinstance(bs, dict) and bs:
             row["bucket_speedups"] = {str(k): round(float(v), 4) for k, v in bs.items() if isinstance(v, (int, float))}
+        bl = ex.get("bucket_latencies")
+        if isinstance(bl, dict) and bl:
+            row["bucket_latencies"] = {str(k): round(float(v), 4) for k, v in bl.items() if isinstance(v, (int, float))}
+        sm = ex.get("stage_ms")
+        if isinstance(sm, dict) and sm:
+            row["stage_ms"] = {str(k): round(float(v), 3) for k, v in sm.items() if isinstance(v, (int, float))}
+        cr = ex.get("cold_retest")
+        if isinstance(cr, dict):
+            row["cold_retest"] = dict(cr)
         rf = ex.get("roofline")
         if isinstance(rf, dict) and rf.get("bottleneck_flags"):
             row["roofline_flags"] = list(rf["bottleneck_flags"])
@@ -2263,7 +2772,15 @@ class JobManager:
     ) -> list[dict]:
         if sort_by not in self._LEADERBOARD_SORTS:
             raise ValueError(f"unsupported sort_by {sort_by!r}; choose from {sorted(self._LEADERBOARD_SORTS)}")
-        asc = sort_by in ("itl_p50_ms", "itl_p90_ms", "ttft_s", "ttft_p50_ms")
+        asc = sort_by in (
+            "itl_p50_ms",
+            "itl_p90_ms",
+            "ttft_s",
+            "ttft_p50_ms",
+            "e2e_latency_s",
+            "denoise_step_ms",
+            "rtf",
+        )
         with self.lock:
             done = self._valid_done_jobs_locked(tier)
             best_on: dict[str, list[str]] = {}
@@ -2344,7 +2861,7 @@ class JobManager:
     def archive(self, tier: str = "fast", k: int = 3) -> dict:
         """Build ShinkaEvolve-style multi-island archive & conflict-free orthogonal merge suggestions."""
         k = max(1, int(k))
-        regime_labels = {
+        llm_regime_labels = {
             "decode_small": "M<=48",
             "decode_mid": "M=49..256",
             "decode_verify_65_128": "M=65..128",
@@ -2352,6 +2869,16 @@ class JobManager:
         }
         with self.lock:
             done = self._valid_done_jobs_locked(tier)
+            req_worker = self.tiers.get(tier)
+            is_diffusion = bool(req_worker is not None and req_worker._is_diffusion)
+            if not is_diffusion:
+                is_diffusion = any(
+                    j.e2e_latency_s is not None
+                    or j.denoise_step_ms is not None
+                    or j.fps is not None
+                    or isinstance((j.extra or {}).get("bucket_latencies"), dict)
+                    for j in done
+                )
 
             def _top_by(pool: list[Job], metric_key: str) -> list[Job]:
                 scored: list[tuple[float, Job]] = []
@@ -2359,6 +2886,45 @@ class JobManager:
                     val = self._leaderboard_metric(j, metric_key)
                     if val is not None and math.isfinite(val):
                         scored.append((float(val), j))
+                scored.sort(key=lambda item: (item[0], item[1].submitted_at), reverse=True)
+                return [j for _, j in scored[:k]]
+
+            def _top_by_diffusion_regime(pool: list[Job], rkey: str) -> list[Job]:
+                base_bl = req_worker.baseline_bucket_latencies if req_worker is not None else {}
+                has_speedup = any(
+                    isinstance((j.extra or {}).get("bucket_speedups"), dict)
+                    and isinstance((j.extra or {})["bucket_speedups"].get(rkey), (int, float))
+                    and math.isfinite((j.extra or {})["bucket_speedups"][rkey])
+                    for j in pool
+                )
+                scored: list[tuple[float, Job]] = []
+                for j in pool:
+                    ex = j.extra if isinstance(j.extra, dict) else {}
+                    bs = ex.get("bucket_speedups")
+                    bl = ex.get("bucket_latencies")
+                    val: float | None = None
+                    if has_speedup:
+                        if isinstance(bs, dict) and isinstance(bs.get(rkey), (int, float)) and math.isfinite(bs[rkey]):
+                            val = float(bs[rkey])
+                        elif (
+                            isinstance(bl, dict)
+                            and isinstance(bl.get(rkey), (int, float))
+                            and math.isfinite(bl[rkey])
+                            and bl[rkey] > 0
+                            and base_bl.get(rkey)
+                        ):
+                            val = float(base_bl[rkey]) / float(bl[rkey])
+                    else:
+                        if (
+                            isinstance(bl, dict)
+                            and isinstance(bl.get(rkey), (int, float))
+                            and math.isfinite(bl[rkey])
+                            and bl[rkey] > 0
+                        ):
+                            # Lower latency is better -> negate for descending sort.
+                            val = -float(bl[rkey])
+                    if val is not None:
+                        scored.append((val, j))
                 scored.sort(key=lambda item: (item[0], item[1].submitted_at), reverse=True)
                 return [j for _, j in scored[:k]]
 
@@ -2372,14 +2938,33 @@ class JobManager:
             if overall_jobs:
                 island_leaders.setdefault(overall_jobs[0].id, []).append("overall")
 
-            for rkey, rlabel in regime_labels.items():
-                top_r = _top_by(done, rkey)
-                if top_r:
-                    island_leaders.setdefault(top_r[0].id, []).append(f"regime:{rkey}")
-                regimes[rkey] = {
-                    "label": rlabel,
-                    "top": [self._leaderboard_row(j) for j in top_r],
-                }
+            if is_diffusion:
+                diff_keys: set[str] = set()
+                for j in done:
+                    ex = j.extra if isinstance(j.extra, dict) else {}
+                    for map_key in ("bucket_speedups", "bucket_latencies"):
+                        bmap = ex.get(map_key)
+                        if isinstance(bmap, dict):
+                            for bk, bv in bmap.items():
+                                if isinstance(bv, (int, float)) and math.isfinite(bv) and bv > 0:
+                                    diff_keys.add(str(bk))
+                for rkey in sorted(diff_keys):
+                    top_r = _top_by_diffusion_regime(done, rkey)
+                    if top_r:
+                        island_leaders.setdefault(top_r[0].id, []).append(f"regime:{rkey}")
+                    regimes[rkey] = {
+                        "label": rkey,
+                        "top": [self._leaderboard_row(j) for j in top_r],
+                    }
+            else:
+                for rkey, rlabel in llm_regime_labels.items():
+                    top_r = _top_by(done, rkey)
+                    if top_r:
+                        island_leaders.setdefault(top_r[0].id, []).append(f"regime:{rkey}")
+                    regimes[rkey] = {
+                        "label": rlabel,
+                        "top": [self._leaderboard_row(j) for j in top_r],
+                    }
 
             all_tags = sorted({t for j in done for t in j.tags})
             submodules: dict[str, list[dict]] = {}
@@ -2452,8 +3037,22 @@ class JobManager:
                     sp_a = float(ja.speedup or 1.0)
                     sp_b = float(jb.speedup or 1.0)
                     # Estimate upside using best metric across regimes if one specializes in a regime
-                    best_a = max([sp_a, *[float(v) for v in ((ja.extra or {}).get("bucket_speedups") or {}).values()]])
-                    best_b = max([sp_b, *[float(v) for v in ((jb.extra or {}).get("bucket_speedups") or {}).values()]])
+                    best_a = max([
+                        sp_a,
+                        *[
+                            float(v)
+                            for v in ((ja.extra or {}).get("bucket_speedups") or {}).values()
+                            if isinstance(v, (int, float)) and math.isfinite(v)
+                        ],
+                    ])
+                    best_b = max([
+                        sp_b,
+                        *[
+                            float(v)
+                            for v in ((jb.extra or {}).get("bucket_speedups") or {}).values()
+                            if isinstance(v, (int, float)) and math.isfinite(v)
+                        ],
+                    ])
                     suggestions.append({
                         "job_ids": [ja.id, jb.id],
                         "tags_a": list(ja.tags),
@@ -2470,32 +3069,32 @@ class JobManager:
             )
 
             pd_pairs: list[dict] = []
-            req_worker = self.tiers.get(tier)
-            prefill_tiers = (
-                [tier]
-                if (req_worker is not None and req_worker.tier.phase == "prefill")
-                else [t for t, w in self.tiers.items() if w.tier.phase == "prefill"]
-            )
-            decode_tiers = (
-                [tier]
-                if (req_worker is not None and req_worker.tier.phase == "decode")
-                else [t for t, w in self.tiers.items() if w.tier.phase == "decode"]
-            )
-            if prefill_tiers and decode_tiers:
-                p_done = [j for pt in prefill_tiers for j in self._valid_done_jobs_locked(pt)]
-                d_done = [j for dt in decode_tiers for j in self._valid_done_jobs_locked(dt)]
-                top_p = _top_by(p_done, "speedup")
-                top_d = _top_by(d_done, "speedup")
-                for jp in top_p[:2]:
-                    for jd in top_d[:2]:
-                        pd_pairs.append({
-                            "prefill_job_id": jp.id,
-                            "prefill_tier": jp.tier,
-                            "prefill_speedup": round(float(jp.speedup or 1.0), 4),
-                            "decode_job_id": jd.id,
-                            "decode_tier": jd.tier,
-                            "decode_speedup": round(float(jd.speedup or 1.0), 4),
-                        })
+            if not is_diffusion:
+                prefill_tiers = (
+                    [tier]
+                    if (req_worker is not None and req_worker.tier.phase == "prefill")
+                    else [t for t, w in self.tiers.items() if w.tier.phase == "prefill"]
+                )
+                decode_tiers = (
+                    [tier]
+                    if (req_worker is not None and req_worker.tier.phase == "decode")
+                    else [t for t, w in self.tiers.items() if w.tier.phase == "decode"]
+                )
+                if prefill_tiers and decode_tiers:
+                    p_done = [j for pt in prefill_tiers for j in self._valid_done_jobs_locked(pt)]
+                    d_done = [j for dt in decode_tiers for j in self._valid_done_jobs_locked(dt)]
+                    top_p = _top_by(p_done, "speedup")
+                    top_d = _top_by(d_done, "speedup")
+                    for jp in top_p[:2]:
+                        for jd in top_d[:2]:
+                            pd_pairs.append({
+                                "prefill_job_id": jp.id,
+                                "prefill_tier": jp.tier,
+                                "prefill_speedup": round(float(jp.speedup or 1.0), 4),
+                                "decode_job_id": jd.id,
+                                "decode_tier": jd.tier,
+                                "decode_speedup": round(float(jd.speedup or 1.0), 4),
+                            })
 
             return {
                 "tier": tier,
@@ -2574,19 +3173,31 @@ def run_remote_worker(
     client = httpx.Client(trust_env=False, timeout=30.0, headers=auth_headers())
     base_url = server_url.rstrip("/")
     traffic_exists = Path(run.traffic_file).exists()
-    cached_requests: list[Request] | None = None
+    is_diffusion_traffic = run.is_diffusion_run() or (traffic_exists and is_media_traffic_file(run.traffic_file))
+    cached_requests: list[Request] | list[MediaRequest] | None = None
+    media_fields = {f.name for f in fields(MediaRequest)}
     workers: dict[str, TierWorker] = {}
     for name in names:
         t = tier_by_name[name]
         if traffic_exists:
             if cached_requests is None:
-                tok_name = None if (t.engine_kind or run.engine.kind) == "mock" else (run.engine.tokenizer or run.engine.model)
-                cached_requests = load_traffic(run.traffic_file, model_name=tok_name)
+                if is_diffusion_traffic:
+                    cached_requests = load_media_traffic(run.traffic_file)
+                else:
+                    tok_name = None if (t.engine_kind or run.engine.kind) == "mock" else (run.engine.tokenizer or run.engine.model)
+                    cached_requests = load_traffic(run.traffic_file, model_name=tok_name)
             tier_requests = cached_requests
         else:
             r = client.get(f"{base_url}/workers/{t.name}/requests")
             r.raise_for_status()
-            tier_requests = [Request(**row) for row in r.json()]
+            rows = r.json()
+            if is_diffusion_traffic or (rows and isinstance(rows[0], dict) and "prompt_ids" not in rows[0]):
+                tier_requests = [
+                    MediaRequest(**{k: v for k, v in row.items() if k in media_fields})
+                    for row in rows
+                ]
+            else:
+                tier_requests = [Request(**row) for row in rows]
         jobs_dir = Path(run.workdir) / run.name / f"worker_{t.name}" / "jobs"
         jobs_dir.mkdir(parents=True, exist_ok=True)
         workers[t.name] = TierWorker(run, t, tier_requests, jobs_dir, local=False)

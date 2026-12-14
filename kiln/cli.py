@@ -440,11 +440,59 @@ def cmd_status(a):
     _print(http.get(f"{_url()}/status").json())
 
 
+_DIFFUSION_LEADERBOARD_KEYS = (
+    "e2e_latency_s",
+    "denoise_step_ms",
+    "fps",
+    "rtf",
+    "latent_cosine",
+    "ssim",
+    "psnr_db",
+)
+
+
+def _format_diffusion_leaderboard(rows: list[dict]) -> str:
+    header = (
+        f"{'ID':<14} {'AGENT':<10} {'SPEEDUP':>8} {'E2E(s)':>8} {'STEP(ms)':>9} "
+        f"{'FPS':>7} {'RTF':>7} {'COS':>7} {'SSIM':>7} {'PSNR':>7}  NOTE"
+    )
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        def _fmt(val, fmt: str) -> str:
+            return fmt.format(val) if isinstance(val, (int, float)) else "-"
+
+        sp = f"{row['speedup']:.3f}x" if isinstance(row.get("speedup"), (int, float)) else "-"
+        lines.append(
+            f"{str(row.get('id', '')):<14} "
+            f"{str(row.get('agent', ''))[:10]:<10} "
+            f"{sp:>8} "
+            f"{_fmt(row.get('e2e_latency_s'), '{:.3f}'):>8} "
+            f"{_fmt(row.get('denoise_step_ms'), '{:.2f}'):>9} "
+            f"{_fmt(row.get('fps'), '{:.2f}'):>7} "
+            f"{_fmt(row.get('rtf'), '{:.3f}'):>7} "
+            f"{_fmt(row.get('latent_cosine'), '{:.4f}'):>7} "
+            f"{_fmt(row.get('ssim'), '{:.4f}'):>7} "
+            f"{_fmt(row.get('psnr_db'), '{:.1f}'):>7}  "
+            f"{str(row.get('note', ''))[:40]}"
+        )
+    return "\n".join(lines)
+
+
 def cmd_leaderboard(a):
     params = {"tier": a.tier, "k": a.k, "sort_by": a.sort}
     if getattr(a, "pareto", False):
         params["pareto"] = True
-    _print(http.get(f"{_url()}/leaderboard", params=params).json())
+    r = http.get(f"{_url()}/leaderboard", params=params)
+    r.raise_for_status()
+    rows = r.json()
+    has_diffusion = isinstance(rows, list) and any(
+        isinstance(row, dict) and any(row.get(k) is not None for k in _DIFFUSION_LEADERBOARD_KEYS)
+        for row in rows
+    )
+    if has_diffusion and not getattr(a, "json", False):
+        print(_format_diffusion_leaderboard(rows))
+        return
+    _print(rows)
 
 
 def write_official_agentx_config(src_path: str | Path, out_path: str | Path, duration_s: int = 900) -> Path:
@@ -686,11 +734,14 @@ def cmd_tunnel(a):
 def cmd_costmodel(a):
     from kiln.costmodel.model import (
         CHIPS,
+        DIFFUSION_MODELS,
         GB,
         MODELS,
+        DiffusionWorkload,
         Workload,
         prune,
         rank,
+        rank_diffusion_configs,
         rank_disagg,
         search_space,
         search_spec_budget,
@@ -717,13 +768,92 @@ def cmd_costmodel(a):
                   f"| HBM={hbm:,.0f} GB/s (eff={cc.get('bw_eff', 0):.2f}) "
                   f"| link_lat={chip.link_latency * 1e6:.1f}us]")
     else:
-        chip = CHIPS[a.chip]
+        if a.chip in CHIPS:
+            chip = CHIPS[a.chip]
+        else:
+            chip = next((v for k, v in CHIPS.items() if k.lower() == str(a.chip).strip().lower()), None)
+            if chip is None:
+                raise KeyError(a.chip)
+
+    raw_model = a.model
+    if raw_model is None:
+        raw_model = "minimax-h3" if getattr(a, "diffusion", False) else "qwen3-30b-a3b"
+    model_key = str(raw_model).strip().lower()
+    is_diffusion_cm = bool(getattr(a, "diffusion", False) or model_key in DIFFUSION_MODELS)
+
+    if is_diffusion_cm:
+        if model_key not in DIFFUSION_MODELS:
+            raise SystemExit(
+                f"unknown diffusion model {raw_model!r}; available: {sorted(DIFFUSION_MODELS)}"
+            )
+        dspec = DIFFUSION_MODELS[model_key]
+        is_image_only = dspec.audio_vae_weight_bytes == 0.0 and dspec.audio_tokens_per_s == 0.0
+        num_frames = a.num_frames if a.num_frames is not None else (1 if is_image_only else 121)
+        max_chips = a.max_chips if a.max_chips is not None else 8
+        dw = DiffusionWorkload(
+            width=a.width,
+            height=a.height,
+            num_frames=num_frames,
+            fps=a.fps,
+            steps=a.steps,
+            include_audio=(num_frames > 1 and dspec.audio_vae_weight_bytes > 0.0),
+            cache_dit_speedup=a.cache_dit_speedup,
+            sparse_attn_keep_ratio=a.sparse_keep_ratio,
+        )
+        rows = rank_diffusion_configs(
+            dspec,
+            chip,
+            dw,
+            max_chips=max_chips,
+            allow_offload=not a.no_offload,
+            k=a.k,
+        )
+        eff_steps = dw.steps if dw.steps is not None else dspec.default_steps
+        if a.json:
+            _print({
+                "mode": "diffusion",
+                "model": dspec.name,
+                "chip": chip.name,
+                "workload": {
+                    "width": dw.width,
+                    "height": dw.height,
+                    "num_frames": dw.num_frames,
+                    "fps": dw.fps,
+                    "steps": eff_steps,
+                    "cache_dit_speedup": dw.cache_dit_speedup,
+                    "sparse_attn_keep_ratio": dw.sparse_attn_keep_ratio,
+                },
+                "rankings": rows,
+            })
+            return
+        if not rows:
+            print("no admissible diffusion config fits this model and chip")
+            return
+        print(
+            f"[diffusion: {dspec.name} on {chip.name} | {dw.width}x{dw.height}x{dw.num_frames}f@{dw.fps}fps "
+            f"| steps={eff_steps} cache_dit={dw.cache_dit_speedup:g}x sparse_keep={dw.sparse_attn_keep_ratio:g}]"
+        )
+        header = (
+            f"{'CONFIG':<28} {'GPUs':>4} {'E2E(s)':>8} {'STEP(ms)':>9} "
+            f"{'FPS':>7} {'RTF':>7} {'HBM(GB)':>8} {'BOTTLENECK':<14}"
+        )
+        print(header)
+        print("-" * len(header))
+        for r in rows:
+            print(
+                f"{r['config']:<28} {r['n']:>4} {r['e2e_latency_s']:>8.3f} "
+                f"{r['denoise_step_ms']:>9.2f} {r['fps']:>7.2f} {r['rtf']:>7.3f} "
+                f"{r['peak_hbm_gb']:>8.1f} {r['bottleneck']:<14}"
+            )
+        return
+
+    llm_max_chips = a.max_chips if a.max_chips is not None else 64
     w = Workload(isl=a.isl, osl=a.osl, cache_hit=a.cache_hit,
                  ttft_sla_s=a.ttft, decode_tps_sla=a.tps)
-    model_spec = MODELS[a.model]
+    model_spec = MODELS[raw_model]
     if getattr(a, "spec_search", False):
-        top_rows = rank(model_spec, chip, w, max_chips=a.max_chips, k=1)
-        admissible = [c for c in search_space(model_spec, a.max_chips) if not prune(model_spec, c, chip)]
+        top_rows = rank(model_spec, chip, w, max_chips=llm_max_chips, k=1)
+        admissible = [c for c in search_space(model_spec, llm_max_chips) if not prune(model_spec, c, chip)]
         if top_rows:
             chosen = next((c for c in admissible if c.label() == top_rows[0]["config"]), admissible[0])
         elif admissible:
@@ -765,7 +895,7 @@ def cmd_costmodel(a):
             )
         return
     if a.disagg:
-        max_chips = a.max_chips if a.cluster_gpus is None else min(a.max_chips, a.cluster_gpus)
+        max_chips = llm_max_chips if a.cluster_gpus is None else min(llm_max_chips, a.cluster_gpus)
         coloc = rank(model_spec, chip, w, max_chips=max_chips, k=1)
         best_coloc = coloc[0]["tpm_per_chip"] if coloc else None
         rows = rank_disagg(
@@ -793,7 +923,7 @@ def cmd_costmodel(a):
                 f"TTFT={r['ttft_s']:.3f}s(kv={r['kv_xfer_ms']:.1f}ms) TPS/u={r['decode_tps_user']:.0f}"
             )
         return
-    rows = rank(model_spec, chip, w, max_chips=a.max_chips, k=a.k)
+    rows = rank(model_spec, chip, w, max_chips=llm_max_chips, k=a.k)
     if a.json:
         _print({"mode": "colocated", "rankings": rows})
         return
@@ -860,8 +990,24 @@ def cmd_agentx_export(a):
 
 
 def cmd_synth(a):
-    from kiln.bench.traffic import synth_traffic
-    synth_traffic(a.out, n=a.n, isl=a.isl, osl=a.osl)
+    if getattr(a, "kind", "llm") == "diffusion":
+        from kiln.bench.traffic import synth_media_traffic
+        n = a.n if a.n is not None else 6
+        synth_media_traffic(
+            a.out,
+            n=n,
+            task=a.task,
+            width=a.width,
+            height=a.height,
+            num_frames=a.num_frames,
+            fps=a.fps,
+            steps=a.steps,
+            seed=a.seed,
+        )
+    else:
+        from kiln.bench.traffic import synth_traffic
+        n = a.n if a.n is not None else 32
+        synth_traffic(a.out, n=n, isl=a.isl, osl=a.osl)
     print(f"wrote {a.out}")
 
 
@@ -1023,9 +1169,11 @@ def main(argv=None):
                    help="sort key: speedup, decode_tps, prefill_tps, ttft_s, ttft_p50_ms, decode_small, decode_mid, "
                         "prefill_large, output_tput, active_decode_tps, itl_p50_ms, itl_p90_ms, interactivity_p90, "
                         "spec_accept_length, spec_accept_rate, spec_acc_per_draft, paired_speedup, "
-                        "paired_output_tps_speedup")
+                        "paired_output_tps_speedup, e2e_latency_s, denoise_step_ms, rtf, fps, throughput_rps, "
+                        "latent_cosine, ssim, psnr_db")
     s.add_argument("--pareto", action="store_true",
                    help="return only the multi-objective Pareto frontier (throughput, active_decode, ITL, TTFT)")
+    s.add_argument("--json", action="store_true", help="always output raw JSON")
     s.set_defaults(f=cmd_leaderboard)
 
     s = sp.add_parser("promote", help="promote winning jobs to another tier or generate 900s official config")
@@ -1070,13 +1218,14 @@ def main(argv=None):
                    help="disable active HTTP /status health probing")
     s.set_defaults(f=cmd_tunnel)
 
-    s = sp.add_parser("costmodel", help="rank colocated or PD-disaggregated (xPyD) parallelism configs")
-    s.add_argument("--model", default="qwen3-30b-a3b"); s.add_argument("--chip", default="B200")
+    s = sp.add_parser("costmodel", help="rank colocated, PD-disaggregated (xPyD), or diffusion parallelism configs")
+    s.add_argument("--model", default=None, help="model preset (default: qwen3-30b-a3b, or minimax-h3 with --diffusion)")
+    s.add_argument("--chip", default="B200")
     s.add_argument("-p", "--profile", help="calibrated hw_profile.json from `kiln probe` (overrides --chip)")
     s.add_argument("--isl", type=int, default=8192); s.add_argument("--osl", type=int, default=1024)
     s.add_argument("--cache-hit", type=float, default=0.0)
     s.add_argument("--ttft", type=float, default=1.5); s.add_argument("--tps", type=float, default=40)
-    s.add_argument("--max-chips", type=int, default=64); s.add_argument("-k", type=int, default=8)
+    s.add_argument("--max-chips", type=int, default=None); s.add_argument("-k", type=int, default=8)
     s.add_argument("--disagg", action="store_true", help="search asymmetric xPyD Prefill/Decode disaggregated configs")
     s.add_argument("--kv-bw-gbps", type=float, default=50.0, help="inter-node KV transfer bandwidth per GPU in GB/s (default: 50)")
     s.add_argument("--cluster-gpus", type=int, help="optional total GPU budget to fit integer xPyD replicas (e.g. 16, 32)")
@@ -1084,6 +1233,15 @@ def main(argv=None):
     s.add_argument("--batch", type=int, help="single batch size for --spec-search (default: sweep 1..128)")
     s.add_argument("--max-draft-tokens", type=int, default=12, help="max draft token budget N for --spec-search (default: 12)")
     s.add_argument("--accept-rate", type=float, help="override per-position geometric acceptance probability alpha in [0, 1]")
+    s.add_argument("--diffusion", action="store_true", help="rank Diffusion/Omni SP/TP/offload configs (auto-enabled for DIFFUSION_MODELS)")
+    s.add_argument("--width", type=int, default=1280, help="diffusion output width in pixels (default: 1280)")
+    s.add_argument("--height", type=int, default=768, help="diffusion output height in pixels (default: 768)")
+    s.add_argument("--num-frames", type=int, default=None, help="diffusion video frame count (default: 121 for video, 1 for image)")
+    s.add_argument("--fps", type=int, default=24, help="diffusion video FPS (default: 24)")
+    s.add_argument("--steps", type=int, default=None, help="diffusion denoising steps (default: model preset)")
+    s.add_argument("--no-offload", action="store_true", help="disallow CPU/layerwise offload in diffusion costmodel search")
+    s.add_argument("--cache-dit-speedup", type=float, default=1.0, help="effective cache-DiT step-skipping speedup factor (default: 1.0)")
+    s.add_argument("--sparse-keep-ratio", type=float, default=1.0, help="sparse attention keep ratio in (0, 1] (default: 1.0)")
     s.add_argument("--json", action="store_true", help="output rankings as JSON")
     s.set_defaults(f=cmd_costmodel)
 
@@ -1106,8 +1264,19 @@ def main(argv=None):
     s.set_defaults(f=cmd_hw)
 
     s = sp.add_parser("synth-traffic", help="write a synthetic placeholder traffic file")
-    s.add_argument("--out", default="traffic/sample.jsonl"); s.add_argument("-n", type=int, default=32)
+    s.add_argument("--out", default="traffic/sample.jsonl")
+    s.add_argument("--kind", choices=("llm", "diffusion"), default="llm",
+                   help="traffic workload kind: llm or diffusion (default: llm)")
+    s.add_argument("-n", type=int, default=None,
+                   help="number of requests (default: 32 for llm, 6 for diffusion)")
     s.add_argument("--isl", type=int, default=1024); s.add_argument("--osl", type=int, default=256)
+    s.add_argument("--task", default="fl2va", help="diffusion task (e.g. fl2va, ref2va, t2v, t2i)")
+    s.add_argument("--width", type=int, default=768, help="diffusion media width (default: 768)")
+    s.add_argument("--height", type=int, default=512, help="diffusion media height (default: 512)")
+    s.add_argument("--num-frames", type=int, default=49, help="diffusion video frames (default: 49)")
+    s.add_argument("--fps", type=int, default=24, help="diffusion video fps (default: 24)")
+    s.add_argument("--steps", type=int, default=20, help="diffusion denoising steps (default: 20)")
+    s.add_argument("--seed", type=int, default=42, help="random seed for diffusion traffic (default: 42)")
     s.set_defaults(f=cmd_synth)
 
     s = sp.add_parser("agentx-export", help="AgentX traces -> offline replay JSONL (fast tier)")

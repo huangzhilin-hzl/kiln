@@ -16,6 +16,12 @@ def make_engine(cfg: EngineConfig, tier: TierConfig) -> Engine:
     if kind == "vllm_server":
         from .vllm_server import VLLMServerEngine
         return VLLMServerEngine(cfg, tier)
+    if kind in ("vllm_omni_server", "vllm_omni"):
+        from .vllm_omni_server import VLLMOmniServerEngine
+        return VLLMOmniServerEngine(cfg, tier)
+    if kind == "vllm_omni_offline":
+        from .vllm_omni_server import VLLMOmniOfflineEngine
+        return VLLMOmniOfflineEngine(cfg, tier)
     if kind in ("sglang_offline", "sglang"):
         from .sglang_offline import SGLangOfflineEngine
         return SGLangOfflineEngine(cfg, tier)

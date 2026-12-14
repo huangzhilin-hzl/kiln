@@ -31,4 +31,10 @@ def make_engine(cfg: EngineConfig, tier: TierConfig) -> Engine:
     if kind == "sglang_pd_server":
         from .sglang_pd import SGLangPDServerEngine
         return SGLangPDServerEngine(cfg, tier)
+    if kind == "sglang_diffusion_server":
+        from .sglang_diffusion_server import SGLangDiffusionServerEngine
+        return SGLangDiffusionServerEngine(cfg, tier)
+    if kind in ("sglang_diffusion_offline", "sglang_diffusion"):
+        from .sglang_diffusion_server import SGLangDiffusionOfflineEngine
+        return SGLangDiffusionOfflineEngine(cfg, tier)
     raise ValueError(f"unknown engine kind {kind}")

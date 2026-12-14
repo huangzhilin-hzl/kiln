@@ -27,3 +27,8 @@ if os.environ.get("KILN_SGLANG_HOOK") == "1":
     from kiln.engine.sglang_ext import install_sglang_hooks
 
     install_sglang_hooks()
+
+if os.environ.get("KILN_SGLANG_DIFFUSION_HOOK") == "1":
+    from kiln.engine.sglang_diffusion_ext import install_sglang_diffusion_hooks
+
+    install_sglang_diffusion_hooks()

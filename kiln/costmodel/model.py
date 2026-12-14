@@ -16,6 +16,7 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
 
 GB = 1e9
 
@@ -31,6 +32,8 @@ class EmpiricalCurves:
     allreduce_by_k: dict[int, list[tuple[int, float]]] = field(default_factory=dict)
     alltoall_by_k: dict[int, list[tuple[int, float]]] = field(default_factory=dict)
     cudagraph_per_kernel_s: float = 0.0
+    p2p_ring_by_k: dict[int, list[tuple[int, float]]] = field(default_factory=dict)
+    h2d_gemm_overlap_ratio: float | None = None
 
 
 @dataclass
@@ -47,16 +50,28 @@ class ChipSpec:
     max_chips: int = 8        # chips reachable at link_bw (e.g. one NVL8 node)
     fp8_scale: float = 2.0    # FP8 / BF16 Tensor Core ratio (datasheet=2.0, or calibrated)
     empirical: EmpiricalCurves | None = None
+    fp4_scale: float | None = None  # Native FP4 / BF16 Tensor Core ratio (e.g. 4.0 on Blackwell)
+    unified_memory: bool = False    # Shared CPU+GPU memory pool (e.g. GB10 DGX Spark); disables CPU offload
+    pcie_h2d_bw: float = 50 * GB    # Pinned host->device DMA bandwidth (bytes/s) for CPU/layerwise offload
 
 
 CHIPS = {
     "H100": ChipSpec("H100", 989e12, 3.35e12, 80 * GB, 450 * GB),
+    "H200": ChipSpec("H200", 989e12, 4.8e12, 141 * GB, 450 * GB, pcie_h2d_bw=55 * GB),
     "H20-3e": ChipSpec("H20-3e", 148e12, 4.0e12, 141 * GB, 450 * GB),
-    "B200": ChipSpec("B200", 2250e12, 8.0e12, 180 * GB, 900 * GB),
-    "B300": ChipSpec("B300", 2250e12, 8.0e12, 288 * GB, 900 * GB),
-    "MI355X": ChipSpec("MI355X", 2500e12, 8.0e12, 288 * GB, 538 * GB),
+    "B200": ChipSpec("B200", 2250e12, 8.0e12, 180 * GB, 900 * GB, fp4_scale=4.0),
+    "B300": ChipSpec("B300", 2250e12, 8.0e12, 288 * GB, 900 * GB, fp4_scale=6.0),
+    "MI355X": ChipSpec("MI355X", 2500e12, 8.0e12, 288 * GB, 538 * GB, fp4_scale=4.0),
+    "L40S": ChipSpec("L40S", 362e12, 0.864e12, 48 * GB, 32 * GB, link_latency=15e-6, max_chips=8, pcie_h2d_bw=26 * GB),
+    "RTX5090": ChipSpec("RTX5090", 209.5e12, 1.792e12, 32 * GB, 64 * GB, link_latency=15e-6, max_chips=4, fp4_scale=4.0, pcie_h2d_bw=52 * GB),
+    "GB10": ChipSpec("GB10", 125e12, 0.273e12, 128 * GB, 25 * GB, link_latency=20e-6, max_chips=1, fp4_scale=4.0, unified_memory=True, pcie_h2d_bw=0.0),
 }
 CHIPS["h20-3e"] = CHIPS["H20-3e"]
+CHIPS["h200"] = CHIPS["H200"]
+CHIPS["l40s"] = CHIPS["L40S"]
+CHIPS["rtx5090"] = CHIPS["RTX5090"]
+CHIPS["5090"] = CHIPS["RTX5090"]
+CHIPS["gb10"] = CHIPS["GB10"]
 
 
 @dataclass
@@ -712,3 +727,659 @@ MODELS["inkling-2-mini"] = MODELS["inkling2-mini"]
 MODELS["inkling2_mini"] = MODELS["inkling2-mini"]
 MODELS["qwen4_35b_a3b"] = MODELS["qwen4-35b-a3b"]
 MODELS["qwen4-35b-a3b-fp8"] = MODELS["qwen4-35b-a3b"]
+
+
+# --------------------------------------------------------------------------- Diffusion / Omni cost model
+OffloadMode = Literal["none", "text_encoder", "layerwise_dlo"]
+
+
+@dataclass
+class DiffusionModelSpec:
+    name: str
+    dit_layers: int
+    hidden: int
+    heads: int
+    head_dim: int
+    ffn_inter: int
+    bytes_per_param: float
+    dit_weight_bytes: float
+    text_encoder_weight_bytes: float
+    video_vae_weight_bytes: float
+    audio_vae_weight_bytes: float
+    cfg_distilled: bool = True
+    supports_fp8: bool = True
+    supports_nvfp4: bool = False
+    default_steps: int = 50
+    dual_task_partitions: int = 1
+    audio_tokens_per_s: float = 50.0
+    video_tokens_per_frame_768p: float = 1536.0
+
+    def dit_attn_params(self) -> float:
+        return 4.0 * self.hidden * self.heads * self.head_dim
+
+    def dit_ffn_params(self) -> float:
+        return 3.0 * self.hidden * self.ffn_inter
+
+    def layer_gemm_params(self) -> float:
+        explicit = self.dit_attn_params() + self.dit_ffn_params()
+        implied = (self.dit_weight_bytes / max(self.bytes_per_param, 0.25)) / max(self.dit_layers, 1)
+        return max(explicit, implied)
+
+
+@dataclass(frozen=True)
+class DiffusionParallelConfig:
+    tp: int
+    ulysses_sp: int
+    ring_sp: int
+    cfg_p: int = 1
+    dp: int = 1
+    vae_tp: int = 1
+    offload_mode: OffloadMode = "none"
+
+    @property
+    def sp_degree(self) -> int:
+        return self.ulysses_sp * self.ring_sp
+
+    @property
+    def n(self) -> int:
+        return self.tp * self.ulysses_sp * self.ring_sp * self.cfg_p * self.dp
+
+    def label(self) -> str:
+        parts: list[str] = []
+        if self.tp > 1:
+            parts.append(f"TP{self.tp}")
+        if self.ulysses_sp > 1:
+            parts.append(f"USP{self.ulysses_sp}")
+        if self.ring_sp > 1:
+            parts.append(f"RSP{self.ring_sp}")
+        if self.cfg_p > 1:
+            parts.append(f"CFG{self.cfg_p}")
+        if self.dp > 1:
+            parts.append(f"DP{self.dp}")
+        if self.vae_tp > 1:
+            parts.append(f"VAETP{self.vae_tp}")
+        base = "·".join(parts) if parts else "1x"
+        if self.offload_mode != "none":
+            return f"{base}+{self.offload_mode}"
+        return base
+
+
+@dataclass
+class DiffusionWorkload:
+    width: int = 1280
+    height: int = 768
+    num_frames: int = 121
+    fps: int = 24
+    steps: int | None = None
+    batch_size: int = 1
+    include_audio: bool = True
+    latency_sla_s: float | None = None
+    cache_dit_speedup: float = 1.0
+    sparse_attn_keep_ratio: float = 1.0
+
+
+DIFFUSION_MODELS: dict[str, DiffusionModelSpec] = {
+    # MiniMax-H3: 33B dense DiT (50 layers, hidden 5376, 56 heads x 96, CFG-distilled),
+    # ~66 GB BF16 DiT + Qwen3-VL text encoder (~16 GB) + 3D Video VAE (~2.5 GB) + Audio VAE (~0.8 GB).
+    "minimax-h3": DiffusionModelSpec(
+        name="minimax-h3",
+        dit_layers=50,
+        hidden=5376,
+        heads=56,
+        head_dim=96,
+        ffn_inter=21504,
+        bytes_per_param=2.0,
+        dit_weight_bytes=66 * GB,
+        text_encoder_weight_bytes=16 * GB,
+        video_vae_weight_bytes=2.5 * GB,
+        audio_vae_weight_bytes=0.8 * GB,
+        cfg_distilled=True,
+        supports_fp8=True,
+        supports_nvfp4=False,
+        default_steps=50,
+        dual_task_partitions=1,
+        audio_tokens_per_s=50.0,
+        video_tokens_per_frame_768p=1536.0,
+    ),
+    "minimax-h3-fp8": DiffusionModelSpec(
+        name="minimax-h3-fp8",
+        dit_layers=50,
+        hidden=5376,
+        heads=56,
+        head_dim=96,
+        ffn_inter=21504,
+        bytes_per_param=1.0,
+        dit_weight_bytes=33 * GB,
+        text_encoder_weight_bytes=16 * GB,
+        video_vae_weight_bytes=2.5 * GB,
+        audio_vae_weight_bytes=0.8 * GB,
+        cfg_distilled=True,
+        supports_fp8=True,
+        supports_nvfp4=False,
+        default_steps=50,
+        dual_task_partitions=1,
+        audio_tokens_per_s=50.0,
+        video_tokens_per_frame_768p=1536.0,
+    ),
+    "minimax-h3-image": DiffusionModelSpec(
+        name="minimax-h3-image",
+        dit_layers=50,
+        hidden=5376,
+        heads=56,
+        head_dim=96,
+        ffn_inter=21504,
+        bytes_per_param=2.0,
+        dit_weight_bytes=66 * GB,
+        text_encoder_weight_bytes=16 * GB,
+        video_vae_weight_bytes=2.5 * GB,
+        audio_vae_weight_bytes=0.0,
+        cfg_distilled=True,
+        supports_fp8=True,
+        supports_nvfp4=False,
+        default_steps=30,
+        dual_task_partitions=1,
+        audio_tokens_per_s=0.0,
+        video_tokens_per_frame_768p=1536.0,
+    ),
+    # FastH3: 4-step DMD2 distilled NVFP4 variant of MiniMax-H3 for interactive generation.
+    "fasth3": DiffusionModelSpec(
+        name="fasth3",
+        dit_layers=50,
+        hidden=5376,
+        heads=56,
+        head_dim=96,
+        ffn_inter=21504,
+        bytes_per_param=0.5625,
+        dit_weight_bytes=19 * GB,
+        text_encoder_weight_bytes=8.5 * GB,
+        video_vae_weight_bytes=2.5 * GB,
+        audio_vae_weight_bytes=0.8 * GB,
+        cfg_distilled=True,
+        supports_fp8=True,
+        supports_nvfp4=True,
+        default_steps=4,
+        dual_task_partitions=1,
+        audio_tokens_per_s=50.0,
+        video_tokens_per_frame_768p=1536.0,
+    ),
+}
+DIFFUSION_MODELS["minimax_h3"] = DIFFUSION_MODELS["minimax-h3"]
+DIFFUSION_MODELS["minimax_h3_fp8"] = DIFFUSION_MODELS["minimax-h3-fp8"]
+DIFFUSION_MODELS["minimax_h3_image"] = DIFFUSION_MODELS["minimax-h3-image"]
+DIFFUSION_MODELS["fast-h3"] = DIFFUSION_MODELS["fasth3"]
+
+
+def _resolve_diffusion_model(model_or_name: DiffusionModelSpec | str) -> DiffusionModelSpec:
+    if isinstance(model_or_name, DiffusionModelSpec):
+        return model_or_name
+    key = str(model_or_name).strip().lower()
+    if key in DIFFUSION_MODELS:
+        return DIFFUSION_MODELS[key]
+    raise KeyError(f"unknown diffusion model {model_or_name!r}; available: {sorted(DIFFUSION_MODELS)}")
+
+
+def _resolve_chip(chip_or_name: ChipSpec | str) -> ChipSpec:
+    if isinstance(chip_or_name, ChipSpec):
+        return chip_or_name
+    if chip_or_name in CHIPS:
+        return CHIPS[chip_or_name]
+    low = str(chip_or_name).strip().lower()
+    for k, v in CHIPS.items():
+        if k.lower() == low:
+            return v
+    raise KeyError(f"unknown chip {chip_or_name!r}; available: {sorted(CHIPS)}")
+
+
+def _diffusion_seq_len(m: DiffusionModelSpec, w: DiffusionWorkload) -> int:
+    frames = max(1, int(w.num_frames))
+    latent_frames = 1 if frames <= 1 else (1 + (frames - 1 + 3) // 4)
+    area_scale = (max(1, int(w.width)) * max(1, int(w.height))) / (1280.0 * 768.0)
+    video_tokens = max(1, int(round(latent_frames * m.video_tokens_per_frame_768p * area_scale)))
+    audio_tokens = 0
+    if w.include_audio and frames > 1 and m.audio_tokens_per_s > 0:
+        duration_s = frames / max(int(w.fps), 1)
+        audio_tokens = int(round(duration_s * m.audio_tokens_per_s))
+    return max(1, video_tokens + audio_tokens)
+
+
+def _diffusion_peak_hbm_bytes(
+    m: DiffusionModelSpec,
+    c: DiffusionParallelConfig,
+    w: DiffusionWorkload | None = None,
+) -> float:
+    wl = w or DiffusionWorkload()
+    seq_len = _diffusion_seq_len(m, wl)
+    cfg_mult = 1 if m.cfg_distilled else 2
+    b_replica = max(1, -(-max(1, int(wl.batch_size)) // max(1, c.dp)))
+    b_local = b_replica * max(1, -(-cfg_mult // max(1, c.cfg_p)))
+    s_local = seq_len / max(1, c.sp_degree)
+
+    dit_full_per_chip = m.dit_weight_bytes / max(1, c.tp)
+    te_per_chip = m.text_encoder_weight_bytes / max(1, c.tp)
+    vae_total = m.video_vae_weight_bytes + (
+        m.audio_vae_weight_bytes if (wl.include_audio and wl.num_frames > 1) else 0.0
+    )
+    vae_per_chip = vae_total / max(1, c.vae_tp)
+
+    # Inference activation & workspace residency per chip
+    runtime_scratch = 1.0 * GB
+    dit_act = (
+        b_local * s_local * (6.0 * m.hidden + m.ffn_inter / max(1, c.tp)) * 2.0
+        + runtime_scratch
+    )
+    te_act = 0.5 * GB + runtime_scratch
+    vae_act = (1.5 * GB) / max(1, c.vae_tp) + runtime_scratch
+
+    if c.offload_mode == "none":
+        return dit_full_per_chip + te_per_chip + vae_per_chip + max(dit_act, vae_act)
+    if c.offload_mode == "text_encoder":
+        return max(te_per_chip + te_act, dit_full_per_chip + vae_per_chip + max(dit_act, vae_act))
+    # layerwise_dlo: double-buffered 2 resident layers + ~3% embeddings/norms/head on GPU
+    res_frac = min(1.0, min(m.dit_layers, 2) / max(m.dit_layers, 1) + 0.03)
+    dit_dlo_res = dit_full_per_chip * res_frac
+    return max(te_per_chip + te_act, dit_dlo_res + vae_per_chip + max(dit_act, vae_act))
+
+
+def _p2p_ring(bytes_: float, k: int, chip: ChipSpec) -> float:
+    """Total ring P2P KV-pass time across `(k - 1)` ring hops."""
+    if k <= 1:
+        return 0.0
+    pts = chip.empirical.p2p_ring_by_k.get(k) if chip.empirical else None
+    if pts:
+        one_hop = _interp_comm(pts, bytes_, 1.0, chip.link_bw * chip.link_eff)
+        return (k - 1) * one_hop
+    one_hop = bytes_ / max(chip.link_bw * chip.link_eff, 1.0) + chip.link_latency
+    return (k - 1) * one_hop
+
+
+def _diffusion_compute_ceilings(
+    m: DiffusionModelSpec, chip: ChipSpec, m_tokens: float
+) -> tuple[float, float, float]:
+    """Return `(F_gemm, F_attn, F_bf16)` in FLOP/s."""
+    emp = chip.empirical
+    f_bf16 = chip.flops * chip.flops_eff
+    if emp is not None and emp.bf16_tflops_by_m:
+        f_bf16 = max(1e9, _interp_linear(emp.bf16_tflops_by_m, m_tokens) * 1e12)
+
+    if emp is not None:
+        if m.bytes_per_param <= 0.6 and emp.fp4_native_tc and emp.fp4_tflops_by_m:
+            f_gemm = max(1e9, _interp_linear(emp.fp4_tflops_by_m, m_tokens) * 1e12)
+        elif m.bytes_per_param <= 1.0 and emp.fp8_tflops_by_m:
+            f_gemm = max(1e9, _interp_linear(emp.fp8_tflops_by_m, m_tokens) * 1e12)
+        else:
+            f_gemm = f_bf16
+        if m.supports_fp8 and m.bytes_per_param <= 1.0 and emp.fp8_tflops_by_m:
+            f_attn = max(1e9, _interp_linear(emp.fp8_tflops_by_m, m_tokens) * 1e12)
+        else:
+            f_attn = f_bf16
+        return f_gemm, f_attn, f_bf16
+
+    if m.bytes_per_param <= 0.6 and chip.fp4_scale:
+        f_gemm = chip.flops * chip.fp4_scale * chip.flops_eff
+    elif m.bytes_per_param <= 1.0:
+        f_gemm = chip.flops * chip.fp8_scale * chip.flops_eff
+    else:
+        f_gemm = f_bf16
+
+    if m.supports_fp8 and m.bytes_per_param <= 1.0:
+        f_attn = chip.flops * chip.fp8_scale * chip.flops_eff
+    else:
+        f_attn = f_bf16
+    return f_gemm, f_attn, f_bf16
+
+
+def prune_diffusion(
+    m: DiffusionModelSpec,
+    c: DiffusionParallelConfig,
+    chip: ChipSpec,
+    w: DiffusionWorkload | None = None,
+) -> str | None:
+    """Return a reason string if the diffusion parallelism config is inadmissible, else None."""
+    if chip.unified_memory and c.offload_mode != "none":
+        return "CPU offload disabled on unified memory"
+    if m.cfg_distilled and c.cfg_p != 1:
+        return "model is CFG-distilled (cfg_p must be 1)"
+    if c.tp < 1 or c.ulysses_sp < 1 or c.ring_sp < 1 or c.cfg_p < 1 or c.dp < 1 or c.vae_tp < 1:
+        return "parallel degrees must be >= 1"
+    if m.heads % (c.tp * c.ulysses_sp) != 0:
+        return "heads not divisible by tp * ulysses_sp"
+    if m.ffn_inter % c.tp != 0:
+        return "ffn intermediate not divisible by tp"
+    if w is not None and c.dp > max(1, int(w.batch_size)):
+        return "dp exceeds batch size"
+    if _diffusion_peak_hbm_bytes(m, c, w) > 0.9 * chip.hbm_bytes:
+        return "weights and activations exceed HBM capacity"
+    return None
+
+
+def diffusion_search_space(
+    m: DiffusionModelSpec | str,
+    max_chips: int,
+    *,
+    allow_offload: bool = True,
+    unified_memory: bool = False,
+    chip: ChipSpec | None = None,
+    workload: DiffusionWorkload | None = None,
+) -> list[DiffusionParallelConfig]:
+    """Enumerate admissible diffusion parallelism + offload configs up to `max_chips`."""
+    spec = _resolve_diffusion_model(m)
+    max_n = max(1, int(max_chips))
+    pows = [2 ** i for i in range(0, max_n.bit_length()) if 2 ** i <= max_n]
+    is_unified = bool(unified_memory) or (bool(chip.unified_memory) if chip is not None else False)
+    offload_modes: tuple[OffloadMode, ...] = (
+        ("none",) if (is_unified or not allow_offload) else ("none", "text_encoder", "layerwise_dlo")
+    )
+    cfg_vals = (1,) if spec.cfg_distilled else (1, 2)
+    max_dp = max(1, int(workload.batch_size)) if workload is not None else 1
+    dp_vals = [d for d in pows if d <= max_dp] or [1]
+
+    out: list[DiffusionParallelConfig] = []
+    for tp, usp, rsp, cfg_p, dp in itertools.product(pows, pows, pows, cfg_vals, dp_vals):
+        n = tp * usp * rsp * cfg_p * dp
+        if n > max_n:
+            continue
+        if spec.heads % (tp * usp) != 0:
+            continue
+        if spec.ffn_inter % tp != 0:
+            continue
+        for mode in offload_modes:
+            cfg = DiffusionParallelConfig(
+                tp=tp,
+                ulysses_sp=usp,
+                ring_sp=rsp,
+                cfg_p=cfg_p,
+                dp=dp,
+                vae_tp=1,
+                offload_mode=mode,
+            )
+            if chip is not None and prune_diffusion(spec, cfg, chip, workload) is not None:
+                continue
+            out.append(cfg)
+    out.sort(key=lambda c: (c.n, c.offload_mode, c.tp, c.ulysses_sp, c.ring_sp, c.cfg_p, c.dp))
+    return out
+
+
+def diffusion_step_time(
+    m: DiffusionModelSpec | str,
+    c: DiffusionParallelConfig,
+    chip: ChipSpec | str,
+    w: DiffusionWorkload | None = None,
+) -> dict[str, Any]:
+    """Model one DiT denoising step: GEMM + O(S^2) attention + SP/Ring/TP comm + DLO H2D stall."""
+    spec = _resolve_diffusion_model(m)
+    ch = _resolve_chip(chip)
+    wl = w or DiffusionWorkload()
+
+    seq_len = _diffusion_seq_len(spec, wl)
+    cfg_mult = 1 if spec.cfg_distilled else 2
+    b_replica = max(1, -(-max(1, int(wl.batch_size)) // max(1, c.dp)))
+    b_local = b_replica * max(1, -(-cfg_mult // max(1, c.cfg_p)))
+    s_local = seq_len / max(1, c.sp_degree)
+    tok_local = b_local * s_local
+    act_b = 2.0
+
+    f_gemm, f_attn, _ = _diffusion_compute_ceilings(spec, ch, tok_local)
+    bw = max(1.0, ch.hbm_bw * ch.bw_eff)
+
+    # 1. Per-layer DiT GEMM (QKV+O, cross-attn, FFN, AdaLN modulation)
+    layer_params = spec.layer_gemm_params()
+    gemm_flops = 2.0 * tok_local * layer_params / max(1, c.tp)
+    layer_w_bytes = (spec.dit_weight_bytes / max(spec.dit_layers, 1)) / max(1, c.tp)
+    gemm_bytes = layer_w_bytes + tok_local * spec.hidden * 4.0
+    t_gemm_layer = max(gemm_flops / f_gemm, gemm_bytes / bw)
+
+    # 2. Per-layer O(S^2) attention (scaled by sparse_attn_keep_ratio)
+    keep = max(0.01, min(1.0, float(wl.sparse_attn_keep_ratio)))
+    attn_flops = (
+        4.0 * b_local * (float(seq_len) ** 2) * (spec.heads * spec.head_dim) * keep
+        / max(1, c.tp * c.sp_degree)
+    )
+    attn_hbm_bytes = (
+        4.0
+        * b_local
+        * float(seq_len)
+        * (spec.heads * spec.head_dim / max(1, c.tp * c.ulysses_sp))
+        * act_b
+        * (1.0 / max(1, c.ring_sp) + 0.5 * keep)
+    )
+    t_attn_layer = max(attn_flops / f_attn, attn_hbm_bytes / bw)
+
+    # 3. Inter-GPU communication per layer
+    t_tp_layer = 2.0 * _allreduce(tok_local * spec.hidden * act_b, c.tp, ch)
+    if c.ulysses_sp > 1:
+        u_payload = tok_local * (spec.hidden / max(1, c.tp)) * act_b
+        # Fused QKV all-to-all before attention + O all-to-all after attention
+        t_ulysses_layer = (
+            _alltoall(3.0 * u_payload, c.ulysses_sp, ch)
+            + _alltoall(u_payload, c.ulysses_sp, ch)
+        )
+    else:
+        t_ulysses_layer = 0.0
+
+    if c.ring_sp > 1:
+        kv_chunk_bytes = 2.0 * tok_local * (spec.hidden / max(1, c.tp * c.ulysses_sp)) * act_b
+        t_ring_raw = _p2p_ring(kv_chunk_bytes, c.ring_sp, ch)
+        # Ring attention overlaps KV P2P with (ring_sp - 1) / ring_sp of attention compute
+        overlap_budget = t_attn_layer * ((c.ring_sp - 1) / c.ring_sp) * 0.85
+        t_ring_layer = max(0.05 * t_ring_raw, t_ring_raw - overlap_budget)
+    else:
+        t_ring_layer = 0.0
+
+    t_cfg_step = (
+        _allreduce(b_replica * float(seq_len) * 16.0 * act_b, c.cfg_p, ch)
+        if c.cfg_p > 1
+        else 0.0
+    )
+
+    if c.n > ch.max_chips and ch.max_chips >= 2:
+        t_tp_layer *= 4.0
+        t_ulysses_layer *= 4.0
+        t_ring_layer *= 4.0
+        t_cfg_step *= 4.0
+
+    # 4. Layerwise offload (DLO) async H2D exposed stall
+    if c.offload_mode == "layerwise_dlo":
+        h2d_bw = ch.pcie_h2d_bw if ch.pcie_h2d_bw > 0 else 50.0 * GB
+        t_h2d_layer = layer_w_bytes / h2d_bw
+        ov = (
+            float(ch.empirical.h2d_gemm_overlap_ratio)
+            if (ch.empirical is not None and ch.empirical.h2d_gemm_overlap_ratio is not None)
+            else 0.85
+        )
+        ov = max(0.0, min(1.0, ov))
+        t_comp_layer = t_gemm_layer + t_attn_layer
+        hidden_h2d = min(t_h2d_layer * ov, t_comp_layer * ov)
+        exposed_per_layer = max(0.0, t_h2d_layer - hidden_h2d)
+        # Include layer-0 cold H2D prefetch before compute pipeline fills
+        t_offload_step = spec.dit_layers * exposed_per_layer + t_h2d_layer
+    else:
+        t_offload_step = 0.0
+
+    t_gemm_step = spec.dit_layers * t_gemm_layer
+    t_attn_step = spec.dit_layers * t_attn_layer
+    t_tp_step = spec.dit_layers * t_tp_layer
+    t_ulysses_step = spec.dit_layers * t_ulysses_layer
+    t_ring_step = spec.dit_layers * t_ring_layer
+    t_sp_step = t_ulysses_step + t_ring_step
+    t_step = t_gemm_step + t_attn_step + t_tp_step + t_sp_step + t_cfg_step + t_offload_step
+
+    contrib = {
+        "dit_gemm": t_gemm_step,
+        "dit_attn": t_attn_step,
+        "sp_comm": t_sp_step,
+        "tp_comm": t_tp_step + t_cfg_step,
+        "offload_h2d": t_offload_step,
+    }
+    bottleneck = max(contrib.items(), key=lambda kv: kv[1])[0]
+
+    return {
+        "step_s": t_step,
+        "denoise_step_ms": round(t_step * 1000.0, 3),
+        "gemm_ms": round(t_gemm_step * 1000.0, 3),
+        "attn_ms": round(t_attn_step * 1000.0, 3),
+        "tp_comm_ms": round(t_tp_step * 1000.0, 3),
+        "ulysses_comm_ms": round(t_ulysses_step * 1000.0, 3),
+        "ring_comm_ms": round(t_ring_step * 1000.0, 3),
+        "sp_comm_ms": round(t_sp_step * 1000.0, 3),
+        "cfg_comm_ms": round(t_cfg_step * 1000.0, 3),
+        "offload_stall_ms": round(t_offload_step * 1000.0, 3),
+        "seq_len": seq_len,
+        "peak_hbm_gb": round(_diffusion_peak_hbm_bytes(spec, c, wl) / GB, 2),
+        "bottleneck": bottleneck,
+    }
+
+
+def diffusion_e2e_time(
+    m: DiffusionModelSpec | str,
+    c: DiffusionParallelConfig,
+    chip: ChipSpec | str,
+    w: DiffusionWorkload | None = None,
+) -> dict[str, Any]:
+    """Model full E2E diffusion latency across Text Encode + DiT Denoise + Video/Audio VAE."""
+    spec = _resolve_diffusion_model(m)
+    ch = _resolve_chip(chip)
+    wl = w or DiffusionWorkload()
+
+    steps = int(wl.steps) if wl.steps is not None else int(spec.default_steps)
+    eff_steps = max(1.0, float(steps) / max(1.0, float(wl.cache_dit_speedup)))
+    b_replica = max(1, -(-max(1, int(wl.batch_size)) // max(1, c.dp)))
+    _, _, f_bf16 = _diffusion_compute_ceilings(spec, ch, 512.0 * b_replica)
+    bw = max(1.0, ch.hbm_bw * ch.bw_eff)
+    h2d_bw = ch.pcie_h2d_bw if ch.pcie_h2d_bw > 0 else 50.0 * GB
+
+    # Stage 1: Text Encoder (Qwen3-VL prompt prefill, ~512 prompt tokens)
+    te_params = spec.text_encoder_weight_bytes / 2.0
+    te_flops = 2.0 * (512.0 * b_replica) * te_params / max(1, c.tp)
+    te_bytes = spec.text_encoder_weight_bytes / max(1, c.tp)
+    t_text_encode_s = max(te_flops / f_bf16, te_bytes / bw)
+    if c.offload_mode in ("text_encoder", "layerwise_dlo") and spec.text_encoder_weight_bytes > 0:
+        # One-time H2D load of text encoder weights when CPU-offloaded between stages
+        t_text_encode_s += te_bytes / h2d_bw
+
+    # Stage 2: DiT Denoise
+    step_info = diffusion_step_time(spec, c, ch, wl)
+    t_dit_s = eff_steps * float(step_info["step_s"])
+
+    # Stage 3: Video VAE decode (3D causal convs)
+    frames = max(1, int(wl.num_frames))
+    pixels = float(b_replica) * frames * max(1, int(wl.width)) * max(1, int(wl.height))
+    vae_tp = max(1, c.vae_tp)
+    vae_flops = pixels * 1.2e6 / vae_tp
+    vae_bytes = (spec.video_vae_weight_bytes + pixels * 64.0) / vae_tp
+    t_video_vae_s = (
+        max(vae_flops / max(f_bf16 * 0.5, 1e9), vae_bytes / bw)
+        if spec.video_vae_weight_bytes > 0
+        else 0.0
+    )
+
+    # Stage 4: Audio VAE decode / vocoder
+    if wl.include_audio and frames > 1 and spec.audio_vae_weight_bytes > 0:
+        dur_s = frames / max(int(wl.fps), 1)
+        audio_flops = float(b_replica) * dur_s * 4.0e11
+        audio_bytes = spec.audio_vae_weight_bytes + float(b_replica) * dur_s * 50e6
+        t_audio_vae_s = max(audio_flops / max(f_bf16 * 0.4, 1e9), audio_bytes / bw)
+    else:
+        t_audio_vae_s = 0.0
+
+    e2e_s = t_text_encode_s + t_dit_s + t_video_vae_s + t_audio_vae_s
+    total_frames = max(1, int(wl.batch_size)) * frames
+    fps = total_frames / max(e2e_s, 1e-9)
+    video_dur_s = (total_frames / max(int(wl.fps), 1)) if frames > 1 else float(max(1, int(wl.batch_size)))
+    rtf = e2e_s / max(video_dur_s, 1e-9)
+    peak_hbm_gb = round(_diffusion_peak_hbm_bytes(spec, c, wl) / GB, 2)
+
+    dit_gemm_ms = eff_steps * float(step_info["gemm_ms"])
+    dit_attn_ms = eff_steps * float(step_info["attn_ms"])
+    sp_comm_ms = eff_steps * float(step_info["sp_comm_ms"])
+    tp_comm_ms = eff_steps * (float(step_info["tp_comm_ms"]) + float(step_info["cfg_comm_ms"]))
+    offload_stall_ms = eff_steps * float(step_info["offload_stall_ms"])
+
+    stage_ms = {
+        "text_encode": round(t_text_encode_s * 1000.0, 2),
+        "dit_denoise": round(t_dit_s * 1000.0, 2),
+        "video_vae": round(t_video_vae_s * 1000.0, 2),
+        "audio_vae": round(t_audio_vae_s * 1000.0, 2),
+    }
+
+    contrib_ms = {
+        "dit_gemm": dit_gemm_ms,
+        "dit_attn": dit_attn_ms,
+        "sp_comm": sp_comm_ms,
+        "tp_comm": tp_comm_ms,
+        "offload_h2d": offload_stall_ms,
+        "text_encode": t_text_encode_s * 1000.0,
+        "video_vae": t_video_vae_s * 1000.0,
+        "audio_vae": t_audio_vae_s * 1000.0,
+    }
+    bottleneck = max(contrib_ms.items(), key=lambda kv: kv[1])[0]
+
+    return {
+        "config": c.label(),
+        "n": c.n,
+        "tp": c.tp,
+        "ulysses_sp": c.ulysses_sp,
+        "ring_sp": c.ring_sp,
+        "cfg_p": c.cfg_p,
+        "dp": c.dp,
+        "vae_tp": c.vae_tp,
+        "offload_mode": c.offload_mode,
+        "e2e_latency_s": round(e2e_s, 4),
+        "denoise_step_ms": step_info["denoise_step_ms"],
+        "fps": round(fps, 4),
+        "rtf": round(rtf, 4),
+        "peak_hbm_gb": peak_hbm_gb,
+        "stage_ms": stage_ms,
+        "bottleneck": bottleneck,
+        "seq_len": step_info["seq_len"],
+        "steps": steps,
+        "effective_steps": round(eff_steps, 2),
+        "dit_gemm_ms": round(dit_gemm_ms, 2),
+        "dit_attn_ms": round(dit_attn_ms, 2),
+        "sp_comm_ms": round(sp_comm_ms, 2),
+        "tp_comm_ms": round(tp_comm_ms, 2),
+        "offload_stall_ms": round(offload_stall_ms, 2),
+        "throughput_rps": round(max(1, int(wl.batch_size)) / max(e2e_s, 1e-9), 4),
+        "fps_per_chip": round(fps / max(1, c.n), 4),
+    }
+
+
+def rank_diffusion_configs(
+    model_or_name: DiffusionModelSpec | str,
+    chip: ChipSpec | str,
+    workload: DiffusionWorkload | None = None,
+    max_chips: int = 8,
+    *,
+    allow_offload: bool = True,
+    k: int | None = None,
+) -> list[dict[str, Any]]:
+    """Rank admissible diffusion parallelism + offload configs by lowest `e2e_latency_s`."""
+    spec = _resolve_diffusion_model(model_or_name)
+    ch = _resolve_chip(chip)
+    wl = workload or DiffusionWorkload()
+
+    candidates = diffusion_search_space(
+        spec,
+        max_chips,
+        allow_offload=allow_offload,
+        unified_memory=ch.unified_memory,
+        chip=ch,
+        workload=wl,
+    )
+    rows: list[dict[str, Any]] = []
+    for cfg in candidates:
+        if prune_diffusion(spec, cfg, ch, wl) is not None:
+            continue
+        est = diffusion_e2e_time(spec, cfg, ch, wl)
+        if wl.latency_sla_s is not None and est["e2e_latency_s"] > wl.latency_sla_s:
+            continue
+        rows.append(est)
+
+    rows.sort(
+        key=lambda r: (
+            r["e2e_latency_s"],
+            r["n"],
+            0 if r["offload_mode"] == "none" else 1,
+            r["peak_hbm_gb"],
+        )
+    )
+    return rows if k is None else rows[:k]

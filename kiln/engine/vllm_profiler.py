@@ -11,11 +11,105 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("h2d_offload", ("memcpyhtod", "memcpydtoh", "memcpy htod", "memcpy dtoh", "cuda_memcpy", "cudamemcpy", "offload", "layerwise_copy")),
+    ("sp_comm", ("ulysses", "ring_attn", "ring_p2p", "nccl_send", "nccl_recv", "sendrecv")),
     ("collective_mhc", ("nccl", "all_reduce", "allreduce", "reduce_scatter", "all_gather", "all_to_all", "alltoall", "multicast", "mhc", "lamport", "symm")),
+    ("sparse_attn", ("subblock", "vsa_h3", "rainfusion", "sparse_video_attn", "block_sparse_attn")),
     ("moe", ("moe", "humming", "topk", "router", "expert", "grouped_gemm")),
     ("attention_mla", ("mla", "flash_attn", "flashinfer", "fmha", "paged_attention", "attention", "attn")),
+    ("conv3d_vae", ("conv3d", "cudnn_conv", "group_norm", "groupnorm", "vae_decode", "audio_vae", "upsample3d")),
+    ("adaln_mod", ("adaln", "indexed_mod", "modulation", "rope_3d", "rope3d", "qk_norm_rope")),
     ("gemm_gemv", ("gemm", "gemv", "cutlass", "wgmma", "mma", "cublas", "nvjet", "matmul")),
     ("norm_rope_act", ("rmsnorm", "layernorm", "rope", "rotary", "silu", "swiglu", "gelu", "norm", "softmax")),
+)
+
+_DIT_WORD_RE = re.compile(r"(?:^|[^a-z0-9])dit(?:\d|$|[^a-z0-9])")
+_VAE_WORD_RE = re.compile(r"(?:^|[^a-z0-9])vae(?:\d|$|[^a-z0-9])")
+_DIFF_OFFLOAD_NEEDLES: tuple[str, ...] = (
+    "memcpyhtod",
+    "memcpydtoh",
+    "memcpy htod",
+    "memcpy dtoh",
+    "cuda_memcpy",
+    "cudamemcpy",
+    "offload",
+    "layerwise_copy",
+    "h2d_transfer",
+    "d2h_transfer",
+    "dlo_prefetch",
+    "prefetch_weight",
+)
+_DIFF_AUDIO_VAE_NEEDLES: tuple[str, ...] = (
+    "audio_vae",
+    "audiovae",
+    "audio_decode",
+    "vocoder",
+    "mel_decode",
+    "audio_codec",
+    "bigvgan",
+)
+_DIFF_VIDEO_VAE_NEEDLES: tuple[str, ...] = (
+    "video_vae",
+    "videovae",
+    "vae_decode",
+    "vae_encode",
+    "causal_vae",
+    "spatial_vae",
+    "vae_3d",
+    "vae3d",
+    "conv3d",
+    "cudnn_conv",
+    "upsample3d",
+    "group_norm",
+    "groupnorm",
+)
+_DIFF_TEXT_ENCODE_NEEDLES: tuple[str, ...] = (
+    "text_encode",
+    "text_encoder",
+    "prompt_encode",
+    "encode_prompt",
+    "qwen_vl",
+    "qwen3_vl",
+    "t5_encoder",
+    "clip_text",
+    "umt5",
+    "vision_encode",
+    "condition_encode",
+)
+_DIFF_DIT_ANN_NEEDLES: tuple[str, ...] = (
+    "dit_step",
+    "dit_forward",
+    "dit_block",
+    "denoise",
+    "denoising",
+    "diffusion_step",
+    "transformer_block",
+    "flow_match",
+    "euler_step",
+    "scheduler_step",
+)
+_DIFF_DIT_KERNEL_NEEDLES: tuple[str, ...] = (
+    "dit_step",
+    "dit_forward",
+    "dit_block",
+    "denoise",
+    "adaln",
+    "indexed_mod",
+    "modulation",
+    "rope_3d",
+    "rope3d",
+    "qk_norm_rope",
+    "subblock",
+    "vsa_h3",
+    "rainfusion",
+    "sparse_video_attn",
+    "block_sparse_attn",
+    "ulysses",
+    "ring_attn",
+    "ring_p2p",
+    "nccl_send",
+    "nccl_recv",
+    "sendrecv",
 )
 
 _SPEC_DRAFT_NEEDLES: tuple[str, ...] = (
@@ -67,6 +161,38 @@ def classify_spec_stage(name: str, active_annotations: Sequence[str] = ()) -> st
     return "verify"
 
 
+def classify_diffusion_stage(name: str, active_annotations: Sequence[str] = ()) -> str:
+    """Classify a kernel into a Diffusion/Omni stage.
+
+    Returns one of `'text_encode'`, `'dit_step'`, `'video_vae'`, `'audio_vae'`,
+    `'offload_transfer'`, or `'other'`.
+    """
+    low = name.lower()
+    if any(tok in low for tok in _DIFF_OFFLOAD_NEEDLES):
+        return "offload_transfer"
+    for ann in active_annotations:
+        alow = ann.lower()
+        if any(tok in alow for tok in _DIFF_OFFLOAD_NEEDLES) or "h2d" in alow or "d2h" in alow:
+            return "offload_transfer"
+        if any(tok in alow for tok in _DIFF_AUDIO_VAE_NEEDLES):
+            return "audio_vae"
+        if any(tok in alow for tok in _DIFF_VIDEO_VAE_NEEDLES) or _VAE_WORD_RE.search(alow):
+            return "video_vae"
+        if any(tok in alow for tok in _DIFF_TEXT_ENCODE_NEEDLES):
+            return "text_encode"
+        if any(tok in alow for tok in _DIFF_DIT_ANN_NEEDLES) or _DIT_WORD_RE.search(alow):
+            return "dit_step"
+    if any(tok in low for tok in _DIFF_AUDIO_VAE_NEEDLES):
+        return "audio_vae"
+    if any(tok in low for tok in _DIFF_VIDEO_VAE_NEEDLES) or _VAE_WORD_RE.search(low):
+        return "video_vae"
+    if any(tok in low for tok in _DIFF_TEXT_ENCODE_NEEDLES):
+        return "text_encode"
+    if any(tok in low for tok in _DIFF_DIT_KERNEL_NEEDLES) or _DIT_WORD_RE.search(low):
+        return "dit_step"
+    return "other"
+
+
 @dataclass
 class KernelStat:
     name: str
@@ -94,6 +220,12 @@ class TraceAnalysis:
     kernels: list[KernelStat]
     stage_us: dict[str, float] = field(default_factory=dict)
     stage_launches: dict[str, int] = field(default_factory=dict)
+    diffusion_stage_us: dict[str, float] = field(default_factory=dict)
+    offload_h2d_us: float = 0.0
+    offload_stall_us: float = 0.0
+    offload_overlap_pct: float = 0.0
+    sp_comm_us: float = 0.0
+    sp_comm_exposed_pct: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,6 +244,12 @@ class TraceAnalysis:
             "category_us": {k: round(v, 3) for k, v in self.category_us.items()},
             "stage_us": {k: round(v, 3) for k, v in self.stage_us.items()},
             "stage_launches": {k: int(v) for k, v in self.stage_launches.items()},
+            "diffusion_stage_us": {k: round(v, 3) for k, v in self.diffusion_stage_us.items()},
+            "offload_h2d_us": round(self.offload_h2d_us, 3),
+            "offload_stall_us": round(self.offload_stall_us, 3),
+            "offload_overlap_pct": round(self.offload_overlap_pct, 3),
+            "sp_comm_us": round(self.sp_comm_us, 3),
+            "sp_comm_exposed_pct": round(self.sp_comm_exposed_pct, 3),
             "kernels": [asdict(k) for k in self.kernels],
         }
 
@@ -143,6 +281,14 @@ class TraceAnalysis:
             category_us={str(k): float(v) for k, v in (data.get("category_us") or {}).items()},
             stage_us={str(k): float(v) for k, v in (data.get("stage_us") or {}).items()},
             stage_launches={str(k): int(v) for k, v in (data.get("stage_launches") or {}).items()},
+            diffusion_stage_us={
+                str(k): float(v) for k, v in (data.get("diffusion_stage_us") or {}).items()
+            },
+            offload_h2d_us=float(data.get("offload_h2d_us", 0.0)),
+            offload_stall_us=float(data.get("offload_stall_us", 0.0)),
+            offload_overlap_pct=float(data.get("offload_overlap_pct", 0.0)),
+            sp_comm_us=float(data.get("sp_comm_us", 0.0)),
+            sp_comm_exposed_pct=float(data.get("sp_comm_exposed_pct", 0.0)),
             kernels=kernels,
         )
 
@@ -182,6 +328,35 @@ def _interval_intersection_len(
         else:
             j += 1
     return overlap
+
+
+def _interval_difference(
+    a: list[tuple[float, float]], b: list[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    """Return sub-intervals of sorted merged `a` not covered by sorted merged `b`."""
+    if not a:
+        return []
+    if not b:
+        return list(a)
+    out: list[tuple[float, float]] = []
+    j = 0
+    nb = len(b)
+    for s, e in a:
+        cur = s
+        while j < nb and b[j][1] <= cur:
+            j += 1
+        k = j
+        while k < nb and b[k][0] < e:
+            bs, be = b[k]
+            if bs > cur:
+                out.append((cur, min(bs, e)))
+            cur = max(cur, be)
+            if cur >= e:
+                break
+            k += 1
+        if cur < e:
+            out.append((cur, e))
+    return out
 
 
 def _multi_stream_overlap(per_stream: dict[str, list[tuple[float, float]]]) -> float:
@@ -224,9 +399,10 @@ def analyze_trace_events(
     events: Iterable[dict[str, Any]],
     trace_path: str = "<memory>",
 ) -> TraceAnalysis | None:
-    """Aggregate kernel durations, launch counts, bubbles, speculative stages, and stream contention."""
+    """Aggregate kernel durations, launch counts, bubbles, speculative/diffusion stages, and stream contention."""
     event_list = list(events)
     ann_spans: list[tuple[float, float, str]] = []
+    diff_ann_spans: list[tuple[float, float, str]] = []
     for ev in event_list:
         if not isinstance(ev, dict):
             continue
@@ -240,6 +416,8 @@ def analyze_trace_events(
             continue
         aname = str(ev.get("name") or "")
         alow = aname.lower()
+        s = float(ts)
+        e = s + float(dur)
         if (
             any(tok in alow for tok in _SPEC_DRAFT_NEEDLES)
             or any(tok in alow for tok in _SPEC_SAMPLE_NEEDLES)
@@ -248,8 +426,9 @@ def analyze_trace_events(
             or "verify" in alow
             or "target_forward" in alow
         ):
-            s = float(ts)
-            ann_spans.append((s, s + float(dur), aname))
+            ann_spans.append((s, e, aname))
+        if classify_diffusion_stage("", (aname,)) != "other":
+            diff_ann_spans.append((s, e, aname))
 
     dur_by_kernel: dict[str, float] = defaultdict(float)
     launches_by_kernel: dict[str, int] = defaultdict(int)
@@ -257,15 +436,18 @@ def analyze_trace_events(
     category_us: dict[str, float] = defaultdict(float)
     stage_us: dict[str, float] = defaultdict(float)
     stage_launches: dict[str, int] = defaultdict(int)
+    diff_stage_us: dict[str, float] = defaultdict(float)
 
     all_intervals: list[tuple[float, float]] = []
     stream_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
     stream_dur: dict[str, float] = defaultdict(float)
     stream_compute_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
     stream_comm_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    stream_offload_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    stream_sp_comm_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
 
     for ev in event_list:
-        if not isinstance(ev, dict) or ev.get("cat") != "kernel" or "dur" not in ev:
+        if not isinstance(ev, dict) or str(ev.get("cat") or "").lower() not in ("kernel", "gpu_memcpy") or "dur" not in ev:
             continue
         try:
             dur = float(ev["dur"])
@@ -278,12 +460,17 @@ def analyze_trace_events(
         stream = _event_stream(ev)
 
         active_anns: list[str] = []
+        active_diff_anns: list[str] = []
         ts = ev.get("ts")
-        if ann_spans and isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
             ks = float(ts)
             ke = ks + max(dur, 0.0)
-            active_anns = [aname for s, e, aname in ann_spans if ks < e and ke > s]
+            if ann_spans:
+                active_anns = [aname for s, e, aname in ann_spans if ks < e and ke > s]
+            if diff_ann_spans:
+                active_diff_anns = [aname for s, e, aname in diff_ann_spans if ks < e and ke > s]
         stage = classify_spec_stage(name, active_anns)
+        diff_stage = classify_diffusion_stage(name, active_diff_anns)
 
         dur_by_kernel[name] += dur
         launches_by_kernel[name] += 1
@@ -291,6 +478,7 @@ def analyze_trace_events(
         category_us[cat] += dur
         stage_us[stage] += dur
         stage_launches[stage] += 1
+        diff_stage_us[diff_stage] += dur
         stream_dur[stream] += dur
 
         if isinstance(ts, (int, float)) and not isinstance(ts, bool) and dur > 0:
@@ -299,7 +487,12 @@ def analyze_trace_events(
             iv = (start, end)
             all_intervals.append(iv)
             stream_intervals[stream].append(iv)
-            if cat == "collective_mhc":
+            if cat == "h2d_offload":
+                stream_offload_intervals[stream].append(iv)
+            elif cat == "sp_comm":
+                stream_comm_intervals[stream].append(iv)
+                stream_sp_comm_intervals[stream].append(iv)
+            elif cat == "collective_mhc":
                 stream_comm_intervals[stream].append(iv)
             else:
                 stream_compute_intervals[stream].append(iv)
@@ -308,6 +501,12 @@ def analyze_trace_events(
     total_launches = sum(launches_by_kernel.values())
     if not dur_by_kernel or total_launches == 0:
         return None
+
+    offload_h2d_us = category_us.get("h2d_offload", 0.0)
+    sp_comm_us = category_us.get("sp_comm", 0.0)
+    offload_stall_us = 0.0
+    offload_overlap_pct = 0.0
+    sp_comm_exposed_pct = 0.0
 
     if all_intervals:
         merged_all = _merge_intervals(all_intervals)
@@ -329,6 +528,46 @@ def analyze_trace_events(
         ])
         comm_contention_us = _interval_intersection_len(main_compute, other_comm)
         comm_contention_pct = (100.0 * comm_contention_us / main_busy_us) if main_busy_us > 0 else 0.0
+
+        if stream_offload_intervals:
+            exposed_offload: list[tuple[float, float]] = []
+            for st, ivs in stream_offload_intervals.items():
+                off_st = _merge_intervals(ivs)
+                other_comp = _merge_intervals([
+                    iv
+                    for ost, oivs in stream_compute_intervals.items()
+                    if ost != st
+                    for iv in oivs
+                ])
+                exposed_offload.extend(_interval_difference(off_st, other_comp))
+            offload_union_us = _intervals_len(
+                _merge_intervals([iv for ivs in stream_offload_intervals.values() for iv in ivs])
+            )
+            offload_stall_us = _intervals_len(_merge_intervals(exposed_offload))
+            if offload_union_us > 0:
+                offload_overlap_pct = 100.0 * max(0.0, offload_union_us - offload_stall_us) / offload_union_us
+        elif offload_h2d_us > 0:
+            offload_stall_us = offload_h2d_us
+
+        if stream_sp_comm_intervals:
+            exposed_sp: list[tuple[float, float]] = []
+            for st, ivs in stream_sp_comm_intervals.items():
+                sp_st = _merge_intervals(ivs)
+                other_comp = _merge_intervals([
+                    iv
+                    for ost, oivs in stream_compute_intervals.items()
+                    if ost != st
+                    for iv in oivs
+                ])
+                exposed_sp.extend(_interval_difference(sp_st, other_comp))
+            sp_union_us = _intervals_len(
+                _merge_intervals([iv for ivs in stream_sp_comm_intervals.values() for iv in ivs])
+            )
+            sp_exposed_us = _intervals_len(_merge_intervals(exposed_sp))
+            if sp_union_us > 0:
+                sp_comm_exposed_pct = 100.0 * sp_exposed_us / sp_union_us
+        elif sp_comm_us > 0:
+            sp_comm_exposed_pct = 100.0
     else:
         span_us = total_kernel_us
         busy_us = total_kernel_us
@@ -338,6 +577,17 @@ def analyze_trace_events(
         overlap_pct = 0.0
         comm_contention_us = 0.0
         comm_contention_pct = 0.0
+        if offload_h2d_us > 0:
+            offload_stall_us = offload_h2d_us
+        if sp_comm_us > 0:
+            sp_comm_exposed_pct = 100.0
+
+    has_diff_stages = any(k != "other" and v > 0 for k, v in diff_stage_us.items())
+    diffusion_stage_map = (
+        dict(sorted(diff_stage_us.items(), key=lambda kv: kv[1], reverse=True))
+        if has_diff_stages
+        else {}
+    )
 
     kernels = [
         KernelStat(
@@ -366,6 +616,12 @@ def analyze_trace_events(
         category_us=dict(sorted(category_us.items(), key=lambda kv: kv[1], reverse=True)),
         stage_us=dict(sorted(stage_us.items(), key=lambda kv: kv[1], reverse=True)),
         stage_launches=dict(stage_launches),
+        diffusion_stage_us=diffusion_stage_map,
+        offload_h2d_us=offload_h2d_us,
+        offload_stall_us=offload_stall_us,
+        offload_overlap_pct=offload_overlap_pct,
+        sp_comm_us=sp_comm_us,
+        sp_comm_exposed_pct=sp_comm_exposed_pct,
         kernels=kernels,
     )
 
@@ -738,6 +994,23 @@ def compute_roofline_attribution(
             hints.append(
                 f"Collectives/mHC take {comm_pct:.1f}% of kernel time{floor_txt}; consider 1-shot/LL multicast or GEMV fusion."
             )
+        if analysis.offload_h2d_us > 0 and analysis.offload_stall_us > 0:
+            stall_pct = 100.0 * analysis.offload_stall_us / analysis.total_kernel_us
+            if stall_pct >= 10.0:
+                bottleneck_flags.append("OFFLOAD_H2D_STALL")
+                hints.append(
+                    f"Exposed H2D offload stall is {analysis.offload_stall_us / 1000.0:.2f}ms "
+                    f"({stall_pct:.1f}% of kernel time, overlap {analysis.offload_overlap_pct:.1f}%); "
+                    "increase async prefetch depth or use FP8/NVFP4 weights."
+                )
+        if analysis.sp_comm_us > 0:
+            sp_pct = 100.0 * analysis.sp_comm_us / analysis.total_kernel_us
+            if sp_pct >= 15.0 and analysis.sp_comm_exposed_pct >= 50.0:
+                bottleneck_flags.append("SP_COMM_BOUND")
+                hints.append(
+                    f"Sequence-parallel comm takes {sp_pct:.1f}% of kernel time "
+                    f"({analysis.sp_comm_exposed_pct:.1f}% exposed); overlap Ring P2P or reduce SP degree."
+                )
 
     if hbm_roofline_pct is not None:
         if hbm_roofline_pct >= 75.0:
@@ -805,6 +1078,26 @@ def format_trace_report(
         ]
         if st_parts:
             lines.append("[Spec Stages] " + " | ".join(st_parts))
+
+    has_diff_stages = any(k != "other" and v > 0 for k, v in analysis.diffusion_stage_us.items())
+    if has_diff_stages or analysis.offload_h2d_us > 0 or analysis.sp_comm_us > 0:
+        d_parts = [
+            f"{st}={us / 1000.0:.2f}ms ({100.0 * us / total:.1f}%)"
+            for st, us in analysis.diffusion_stage_us.items()
+            if us > 0
+        ]
+        if analysis.offload_h2d_us > 0:
+            d_parts.append(
+                f"offload_h2d={analysis.offload_h2d_us / 1000.0:.2f}ms "
+                f"(stall={analysis.offload_stall_us / 1000.0:.2f}ms, overlap={analysis.offload_overlap_pct:.1f}%)"
+            )
+        if analysis.sp_comm_us > 0:
+            d_parts.append(
+                f"sp_comm={analysis.sp_comm_us / 1000.0:.2f}ms "
+                f"(exposed={analysis.sp_comm_exposed_pct:.1f}%)"
+            )
+        if d_parts:
+            lines.append("[Diffusion] " + " | ".join(d_parts))
 
     if baseline is not None:
         td = diff_traces(analysis, baseline, top_k=min(top_k, 8))

@@ -46,9 +46,11 @@ _SPEC_DB: list[tuple[str, dict]] = [
     ("GB300",  {"name": "GB300",  "flops": 2500e12, "fp8_flops": 5000e12, "fp4_flops": 15000e12, "hbm_bw": 8.0e12,   "link_bw": 900 * GB, "l2_mb": 126, "fp4_tc": True}),
     ("B300",   {"name": "B300",   "flops": 2250e12, "fp8_flops": 4500e12, "fp4_flops": 13500e12, "hbm_bw": 8.0e12,   "link_bw": 900 * GB, "l2_mb": 126, "fp4_tc": True}),
     ("GB200",  {"name": "GB200",  "flops": 2500e12, "fp8_flops": 5000e12, "fp4_flops": 10000e12, "hbm_bw": 8.0e12,   "link_bw": 900 * GB, "l2_mb": 126, "fp4_tc": True}),
+    ("GB10",   {"name": "GB10",   "flops": 125e12,  "fp8_flops": 250e12,  "fp4_flops": 500e12,   "hbm_bw": 0.273e12, "link_bw": 25 * GB,  "l2_mb": 24,  "fp4_tc": True, "unified_memory": True}),
     ("B200",   {"name": "B200",   "flops": 2250e12, "fp8_flops": 4500e12, "fp4_flops": 9000e12,  "hbm_bw": 8.0e12,   "link_bw": 900 * GB, "l2_mb": 126, "fp4_tc": True}),
     ("A100",   {"name": "A100",   "flops": 312e12,  "fp8_flops": None,    "fp4_flops": None,     "hbm_bw": 2.0e12,   "link_bw": 300 * GB, "l2_mb": 40,  "fp4_tc": False}),
     ("L40S",   {"name": "L40S",   "flops": 362e12,  "fp8_flops": 733e12,  "fp4_flops": None,     "hbm_bw": 0.864e12, "link_bw": 32 * GB,  "l2_mb": 96,  "fp4_tc": False}),
+    ("5090",   {"name": "RTX5090","flops": 209.5e12,"fp8_flops": 419e12,  "fp4_flops": 838e12,   "hbm_bw": 1.792e12, "link_bw": 64 * GB,  "l2_mb": 96,  "fp4_tc": True}),
     ("4090",   {"name": "RTX4090","flops": 165e12,  "fp8_flops": 330e12,  "fp4_flops": None,     "hbm_bw": 1.008e12, "link_bw": 32 * GB,  "l2_mb": 72,  "fp4_tc": False}),
     ("MI355X", {"name": "MI355X", "flops": 2500e12, "fp8_flops": 5000e12, "fp4_flops": 10000e12, "hbm_bw": 8.0e12,   "link_bw": 538 * GB, "l2_mb": 256, "fp4_tc": True}),
     ("MI325X", {"name": "MI325X", "flops": 1307e12, "fp8_flops": 2614e12, "fp4_flops": None,     "hbm_bw": 6.0e12,   "link_bw": 448 * GB, "l2_mb": 256, "fp4_tc": False}),
@@ -56,6 +58,7 @@ _SPEC_DB: list[tuple[str, dict]] = [
 ]
 
 M_BUCKETS = [1, 8, 32, 128, 512, 4096]
+DIFFUSION_M_BUCKETS = [1024, 4096, 8192, 16384]
 MOE_TOKENS = [1, 8, 32, 128, 512, 2048]
 COMM_BYTES = [4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024,
               1 * MIB, 4 * MIB, 16 * MIB, 64 * MIB, 256 * MIB]
@@ -151,9 +154,11 @@ class HardwareProfile:
     comm: dict = field(default_factory=dict)
     overhead: dict = field(default_factory=dict)
     calibrated_chip: dict = field(default_factory=dict)
+    p2p_ring_by_k: dict[str, list[dict]] = field(default_factory=dict)
+    h2d_gemm_overlap_ratio: float | None = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "schema_version": self.schema_version,
             "timestamp": self.timestamp,
             "is_mock": self.is_mock,
@@ -166,6 +171,11 @@ class HardwareProfile:
             "overhead": self.overhead,
             "calibrated_chip": self.calibrated_chip,
         }
+        if self.p2p_ring_by_k:
+            out["p2p_ring_by_k"] = self.p2p_ring_by_k
+        if self.h2d_gemm_overlap_ratio is not None:
+            out["h2d_gemm_overlap_ratio"] = self.h2d_gemm_overlap_ratio
+        return out
 
     def save(self, path: str | Path) -> Path:
         out = Path(path)
@@ -183,6 +193,7 @@ class HardwareProfile:
 
     @classmethod
     def from_dict(cls, data: dict) -> "HardwareProfile":
+        raw_ov = data.get("h2d_gemm_overlap_ratio")
         return cls(
             schema_version=int(data.get("schema_version", 1)),
             timestamp=str(data.get("timestamp", "")),
@@ -195,6 +206,10 @@ class HardwareProfile:
             comm=dict(data.get("comm") or {}),
             overhead=dict(data.get("overhead") or {}),
             calibrated_chip=dict(data.get("calibrated_chip") or {}),
+            p2p_ring_by_k={
+                str(k): list(v) for k, v in (data.get("p2p_ring_by_k") or {}).items()
+            },
+            h2d_gemm_overlap_ratio=float(raw_ov) if raw_ov is not None else None,
         )
 
     @classmethod
@@ -221,12 +236,18 @@ class HardwareProfile:
 
         ar_by_k: dict[int, list[tuple[int, float]]] = {}
         a2a_by_k: dict[int, list[tuple[int, float]]] = {}
+        ring_by_k: dict[int, list[tuple[int, float]]] = {}
         for k_str, g in (self.comm.get("groups") or {}).items():
             k = int(k_str)
             if g.get("all_reduce"):
                 ar_by_k[k] = sorted((_row_bytes(r), float(r["lat_us"]) * 1e-6) for r in g["all_reduce"])
             if g.get("all_to_all"):
                 a2a_by_k[k] = sorted((_row_bytes(r), float(r["lat_us"]) * 1e-6) for r in g["all_to_all"])
+            if g.get("p2p_ring"):
+                ring_by_k[k] = sorted((_row_bytes(r), float(r["lat_us"]) * 1e-6) for r in g["p2p_ring"])
+        for k_str, rows in (self.p2p_ring_by_k or {}).items():
+            if rows:
+                ring_by_k[int(k_str)] = sorted((_row_bytes(r), float(r["lat_us"]) * 1e-6) for r in rows)
 
         fp4_info = dtypes.get("fp4") or {}
         emp = EmpiricalCurves(
@@ -238,6 +259,8 @@ class HardwareProfile:
             allreduce_by_k=ar_by_k,
             alltoall_by_k=a2a_by_k,
             cudagraph_per_kernel_s=float(self.overhead.get("cudagraph_per_kernel_us", 0.0)) * 1e-6,
+            p2p_ring_by_k=ring_by_k,
+            h2d_gemm_overlap_ratio=self.h2d_gemm_overlap_ratio,
         )
         spec_map = cc.get("spec_tflops") if isinstance(cc.get("spec_tflops"), dict) else {}
         peak_map = cc.get("peak_tflops") if isinstance(cc.get("peak_tflops"), dict) else {}
@@ -256,12 +279,32 @@ class HardwareProfile:
         else:
             fp8_scale = float(cc.get("fp8_scale", 2.0))
 
+        fp4_scale: float | None = None
+        if emp.fp4_native_tc:
+            if peak_map.get("fp4") and peak_map.get("bf16"):
+                fp4_scale = float(peak_map["fp4"]) / float(peak_map["bf16"])
+            elif spec_map.get("fp4") and spec_map.get("bf16"):
+                fp4_scale = float(spec_map["fp4"]) / float(spec_map["bf16"])
+
         hbm_bw = float(cc["hbm_bw_gbps"]) * 1e9 if "hbm_bw_gbps" in cc else float(cc["hbm_bw"])
         hbm_bytes = float(cc["hbm_gb"]) * GB if "hbm_gb" in cc else float(cc["hbm_bytes"])
         link_bw = float(cc["link_bw_gbps"]) * 1e9 if "link_bw_gbps" in cc else float(cc["link_bw"])
         link_lat = float(cc["link_latency_us"]) * 1e-6 if "link_latency_us" in cc else float(cc["link_latency_s"])
+        chip_name = str(cc.get("name", self.topology.get("device_name", "probed-gpu")))
+        spec_match = _match_spec(chip_name) or _match_spec(str(self.topology.get("device_name", "")))
+        unified_memory = bool(
+            cc.get(
+                "unified_memory",
+                self.topology.get(
+                    "unified_memory",
+                    bool(spec_match.get("unified_memory", False)) if spec_match else False,
+                ),
+            )
+        )
+        h2d_gbps = float(self.bandwidth.get("h2d_gbps", 0.0) or 0.0)
+        pcie_h2d_bw = 0.0 if unified_memory else (h2d_gbps * 1e9 if h2d_gbps > 0 else 50 * GB)
         return ChipSpec(
-            name=str(cc.get("name", self.topology.get("device_name", "probed-gpu"))),
+            name=chip_name,
             flops=flops,
             hbm_bw=hbm_bw,
             hbm_bytes=hbm_bytes,
@@ -273,6 +316,9 @@ class HardwareProfile:
             max_chips=int(cc["max_chips"]),
             fp8_scale=fp8_scale,
             empirical=emp,
+            fp4_scale=fp4_scale,
+            unified_memory=unified_memory,
+            pcie_h2d_bw=pcie_h2d_bw,
         )
 
     def to_markdown(self) -> str:
@@ -329,6 +375,11 @@ class HardwareProfile:
             f"- **L2 Resident Copy:** `{bw.get('l2_gbps', 0):,.1f} GB/s`  |  "
             f"**Pinned Host↔GPU (PCIe/C2C):** H2D `{bw.get('h2d_gbps', 0):,.1f} GB/s`, "
             f"D2H `{bw.get('d2h_gbps', 0):,.1f} GB/s`"
+            + (
+                f"  |  **Async H2D+GEMM overlap:** `{100.0 * self.h2d_gemm_overlap_ratio:.0f}%`"
+                if self.h2d_gemm_overlap_ratio is not None
+                else ""
+            )
         )
         lines.append("")
         lines.append("| Precision | Mode | Peak Achieved (TFLOP/s) | Ridge Point (FLOP/Byte) | GEMM Compute-Bound Threshold |")
@@ -527,7 +578,8 @@ def _build_calibrated_chip(topology: dict, bandwidth: dict, gemm: dict, comm: di
                 link_spec, link_eff = peak_busbw, 1.0
 
     max_chips = max(int(topology.get("nvlink_clique_size", 1)), int(topology.get("num_gpus", 1)))
-    return {
+    unified_memory = bool(topology.get("unified_memory", bool(spec.get("unified_memory", False)) if spec else False))
+    cal = {
         "name": short_name,
         "peak_tflops": {
             "bf16": round(bf16_tflops, 2) if bf16_tflops is not None else None,
@@ -555,6 +607,9 @@ def _build_calibrated_chip(topology: dict, bandwidth: dict, gemm: dict, comm: di
         "link_latency_us": round(link_lat_s * 1e6, 2),
         "max_chips": max_chips,
     }
+    if unified_memory:
+        cal["unified_memory"] = True
+    return cal
 
 
 # --------------------------------------------------------------------------- CUDA benchmarks
@@ -839,6 +894,9 @@ def _probe_topology_cuda() -> dict:
     }
     if mc_fabric is not None:
         info["multicast_fabric"] = mc_fabric
+    spec_match = _match_spec(props.name)
+    if spec_match and spec_match.get("unified_memory"):
+        info["unified_memory"] = True
     return info
 
 
@@ -1514,6 +1572,187 @@ def _probe_comm_cuda(num_gpus: int, free_bytes: int, timeout_s: float = 120.0) -
         Path(out_path).unlink(missing_ok=True)
 
 
+def _p2p_ring_worker(rank: int, world_size: int, port: int, sizes: list[int], out_path: str) -> None:
+    import torch
+    import torch.distributed as dist
+
+    torch.cuda.set_device(rank)
+    dev = torch.device(f"cuda:{rank}")
+    init_kwargs: dict = dict(
+        backend="nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    if "device_id" in inspect.signature(dist.init_process_group).parameters:
+        init_kwargs["device_id"] = dev
+    dist.init_process_group(**init_kwargs)
+    try:
+        ks = [2 ** i for i in range(1, world_size.bit_length()) if 2 ** i <= world_size]
+        if world_size not in ks:
+            ks.append(world_size)
+        subgroups = {k: dist.new_group(ranks=list(range(k))) for k in ks}
+        ring_out: dict[str, list[dict]] = {}
+        for k in ks:
+            grp = subgroups[k]
+            rows: list[dict] = []
+            if rank < k:
+                nxt = (rank + 1) % k
+                prv = (rank - 1) % k
+                for b in sizes:
+                    elems = max(1, b // 2)
+                    actual_b = elems * 2
+                    send_buf = torch.ones(elems, device=dev, dtype=torch.bfloat16)
+                    recv_buf = torch.empty_like(send_buf)
+
+                    def _one_hop() -> None:
+                        ops = [
+                            dist.P2POp(dist.isend, send_buf, nxt, group=grp),
+                            dist.P2POp(dist.irecv, recv_buf, prv, group=grp),
+                        ]
+                        reqs = dist.batch_isend_irecv(ops)
+                        for req in reqs:
+                            req.wait()
+
+                    for _ in range(3):
+                        _one_hop()
+                    dist.barrier(group=grp)
+                    torch.cuda.synchronize(dev)
+                    inner = 5 if actual_b <= 4 * MIB else 2
+                    evs = [(torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+                           for _ in range(7)]
+                    for st, en in evs:
+                        st.record()
+                        for _ in range(inner):
+                            _one_hop()
+                        en.record()
+                    torch.cuda.synchronize(dev)
+                    dt = statistics.median((float(st.elapsed_time(en)) / 1000.0) / inner for st, en in evs)
+                    bw_gbps = actual_b / max(dt, 1e-9) / 1e9
+                    rows.append({
+                        "size": _fmt_size(actual_b),
+                        "lat_us": round(dt * 1e6, 2),
+                        "busbw_gbps": round(bw_gbps, 2),
+                    })
+                    del send_buf, recv_buf
+            dist.barrier()
+            if rank == 0:
+                ring_out[str(k)] = rows
+        if rank == 0:
+            Path(out_path).write_text(json.dumps(ring_out), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+def probe_p2p_ring_cuda(
+    num_gpus: int,
+    free_bytes: int,
+    timeout_s: float = 60.0,
+) -> dict[str, list[dict]]:
+    """Measure multi-GPU ring P2P send/recv bandwidth for Ring Attention; skipped when <2 GPUs or no CUDA."""
+    if num_gpus < 2 or not _has_cuda():
+        return {}
+    try:
+        import torch.multiprocessing as mp
+
+        max_b = max(4 * MIB, min(128 * MIB, int(free_bytes // 16)))
+        sizes = [b for b in COMM_BYTES if b >= 256 * 1024 and b <= max_b] or [4 * MIB]
+        port = _free_port()
+        ctx = mp.get_context("spawn")
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            out_path = f.name
+        try:
+            procs = [
+                ctx.Process(target=_p2p_ring_worker, args=(r, num_gpus, port, sizes, out_path))
+                for r in range(num_gpus)
+            ]
+            for p in procs:
+                p.start()
+            deadline = time.monotonic() + timeout_s
+            for p in procs:
+                p.join(timeout=max(0.1, deadline - time.monotonic()))
+            alive = [p for p in procs if p.is_alive()]
+            for p in alive:
+                p.terminate()
+                p.join(timeout=2.0)
+            if alive:
+                return {}
+            raw = Path(out_path).read_text(encoding="utf-8").strip()
+            return json.loads(raw) if raw else {}
+        finally:
+            Path(out_path).unlink(missing_ok=True)
+    except Exception:
+        return {}
+
+
+def probe_h2d_gemm_overlap_cuda(
+    free_bytes: int = 0,
+    *,
+    unified_memory: bool = False,
+) -> float | None:
+    """Measure async pinned H2D + BF16 GEMM overlap ratio in `[0.0, 1.0]`; skipped without CUDA or on unified memory."""
+    if unified_memory or not _has_cuda():
+        return None
+    try:
+        import torch
+
+        dev = torch.device("cuda:0")
+        if free_bytes <= 0:
+            free_bytes, _ = torch.cuda.mem_get_info(0)
+        xfer_bytes = min(64 * MIB, max(8 * MIB, int(free_bytes // 16)))
+        host_buf = torch.ones(xfer_bytes // 2, dtype=torch.bfloat16, pin_memory=True)
+        dev_buf = torch.empty(xfer_bytes // 2, dtype=torch.bfloat16, device=dev)
+        a = torch.randn((2048, 4096), device=dev, dtype=torch.bfloat16)
+        b = torch.randn((4096, 4096), device=dev, dtype=torch.bfloat16)
+
+        copy_stream = torch.cuda.Stream(device=dev)
+        comp_stream = torch.cuda.Stream(device=dev)
+
+        def _h2d_once(_: int) -> None:
+            with torch.cuda.stream(copy_stream):
+                dev_buf.copy_(host_buf, non_blocking=True)
+            torch.cuda.current_stream(dev).wait_stream(copy_stream)
+
+        def _gemm_once(_: int) -> None:
+            with torch.cuda.stream(comp_stream):
+                torch.mm(a, b)
+            torch.cuda.current_stream(dev).wait_stream(comp_stream)
+
+        t_h2d = _cuda_bench(_h2d_once, warmup=3, rep=10, min_total_ms=10.0)
+        t_gemm_one = _cuda_bench(_gemm_once, warmup=3, rep=10, min_total_ms=10.0)
+        reps = max(1, min(32, int(round(t_h2d / max(t_gemm_one, 1e-6)))))
+
+        def _gemm_group(_: int) -> None:
+            with torch.cuda.stream(comp_stream):
+                for _ in range(reps):
+                    torch.mm(a, b)
+            torch.cuda.current_stream(dev).wait_stream(comp_stream)
+
+        t_gemm = _cuda_bench(_gemm_group, warmup=2, rep=8, min_total_ms=10.0)
+
+        def _both(_: int) -> None:
+            cur = torch.cuda.current_stream(dev)
+            copy_stream.wait_stream(cur)
+            comp_stream.wait_stream(cur)
+            with torch.cuda.stream(copy_stream):
+                dev_buf.copy_(host_buf, non_blocking=True)
+            with torch.cuda.stream(comp_stream):
+                for _ in range(reps):
+                    torch.mm(a, b)
+            cur.wait_stream(copy_stream)
+            cur.wait_stream(comp_stream)
+
+        t_both = _cuda_bench(_both, warmup=2, rep=8, min_total_ms=15.0)
+        del host_buf, dev_buf, a, b
+        torch.cuda.empty_cache()
+
+        denom = max(min(t_h2d, t_gemm), 1e-9)
+        ratio = (t_h2d + t_gemm - t_both) / denom
+        return round(max(0.0, min(1.0, ratio)), 4)
+    except Exception:
+        return None
+
+
 # --------------------------------------------------------------------------- Mock fallback
 def _smooth_roof(flops: float, moved_bytes: float, peak_flops: float, bw_bytes_s: float) -> float:
     """Smooth Roofline time `((flops / F)^p + (bytes / BW)^p)^(1/p)` with p=1.6."""
@@ -1529,18 +1768,26 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
     spec = _match_spec(base.name) or {"l2_mb": 60, "fp4_tc": base.name in ("B200", "MI355X")}
     l2_bytes = int(spec["l2_mb"]) * MIB
     num_gpus = int(base.max_chips)
+    unified = bool(spec.get("unified_memory", getattr(base, "unified_memory", False)))
+
+    if num_gpus == 1:
+        interconnect = "Single-GPU (Unified)" if unified else "Single-GPU"
+    elif base.link_bw <= 64 * GB:
+        interconnect = "PCIe"
+    else:
+        interconnect = "NVLink/NVSwitch"
 
     topology = {
         "device_name": f"{base.name} (Mock)",
-        "arch": "sm_100" if spec["fp4_tc"] else "sm_90",
-        "major": 10 if spec["fp4_tc"] else 9,
-        "minor": 0,
+        "arch": "sm_121" if base.name == "GB10" else ("sm_120" if base.name == "RTX5090" else ("sm_100" if spec["fp4_tc"] else "sm_90")),
+        "major": 12 if base.name in ("RTX5090", "GB10") else (10 if spec["fp4_tc"] else 9),
+        "minor": 1 if base.name == "GB10" else 0,
         "sm_count": 148 if spec["fp4_tc"] else 78,
         "num_gpus": num_gpus,
         "hbm_gb": round(base.hbm_bytes / GB, 2),
         "free_hbm_gb": round(0.98 * base.hbm_bytes / GB, 2),
         "l2_cache_mib": round(l2_bytes / MIB, 1),
-        "interconnect": "NVLink/NVSwitch",
+        "interconnect": interconnect,
         "nvlink_clique_size": num_gpus,
         "sm_clock_mhz": 1980,
         "sm_max_clock_mhz": 1980,
@@ -1549,6 +1796,8 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
         "warnings": [],
         **_host_info(),
     }
+    if unified:
+        topology["unified_memory"] = True
 
     hbm_ach = base.hbm_bw * base.bw_eff
     hbm_gbps = hbm_ach / 1e9
@@ -1556,13 +1805,15 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
         {"size_mib": round(sz / MIB, 1), "copy_gbps": round(hbm_gbps * frac, 2), "triad_gbps": round(hbm_gbps * (frac - 0.02), 2)}
         for sz, frac in ((64 * MIB, 0.91), (256 * MIB, 0.97), (512 * MIB, 0.995), (1024 * MIB, 1.00))
     ]
+    h2d_mock = 0.0 if unified else (round(base.pcie_h2d_bw / 1e9, 1) if base.pcie_h2d_bw != 50 * GB else 54.0)
+    d2h_mock = 0.0 if unified else round(h2d_mock * 0.985, 1)
     bandwidth = {
         "hbm_copy_gbps": round(hbm_gbps, 2),
         "hbm_triad_gbps": round(hbm_gbps * 0.98, 2),
         "hbm_peak_achieved_gbps": round(hbm_gbps, 2),
         "l2_gbps": round(hbm_gbps * 2.35, 2),
-        "h2d_gbps": 54.0,
-        "d2h_gbps": 53.2,
+        "h2d_gbps": h2d_mock,
+        "d2h_gbps": d2h_mock,
         "hbm_curve": bw_curve,
     }
 
@@ -1644,12 +1895,13 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
         }
 
     comm: dict = {"backend": "none", "groups": {}}
+    p2p_ring_by_k: dict[str, list[dict]] = {}
     if suite in ("standard", "deep") and not no_comm and num_gpus >= 2:
         eff_link = base.link_bw * base.link_eff
         lat0 = base.link_latency
         groups = {}
         for k in [2 ** i for i in range(1, num_gpus.bit_length()) if 2 ** i <= num_gpus]:
-            ar_rows, a2a_rows = [], []
+            ar_rows, a2a_rows, ring_rows = [], [], []
             for b in COMM_BYTES:
                 # Protocol ramp: mid-sized payloads achieve lower busbw than 256 MiB ring saturation
                 ramp = 0.35 + 0.65 * (b / (b + 2.0 * MIB))
@@ -1669,15 +1921,24 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
                     "algbw_gbps": round(alg_a2a, 2),
                     "busbw_gbps": round(alg_a2a * (k - 1) / k, 2),
                 })
+                if b >= 256 * 1024:
+                    dt_ring = lat0 + b / (eff_link * ramp * 0.95)
+                    ring_rows.append({
+                        "size": _fmt_size(b),
+                        "lat_us": round(dt_ring * 1e6, 2),
+                        "busbw_gbps": round(b / dt_ring / 1e9, 2),
+                    })
             groups[str(k)] = {
                 "link_latency_us": round(min(ar_rows[0]["lat_us"] / 2.0, a2a_rows[0]["lat_us"]), 2),
                 "peak_busbw_gbps": round(max(r["busbw_gbps"] for r in ar_rows), 2),
                 "all_reduce": ar_rows,
                 "all_to_all": a2a_rows,
             }
+            p2p_ring_by_k[str(k)] = ring_rows
         comm = {"backend": "mock_nccl", "groups": groups}
 
     overhead: dict = {}
+    h2d_overlap: float | None = None
     if suite == "deep":
         overhead = {
             "eager_launch_us": 3.4,
@@ -1686,6 +1947,8 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
             "cudagraph_per_kernel_us": 0.42,
             "host_sync_us": 8.6,
         }
+        if not unified:
+            h2d_overlap = 0.85
 
     calibrated = _build_calibrated_chip(topology, bandwidth, gemm, comm)
     return HardwareProfile(
@@ -1700,6 +1963,8 @@ def _probe_mock(chip_name: str, suite: str, no_comm: bool = False) -> HardwarePr
         comm=comm,
         overhead=overhead,
         calibrated_chip=calibrated,
+        p2p_ring_by_k=p2p_ring_by_k,
+        h2d_gemm_overlap_ratio=h2d_overlap,
     )
 
 
@@ -1754,18 +2019,24 @@ def probe_hardware(
 
     moe: dict = {"supported": False, "by_tokens": []}
     overhead: dict = {}
+    h2d_overlap: float | None = None
     if suite == "deep":
         _log("[4/5] measuring grouped MoE GEMM & launch/CUDA-graph overhead...")
         bf16_peak = float(gemm["dtypes"]["bf16"]["peak_tflops"])
         moe = _probe_moe_cuda(free_b, bf16_peak, bw["hbm_peak_achieved_gbps"])
         overhead = _probe_overhead_cuda()
+        h2d_overlap = probe_h2d_gemm_overlap_cuda(
+            free_b, unified_memory=bool(topo.get("unified_memory", False))
+        )
     else:
         _log("[4/5] skipping MoE & launch overhead (use --suite deep to enable)...")
 
     comm: dict = {"backend": "none", "groups": {}}
+    p2p_ring_by_k: dict[str, list[dict]] = {}
     if suite in ("standard", "deep") and not no_comm and topo["num_gpus"] >= 2:
         _log(f"[5/5] measuring multi-GPU NCCL collectives across {topo['num_gpus']} GPUs...")
         comm = _probe_comm_cuda(topo["num_gpus"], free_b)
+        p2p_ring_by_k = probe_p2p_ring_cuda(topo["num_gpus"], free_b)
     else:
         _log("[5/5] skipping multi-GPU collectives...")
 
@@ -1783,4 +2054,6 @@ def probe_hardware(
         comm=comm,
         overhead=overhead,
         calibrated_chip=calibrated,
+        p2p_ring_by_k=p2p_ring_by_k,
+        h2d_gemm_overlap_ratio=h2d_overlap,
     )

@@ -11,6 +11,7 @@ from typing import Any, Sequence
 import numpy as np
 
 DEFAULT_M_BUCKETS: tuple[int, ...] = (1, 8, 32, 64, 256, 1024)
+DIFFUSION_SEQ_BUCKETS: tuple[int, ...] = (256, 1024, 4096, 16384, 32768, 65536)
 
 _TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("dspark", ("dspark", "markov_head", "embed_block")),
@@ -18,12 +19,21 @@ _TAG_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("mhc", ("mhc",)),
     ("mla", ("mla", "flashmla", "sparse_mla")),
     ("attn_res", ("attn_res", "attnres")),
+    ("sparse_attn", ("sparse_attn", "sparse_video_attn", "block_sparse_attn", "vsa_h3", "subblock", "rainfusion")),
+    ("cross_attn", ("cross_attn", "cross_attention", "crossattn")),
+    ("adaln", ("adaln", "ada_ln", "adalayernorm", "ada_layer_norm", "indexed_mod", "modulation")),
+    ("rope3d", ("rope3d", "rope_3d", "rotary_3d", "rotary3d", "3d_rope", "qk_norm_rope")),
     ("attention", ("attention", "attn")),
     ("moe", ("moe", "experts")),
     ("mlp", ("mlp", "ffn")),
+    ("conv3d", ("conv3d", "causal_conv3d", "causalconv3d", "conv_3d", "upsample3d")),
+    ("groupnorm", ("groupnorm", "group_norm")),
     ("conv", ("short_conv", "sconv", "mamba")),
     ("loop", ("message_controller", "loop_controller")),
     ("norm", ("rmsnorm", "layernorm")),
+    ("dit_block", ("dit_block", "ditblock", "mmdit_block", "mmditblock", "dit_transformer_block", "dittransformerblock", "dit_layer", "ditlayer")),
+    ("audio_vae", ("audio_vae", "audiovae", "audio_decoder", "vocoder")),
+    ("video_vae", ("video_vae", "videovae", "causal_vae", "vae_decoder", "vae_decode")),
 )
 
 
@@ -52,9 +62,32 @@ def _is_torch_tensor(obj: Any) -> bool:
     return hasattr(obj, "detach") and hasattr(obj, "cpu") and hasattr(obj, "numel")
 
 
+def _is_meta_tensor(obj: Any) -> bool:
+    if not _is_torch_tensor(obj):
+        return False
+    if bool(getattr(obj, "is_meta", False)):
+        return True
+    dev = getattr(obj, "device", None)
+    return str(getattr(dev, "type", "")) == "meta"
+
+
+def _contains_meta_tensor(obj: Any, depth: int = 0) -> bool:
+    if _is_meta_tensor(obj):
+        return True
+    if depth >= 4:
+        return False
+    if isinstance(obj, (tuple, list)):
+        return any(_contains_meta_tensor(it, depth + 1) for it in obj)
+    if isinstance(obj, dict):
+        return any(_contains_meta_tensor(v, depth + 1) for v in obj.values())
+    return False
+
+
 def _to_cpu_value(obj: Any) -> tuple[Any, int, list[str], list[list[int]], bool]:
     """Detach tensors to CPU and report `(cpu_obj, nbytes, dtypes, shapes, has_torch)`."""
     if _is_torch_tensor(obj):
+        if _is_meta_tensor(obj):
+            return None, 0, [], [], False
         t = obj.detach().cpu().contiguous()
         nbytes = int(t.numel() * t.element_size())
         return t, nbytes, [str(t.dtype)], [list(t.shape)], True
@@ -100,9 +133,14 @@ def _to_cpu_value(obj: Any) -> tuple[Any, int, list[str], list[list[int]], bool]
 def _infer_m_from_inputs(args: tuple[Any, ...], kwargs: dict[str, Any]) -> int | None:
     def _first_m(val: Any, depth: int = 0) -> int | None:
         if _is_torch_tensor(val) or isinstance(val, np.ndarray):
-            shape = tuple(int(s) for s in val.shape)
-            if not shape:
+            if _is_meta_tensor(val):
                 return None
+            shape = tuple(int(s) for s in val.shape)
+            if not shape or any(s <= 0 for s in shape):
+                return None
+            if len(shape) == 5:
+                # 5D video/VAE tensor `(B, C, T, H, W)` -> spatiotemporal token/voxel count `B * T * H * W`.
+                return int(shape[0] * shape[2] * shape[3] * shape[4])
             if len(shape) >= 3:
                 return int(shape[0] * shape[1])
             return int(shape[0])
@@ -140,6 +178,29 @@ class SnapshotCollector:
         self._wrapped_fwds: list[tuple[Any, bool, Any]] = []
         self._picked_tags: set[str] = set()
 
+    def _hook_module(self, mod: Any, tag: str, full_qual: str, cls_name: str) -> None:
+        if callable(getattr(mod, "register_forward_hook", None)):
+            handle = mod.register_forward_hook(
+                self._make_torch_hook(tag, full_qual, cls_name),
+                with_kwargs=True,
+            )
+            self._handles.append(handle)
+        elif callable(getattr(mod, "forward", None)):
+            had_inst = "forward" in getattr(mod, "__dict__", {})
+            orig_inst = mod.__dict__.get("forward") if had_inst else None
+            orig_fn = mod.forward
+
+            def _make_wrapper(_orig, _tag, _q, _cls):
+                def _wrapped(this, *args, **kwargs):
+                    out = _orig(*args, **kwargs)
+                    self._record(_tag, _q, _cls, args, kwargs, out)
+                    return out
+
+                return _wrapped
+
+            mod.forward = types.MethodType(_make_wrapper(orig_fn, tag, full_qual, cls_name), mod)
+            self._wrapped_fwds.append((mod, had_inst, orig_inst))
+
     def attach(self, model: Any, *, prefix: str = "") -> list[dict[str, str]]:
         """Attach capture hooks to one representative submodule per canonical tag."""
         attached: list[dict[str, str]] = []
@@ -154,28 +215,40 @@ class SnapshotCollector:
             self._picked_tags.add(tag)
             full_qual = f"{prefix}{qualname}" if prefix else qualname
             cls_name = type(mod).__name__
-            if callable(getattr(mod, "register_forward_hook", None)):
-                handle = mod.register_forward_hook(
-                    self._make_torch_hook(tag, full_qual, cls_name),
-                    with_kwargs=True,
-                )
-                self._handles.append(handle)
-            elif callable(getattr(mod, "forward", None)):
-                had_inst = "forward" in getattr(mod, "__dict__", {})
-                orig_inst = mod.__dict__.get("forward") if had_inst else None
-                orig_fn = mod.forward
-
-                def _make_wrapper(_orig, _tag, _q, _cls):
-                    def _wrapped(this, *args, **kwargs):
-                        out = _orig(*args, **kwargs)
-                        self._record(_tag, _q, _cls, args, kwargs, out)
-                        return out
-
-                    return _wrapped
-
-                mod.forward = types.MethodType(_make_wrapper(orig_fn, tag, full_qual, cls_name), mod)
-                self._wrapped_fwds.append((mod, had_inst, orig_inst))
+            self._hook_module(mod, tag, full_qual, cls_name)
             attached.append({"tag": tag, "module": full_qual, "cls": cls_name})
+        return attached
+
+    def attach_components(self, components: dict[str, Any]) -> list[dict[str, str]]:
+        """Attach hooks across named pipeline components (e.g. `dit`, `text_encoder`, `video_vae`, `audio_vae`).
+
+        Only inspects module names/types and installs forward hooks; never reads or
+        materializes parameter tensors so offloaded meta/empty placeholder weights remain untouched.
+        """
+        attached: list[dict[str, str]] = []
+        for comp_name, comp_mod in (components or {}).items():
+            if comp_mod is None:
+                continue
+            cname = str(comp_name).strip().rstrip(".")
+            prefix = f"{cname}." if cname else ""
+            comp_attached = self.attach(comp_mod, prefix=prefix)
+            if not comp_attached and (
+                callable(getattr(comp_mod, "register_forward_hook", None))
+                or callable(getattr(comp_mod, "forward", None))
+            ):
+                root_tag = classify_submodule_tag(cname, comp_mod)
+                if root_tag is not None:
+                    tag = (
+                        f"{cname}_{root_tag}"
+                        if (cname and root_tag in self._picked_tags and cname != root_tag)
+                        else root_tag
+                    )
+                    if tag not in self._picked_tags:
+                        self._picked_tags.add(tag)
+                        cls_name = type(comp_mod).__name__
+                        self._hook_module(comp_mod, tag, cname, cls_name)
+                        comp_attached.append({"tag": tag, "module": cname, "cls": cls_name})
+            attached.extend(comp_attached)
         return attached
 
     def _make_torch_hook(self, tag: str, qualname: str, cls_name: str):
@@ -193,6 +266,8 @@ class SnapshotCollector:
         kwargs: dict[str, Any],
         output: Any,
     ) -> None:
+        if _contains_meta_tensor(args) or _contains_meta_tensor(kwargs) or _contains_meta_tensor(output):
+            return
         m_obs = _infer_m_from_inputs(args, kwargs)
         if m_obs is None:
             return

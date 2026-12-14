@@ -211,7 +211,7 @@ agents:
   slots:
     - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
     - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
-    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+    - {provider: codex, model: gpt-6.3-astra, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=ultra"]}
   budget_hours: 24
   respawn_on_exit: true
 workdir: runs

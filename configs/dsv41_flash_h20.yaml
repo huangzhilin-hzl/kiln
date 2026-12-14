@@ -70,7 +70,7 @@ agents:
   # Or mix agy + codex + claude in one fleet using `slots:` (replace `command`/`models` above):
   # slots:
   #   - {provider: agy, model: gemini-4-neon-high, count: 2}
-  #   - {provider: codex, model: o3, extra_args: ["-c", "model_reasoning_effort=high"]}
+  #   - {provider: codex, model: gpt-6.3-astra, extra_args: ["-c", "model_reasoning_effort=ultra"]}
   #   - {provider: claude, model: claude-opus-4-5}
   budget_hours: 24
   respawn_on_exit: true

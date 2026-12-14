@@ -793,23 +793,23 @@ def test_codex_default_model_and_reasoning_effort_override():
     cfg_default = AgentConfig(slots=[AgentSlotConfig(provider="codex")])
     s0 = cfg_default.resolve_slot(0)
     assert s0.provider == "codex"
-    assert s0.model == "gpt-6.2-sol"
-    assert s0.argv[s0.argv.index("--model") + 1] == "gpt-6.2-sol"
-    assert "-c" in s0.argv and "model_reasoning_effort=high" in s0.argv
+    assert s0.model == "gpt-6.3-astra"
+    assert s0.argv[s0.argv.index("--model") + 1] == "gpt-6.3-astra"
+    assert "-c" in s0.argv and "model_reasoning_effort=ultra" in s0.argv
 
     cfg_override = AgentConfig(
-        slots=[AgentSlotConfig(provider="codex", extra_args=["-c", "model_reasoning_effort=ultra"])]
+        slots=[AgentSlotConfig(provider="codex", extra_args=["-c", "model_reasoning_effort=high"])]
     )
-    s_ultra = cfg_override.resolve_slot(0)
-    effort_args = [tok for tok in s_ultra.argv if tok.startswith("model_reasoning_effort=")]
-    assert effort_args == ["model_reasoning_effort=ultra"]
+    s_high = cfg_override.resolve_slot(0)
+    effort_args = [tok for tok in s_high.argv if tok.startswith("model_reasoning_effort=")]
+    assert effort_args == ["model_reasoning_effort=high"]
 
     run_sglang = RunConfig.load("configs/dsv41_flash_h20_sglang.yaml")
     assert run_sglang.agents.num_agents == 5
     s4 = run_sglang.agents.resolve_slot(4)
     assert s4.provider == "codex"
-    assert s4.model == "gpt-6.2-sol"
-    assert [tok for tok in s4.argv if tok.startswith("model_reasoning_effort=")] == ["model_reasoning_effort=high"]
+    assert s4.model == "gpt-6.3-astra"
+    assert [tok for tok in s4.argv if tok.startswith("model_reasoning_effort=")] == ["model_reasoning_effort=ultra"]
 
 
 def test_refs_index_prefers_engine_root_and_includes_sglang_siblings(tmp_path):

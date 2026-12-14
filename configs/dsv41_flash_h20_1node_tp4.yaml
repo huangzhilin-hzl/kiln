@@ -46,7 +46,7 @@ correctness:
   max_new_tokens: 32
 agents:
   num_agents: 4
-  command: "codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c shell_environment_policy.inherit=all -"
+  command: "codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-6.3-astra -c model_reasoning_effort=ultra -c shell_environment_policy.inherit=all -"
   budget_hours: 24
   respawn_on_exit: true
 workdir: runs

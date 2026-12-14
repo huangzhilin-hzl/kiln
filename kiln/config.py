@@ -366,8 +366,8 @@ PROVIDER_COMMANDS: dict[str, str] = {
     ),
     "codex": (
         "codex exec --dangerously-bypass-approvals-and-sandbox "
-        "--skip-git-repo-check --model gpt-6.2-sol "
-        "-c model_reasoning_effort=high -c shell_environment_policy.inherit=all -"
+        "--skip-git-repo-check --model gpt-6.3-astra "
+        "-c model_reasoning_effort=ultra -c shell_environment_policy.inherit=all -"
     ),
     "claude": "claude -p --dangerously-skip-permissions",
 }
@@ -494,8 +494,8 @@ class AgentConfig(BaseModel):
     num_agents: int = Field(default=4, ge=1)
     command: str = (
         "codex exec --dangerously-bypass-approvals-and-sandbox "
-        "--skip-git-repo-check --model gpt-6.2-sol "
-        "-c model_reasoning_effort=high -c shell_environment_policy.inherit=all -"
+        "--skip-git-repo-check --model gpt-6.3-astra "
+        "-c model_reasoning_effort=ultra -c shell_environment_policy.inherit=all -"
     )
     models: list[str] = Field(default_factory=list)
     commands: list[str] = Field(default_factory=list)

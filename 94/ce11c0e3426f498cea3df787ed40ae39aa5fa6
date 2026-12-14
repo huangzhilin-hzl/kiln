@@ -1,0 +1,22 @@
+kiln/engine/_sglang_bootstrap/sitecustomize.py
+  h_7339bf36ecd0bc 30-34
+kiln/engine/factory.py
+  h_7339bf36ecd0bc 28-33
+kiln/engine/sglang_diffusion_ext.py
+  h_7339bf36ecd0bc 1-1832
+kiln/engine/sglang_diffusion_server.py
+  h_7339bf36ecd0bc 1-944
+tests/test_sglang_diffusion.py
+  h_7339bf36ecd0bc 1-1191
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "94ce11c0e3426f498cea3df787ed40ae39aa5fa6",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+README.md
+  h_7339bf36ecd0bc 59-61,138-175,196-204,208-209
+candidates/baseline_diffusion_forward.py
+  h_7339bf36ecd0bc 1-63
+configs/minimax_h3_sglang_diffusion.yaml
+  h_7339bf36ecd0bc 1-83
+configs/minimax_h3_vllm_omni.yaml
+  h_7339bf36ecd0bc 1-87
+configs/mock_diffusion.yaml
+  h_7339bf36ecd0bc 1-30
+kiln/agents/launcher.py
+  h_7339bf36ecd0bc 24,53-93,685-693,716,718-723,740
+kiln/agents/prompt_diffusion.md
+  h_7339bf36ecd0bc 1-47
+kiln/agents/refs_index.py
+  h_7339bf36ecd0bc 16-22,24,27,30,32-37,60-65,97-158,160-166,168,180,185-186,235,252-256,261,263-265,281,288-307,347,442-496,534-535,538-539,541-544,547,551-557,584-586
+pyproject.toml
+  h_7339bf36ecd0bc 19-21
+scripts/smoke_sglang_diffusion.py
+  h_7339bf36ecd0bc 1-64
+scripts/smoke_vllm_omni.py
+  h_7339bf36ecd0bc 1-246
+tests/test_diffusion_agents_configs.py
+  h_7339bf36ecd0bc 1-473
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6e993cebf341181272309222cd4f78d4e346487d",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

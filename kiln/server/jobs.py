@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -237,51 +238,91 @@ class SharedEngineAdapter(Engine):
         self.owner = owner
         self.tier = tier
 
+    @contextmanager
+    def _as_tier(self):
+        """Temporarily bind the borrower tier's evaluation knobs onto the shared engine.
+
+        Preserves the owning engine's identity and launch topology (`name`, `gpus`,
+        `port`, `engine_overrides`) while applying the borrower's per-tier workload,
+        phase, and timeout overrides (`num_inference_steps_override`,
+        `resolution_override`, `num_frames_override`, `skip_vae_decode`,
+        `max_requests`, `timeout_s`, `warmup_decode_tokens`, etc.).
+        Callers (`TierWorker._boot`, `execute_job`, `_run_canary`, etc.) already hold
+        `owner.engine_lock` and may run adapter methods inside `_run_with_timeout` on a
+        daemon thread, so this context manager must not re-acquire `engine_lock`.
+        """
+        eng = self.owner.engine
+        if eng is None or not hasattr(eng, "tier"):
+            yield eng
+            return
+        prev_tier = eng.tier
+        eff_tier = self.tier
+        if isinstance(prev_tier, TierConfig) and isinstance(eff_tier, TierConfig):
+            updates: dict = {"name": prev_tier.name}
+            if prev_tier.gpus:
+                updates["gpus"] = list(prev_tier.gpus)
+            if prev_tier.port is not None:
+                updates["port"] = prev_tier.port
+            if prev_tier.engine_overrides:
+                updates["engine_overrides"] = {
+                    **prev_tier.engine_overrides,
+                    **(eff_tier.engine_overrides or {}),
+                }
+            eff_tier = eff_tier.model_copy(update=updates)
+        eng.tier = eff_tier
+        try:
+            yield eng
+        finally:
+            eng.tier = prev_tier
+
     def start(self) -> None:
         if self.owner.engine is None:
             self.owner._ensure_own_engine()
 
     def hot_reload(self, candidate_path: str) -> None:
-        with evaluating_phase(self.tier.phase):
-            self.owner.engine.hot_reload(candidate_path)
+        with evaluating_phase(self.tier.phase), self._as_tier() as eng:
+            eng.hot_reload(candidate_path)
 
     def teardown_candidate(self) -> None:
-        self.owner.engine.teardown_candidate()
+        with self._as_tier() as eng:
+            eng.teardown_candidate()
 
     def teardown_candidate_lazy(self) -> None:
-        fn = getattr(self.owner.engine, "teardown_candidate_lazy", self.owner.engine.teardown_candidate)
-        fn()
+        with self._as_tier() as eng:
+            fn = getattr(eng, "teardown_candidate_lazy", eng.teardown_candidate)
+            fn()
 
     def ensure_baseline(self) -> None:
-        fn = getattr(self.owner.engine, "ensure_baseline", None)
-        if callable(fn):
-            fn()
+        with self._as_tier() as eng:
+            fn = getattr(eng, "ensure_baseline", None)
+            if callable(fn):
+                fn()
 
     def needs_baseline_rebuild(self) -> bool:
         fn = getattr(self.owner.engine, "needs_baseline_rebuild", None)
         return bool(fn()) if callable(fn) else False
 
     def measure(self, requests: list[Request], repeats: int, trace: bool) -> MeasureResult:
-        with evaluating_phase(self.tier.phase):
-            eng = self.owner.engine
+        with evaluating_phase(self.tier.phase), self._as_tier() as eng:
             if self.tier.agentx is None and hasattr(eng, "measure_requests"):
                 return eng.measure_requests(requests, repeats, trace)
             return eng.measure(requests, repeats, trace)
 
     def measure_more(self, requests: list[Request], repeats: int, trace: bool) -> MeasureResult:
-        with evaluating_phase(self.tier.phase):
-            eng = self.owner.engine
+        with evaluating_phase(self.tier.phase), self._as_tier() as eng:
             if self.tier.agentx is None and hasattr(eng, "measure_requests"):
                 return eng.measure_requests(requests, repeats, trace, skip_prefill=True)
             return eng.measure_more(requests, repeats, trace)
 
     def greedy_outputs(self, prompts: list[list[int]], max_new_tokens: int) -> list[list[int]]:
-        return self.owner.engine.greedy_outputs(prompts, max_new_tokens)
+        with self._as_tier() as eng:
+            return eng.greedy_outputs(prompts, max_new_tokens)
 
     def greedy_probe(
         self, prompts: list[list[int]], max_new_tokens: int
     ) -> tuple[list[list[int]], list[list[dict[int, float]]] | None]:
-        return self.owner.engine.greedy_probe(prompts, max_new_tokens)
+        with self._as_tier() as eng:
+            return eng.greedy_probe(prompts, max_new_tokens)
 
     def extra_correctness_probe(
         self,
@@ -292,13 +333,14 @@ class SharedEngineAdapter(Engine):
         baseline_meta: dict | None = None,
         spec_probe_seed: int = 42,
     ) -> tuple[bool, str, dict]:
-        return self.owner.engine.extra_correctness_probe(
-            prompts,
-            check_single_token=check_single_token,
-            check_sampled_speculative=check_sampled_speculative,
-            baseline_meta=baseline_meta,
-            spec_probe_seed=spec_probe_seed,
-        )
+        with self._as_tier() as eng:
+            return eng.extra_correctness_probe(
+                prompts,
+                check_single_token=check_single_token,
+                check_sampled_speculative=check_sampled_speculative,
+                baseline_meta=baseline_meta,
+                spec_probe_seed=spec_probe_seed,
+            )
 
     @property
     def is_diffusion(self) -> bool:
@@ -313,8 +355,14 @@ class SharedEngineAdapter(Engine):
         seed: int = 42,
         steps: int | None = None,
     ) -> dict:
-        with evaluating_phase(self.tier.phase):
-            return self.owner.engine.diffusion_probe(requests, seed=seed, steps=steps)
+        with evaluating_phase(self.tier.phase), self._as_tier() as eng:
+            return eng.diffusion_probe(requests, seed=seed, steps=steps)
+
+    def capture_snapshots(self, snapshot_dir: str, m_buckets: list[int]) -> dict | None:
+        with evaluating_phase(self.tier.phase), self._as_tier() as eng:
+            if eng is None:
+                return None
+            return eng.capture_snapshots(snapshot_dir, m_buckets)
 
     def health_probe(self) -> bool:
         return self.owner.engine.health_probe() if self.owner.engine is not None else False

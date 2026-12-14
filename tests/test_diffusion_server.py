@@ -727,3 +727,216 @@ def test_diffusion_remote_worker_runner_loads_media_traffic(tmp_path: Path, monk
         assert row["e2e_latency_s"] > 0
         assert row["latent_cosine"] == pytest.approx(1.0, abs=1e-4)
 
+
+# --------------------------------------------------------------------------- SharedEngineAdapter tier context
+def test_shared_engine_adapter_swaps_and_restores_tier_context():
+    from types import SimpleNamespace
+
+    from kiln.engine.base import MeasureResult
+    from kiln.server.jobs import SharedEngineAdapter
+
+    slow_tier = TierConfig(
+        name="slow",
+        workload_kind="diffusion",
+        metric="e2e_latency_s",
+        gpus=[0, 1, 2, 3, 4, 5, 6, 7],
+        port=31600,
+        max_requests=6,
+        timeout_s=3600,
+        num_inference_steps_override=None,
+    )
+    fast_tier = TierConfig(
+        name="fast",
+        workload_kind="diffusion",
+        metric="e2e_latency_s",
+        share_engine="slow",
+        gpus=[0, 1, 2, 3, 4, 5, 6, 7],
+        port=31600,
+        max_requests=4,
+        timeout_s=1800,
+        num_inference_steps_override=8,
+    )
+
+    seen: list[tuple[str, str, int | None, int, int]] = []
+
+    class _SpyEngine:
+        is_diffusion = True
+
+        def __init__(self, tier: TierConfig):
+            self.tier = tier
+            self.fail_next = False
+
+        def _record(self, op: str):
+            seen.append(
+                (
+                    op,
+                    self.tier.name,
+                    self.tier.num_inference_steps_override,
+                    self.tier.max_requests,
+                    self.tier.timeout_s,
+                )
+            )
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("boom")
+
+        def hot_reload(self, candidate_path: str) -> None:
+            self._record("hot_reload")
+
+        def teardown_candidate(self) -> None:
+            self._record("teardown_candidate")
+
+        def teardown_candidate_lazy(self) -> None:
+            self._record("teardown_candidate_lazy")
+
+        def ensure_baseline(self) -> None:
+            self._record("ensure_baseline")
+
+        def measure(self, requests, repeats: int, trace: bool) -> MeasureResult:
+            self._record("measure")
+            return MeasureResult(0.0, 0.0, 0.0, e2e_latency_s=1.0)
+
+        def measure_more(self, requests, repeats: int, trace: bool) -> MeasureResult:
+            self._record("measure_more")
+            return MeasureResult(0.0, 0.0, 0.0, e2e_latency_s=1.0)
+
+        def diffusion_probe(self, requests, *, seed: int = 42, steps: int | None = None) -> dict:
+            self._record("diffusion_probe")
+            return {"ok": True}
+
+        def capture_snapshots(self, snapshot_dir: str, m_buckets: list[int]) -> dict:
+            self._record("capture_snapshots")
+            return {"captured": True}
+
+    eng = _SpyEngine(slow_tier)
+    owner = SimpleNamespace(engine=eng, tier=slow_tier, _effective_engine_kind="vllm_omni_server")
+    adapter = SharedEngineAdapter(owner, fast_tier)
+
+    adapter.hot_reload("cand.py")
+    assert eng.tier is slow_tier
+    adapter.diffusion_probe([], seed=42, steps=None)
+    assert eng.tier is slow_tier
+    adapter.measure([], repeats=1, trace=False)
+    assert eng.tier is slow_tier
+    adapter.measure_more([], repeats=1, trace=False)
+    assert eng.tier is slow_tier
+    adapter.capture_snapshots("/tmp/snaps", [256])
+    assert eng.tier is slow_tier
+    adapter.teardown_candidate_lazy()
+    assert eng.tier is slow_tier
+    adapter.ensure_baseline()
+    assert eng.tier is slow_tier
+    adapter.teardown_candidate()
+    assert eng.tier is slow_tier
+
+    assert seen == [
+        ("hot_reload", "slow", 8, 4, 1800),
+        ("diffusion_probe", "slow", 8, 4, 1800),
+        ("measure", "slow", 8, 4, 1800),
+        ("measure_more", "slow", 8, 4, 1800),
+        ("capture_snapshots", "slow", 8, 4, 1800),
+        ("teardown_candidate_lazy", "slow", 8, 4, 1800),
+        ("ensure_baseline", "slow", 8, 4, 1800),
+        ("teardown_candidate", "slow", 8, 4, 1800),
+    ]
+
+    # Exception safety: tier must still be restored to owner tier.
+    eng.fail_next = True
+    with pytest.raises(RuntimeError, match="boom"):
+        adapter.measure([], repeats=1, trace=False)
+    assert eng.tier is slow_tier
+
+    # Borrower with omitted topology fields preserves owner gpus/port/engine_overrides.
+    owner_with_ov = TierConfig(
+        name="slow",
+        workload_kind="diffusion",
+        metric="e2e_latency_s",
+        gpus=[0, 1],
+        port=31600,
+        engine_overrides={"tensor_parallel_size": 2},
+        timeout_s=3600,
+    )
+    borrower_minimal = TierConfig(
+        name="fast",
+        workload_kind="diffusion",
+        metric="e2e_latency_s",
+        share_engine="slow",
+        num_inference_steps_override=8,
+        timeout_s=900,
+    )
+    observed_tiers: list[TierConfig] = []
+    eng2 = _SpyEngine(owner_with_ov)
+    eng2.measure = lambda reqs, reps, trace: (observed_tiers.append(eng2.tier), MeasureResult(0.0, 0.0, 0.0, e2e_latency_s=1.0))[1]
+    adapter2 = SharedEngineAdapter(SimpleNamespace(engine=eng2, tier=owner_with_ov), borrower_minimal)
+    adapter2.measure([], repeats=1, trace=False)
+    assert eng2.tier is owner_with_ov
+    assert len(observed_tiers) == 1
+    assert observed_tiers[0].name == "slow"
+    assert observed_tiers[0].num_inference_steps_override == 8
+    assert observed_tiers[0].timeout_s == 900
+    assert observed_tiers[0].gpus == [0, 1]
+    assert observed_tiers[0].port == 31600
+    assert observed_tiers[0].engine_overrides == {"tensor_parallel_size": 2}
+
+
+def test_shared_diffusion_tiers_apply_borrower_step_override_end_to_end(tmp_path: Path):
+    traffic = tmp_path / "media_32.jsonl"
+    synth_media_traffic(traffic, n=6, task="t2va", width=768, height=512, num_frames=49, fps=24, steps=32)
+
+    run = RunConfig(
+        name="diff_shared_steps",
+        engine=EngineConfig(kind="mock", model="minimax-h3"),
+        traffic_file=str(traffic),
+        workdir=str(tmp_path),
+        micro=MicroConfig(enabled=False),
+        tiers=[
+            TierConfig(
+                name="fast",
+                workload_kind="diffusion",
+                metric="e2e_latency_s",
+                share_engine="slow",
+                max_requests=4,
+                num_inference_steps_override=8,
+                repeats=2,
+            ),
+            TierConfig(
+                name="slow",
+                workload_kind="diffusion",
+                metric="e2e_latency_s",
+                max_requests=6,
+                num_inference_steps_override=None,
+                repeats=2,
+                lazy_baseline=True,
+            ),
+        ],
+    )
+    reqs = load_media_traffic(str(traffic))
+    mgr = JobManager(run, reqs)
+    slow_w = mgr.tiers["slow"]
+    fast_w = mgr.tiers["fast"]
+    slow_w._boot()
+    fast_w._boot()
+    try:
+        cand = "SPEEDUP = 1.5\n"
+        j_fast = mgr.submit("agent_1", "fast", cand)
+        fast_w.execute_job(j_fast)
+        assert j_fast.status == "done", j_fast.error
+        assert slow_w.engine.tier.name == "slow"
+        assert slow_w.engine.tier.num_inference_steps_override is None
+
+        j_slow = mgr.submit("agent_1", "slow", cand)
+        slow_w.execute_job(j_slow)
+        assert j_slow.status == "done", j_slow.error
+        assert slow_w.engine.tier.name == "slow"
+        assert slow_w.engine.tier.num_inference_steps_override is None
+
+        # fast ran 8 steps while slow ran 32 steps, so fast e2e must be substantially shorter than slow e2e.
+        assert fast_w.baseline_tps is not None and slow_w.baseline_tps is not None
+        assert fast_w.baseline_tps < slow_w.baseline_tps * 0.55
+        assert j_fast.e2e_latency_s < j_slow.e2e_latency_s * 0.55
+        assert 1.35 <= j_fast.speedup <= 1.65
+        assert 1.35 <= j_slow.speedup <= 1.65
+    finally:
+        slow_w.engine.shutdown()
+
+

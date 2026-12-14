@@ -1,0 +1,30 @@
+kiln/server/jobs.py
+  h_7339bf36ecd0bc 20,241-277,283-284,287-288,291-293,296-299,306,312,318-319,324-325,336-343,358-365
+tests/test_diffusion_server.py
+  h_7339bf36ecd0bc 730-942
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1ccb8e8a7229cae8d3c23abc24f9ca1fbcfc5afb",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0cbec2befde2c8": 1,
+    "t_2e66d412ae9674": 1,
+    "t_4220898b140db0": 1,
+    "t_4570bd1aa21c08": 1,
+    "t_7563c78fae2a62": 1,
+    "t_8dc80c465cd403": 1,
+    "t_908f2e9eb37679": 1,
+    "t_9b9d0173243e40": 1,
+    "t_c63fb70e7e5f6e": 1,
+    "t_d39245d931573a": 1,
+    "t_d65e71dd74a68d": 1,
+    "t_e8f2219a37e46a": 1
+  }
+}

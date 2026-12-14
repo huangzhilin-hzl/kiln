@@ -1,0 +1,36 @@
+README.md
+  s_8cbbd885fe721d::t_877d47a1e5706d 60-63
+configs/minimax_h3_2gpu_vllm_omni.yaml
+  s_8cbbd885fe721d::t_0f6f0d1fc08b4c 1-106
+configs/minimax_h3_b300_vllm_omni.yaml
+  s_8cbbd885fe721d::t_b5169a73c5a9d7 1-111
+configs/minimax_h3_h20_3e_vllm_omni.yaml
+  s_8cbbd885fe721d::t_da8232a49053cf 1-107
+configs/minimax_h3_vllm_omni.yaml
+  s_8cbbd885fe721d::t_236515e6e4c706 20,25,28-29,33-34
+tests/test_diffusion_agents_configs.py
+  s_8cbbd885fe721d::t_a29de6c75f4ae0 83-146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ce7868f5cd98bbdfa90ec005c18000fc7d356697",
+  "prompts": {},
+  "sessions": {
+    "s_8cbbd885fe721d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27379-ece6-7c73-9790-776ee8834fbf",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_3c38c4f40386ae": 1,
+    "t_84a618b36dba5f": 1,
+    "t_a75b53ab04cf54": 1,
+    "t_b0488afdb9e644": 1,
+    "t_cf1c56c2851e07": 1
+  }
+}

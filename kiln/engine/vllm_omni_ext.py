@@ -66,6 +66,8 @@ _DIT_VARIANT_ATTRS: tuple[str, ...] = (
     "ref2va",
     "i2v",
     "t2v",
+    "transformers_ref",
+    "transformer_ref",
     "transformer_2",
     "transformer_high",
     "transformer_low",
@@ -108,6 +110,8 @@ _SCHEDULER_ATTRS: tuple[str, ...] = (
 _CACHE_BACKEND_ATTRS: tuple[str, ...] = (
     "cache_backend",
     "cache_manager",
+    "_cache_dit_runtime",
+    "cache_dit_runtime",
     "cache_dit",
     "cachedit",
     "teacache",
@@ -117,6 +121,7 @@ _CACHE_BACKEND_ATTRS: tuple[str, ...] = (
     "taylorseer",
 )
 _OFFLOAD_MANAGER_ATTRS: tuple[str, ...] = (
+    "offload_backend",
     "offload_manager",
     "dlo_manager",
     "layerwise_offload_manager",
@@ -126,6 +131,8 @@ _OFFLOAD_MANAGER_ATTRS: tuple[str, ...] = (
 _OMNI_CACHE_MAP_ATTRS: tuple[str, ...] = (
     "exact_projection_cache",
     "reference_kv_cache",
+    "prompt_embed_cache",
+    "_prompt_embed_cache",
     "prompt_embeds_cache",
     "prompt_embedding_cache",
     "text_embedding_cache",
@@ -133,6 +140,7 @@ _OMNI_CACHE_MAP_ATTRS: tuple[str, ...] = (
     "conditioning_cache",
     "modulation_cache",
     "adaln_cache",
+    "latent_cache",
     "teacache_state",
     "cache_dit_state",
     "residual_cache",
@@ -142,10 +150,12 @@ _OMNI_CACHE_MAP_ATTRS: tuple[str, ...] = (
 _OMNI_EXPLICIT_RESET_METHODS: tuple[str, ...] = (
     "reset_cache_dit",
     "reset_teacache",
+    "clear_prompt_embed_cache",
     "clear_prompt_cache",
     "clear_prompt_embedding_cache",
     "clear_reference_kv_cache",
     "clear_exact_projection_cache",
+    "_clear_adaln_caches",
     "reset_omni_cache",
     "reset_diffusion_cache",
 )
@@ -207,12 +217,91 @@ def _iter_submodules_safe(root: Any):
     yield root
 
 
-def _invoke_graph_hook(fn: Any, *, runner: Any, pipeline: Any, dit: Any) -> Any:
-    """Invoke a graph release/recapture hook with 0 args or the matching context arg."""
+def _resolve_graph_hook_param(
+    param: inspect.Parameter,
+    *,
+    hook_name: str,
+    runner: Any,
+    pipeline: Any,
+    dit: Any,
+    od_config: Any,
+    graph_runner: Any,
+    reason: str,
+) -> tuple[bool, Any]:
+    """Map one required parameter of a graph hook by name/annotation, or signal skip."""
+    pname = param.name.lower()
+    annot = (
+        str(param.annotation).lower()
+        if param.annotation is not inspect.Parameter.empty
+        else ""
+    )
+    eff_hook = hook_name.lower()
+
+    if (
+        "reason" in pname
+        or "msg" in pname
+        or "message" in pname
+        or annot in ("str", "<class 'str'>")
+    ):
+        return True, str(reason)
+
+    if (
+        "od_config" in pname
+        or "diffusion_config" in pname
+        or "omni_config" in pname
+        or pname in ("config", "cfg")
+    ):
+        return True, od_config
+
+    if "pipe" in pname:
+        return True, (pipeline if pipeline is not None else runner)
+
+    if "dit" in pname or "model" in pname or "transformer" in pname:
+        return True, (dit if dit is not None else (pipeline if pipeline is not None else runner))
+
+    if (
+        "graph_runner" in pname
+        or "graphed" in pname
+        or "graphedforward" in annot
+        or (eff_hook == "release_denoise_graphs_after_denoise" and "runner" in pname)
+    ):
+        if graph_runner is not None:
+            return True, graph_runner
+        if runner is not None and hasattr(runner, "num_graphs"):
+            return True, runner
+        return True, None
+
+    if "runner" in pname:
+        return True, (runner if runner is not None else pipeline)
+
+    return False, None
+
+
+def _invoke_graph_hook(
+    fn: Any,
+    *,
+    runner: Any,
+    pipeline: Any,
+    dit: Any,
+    od_config: Any = None,
+    graph_runner: Any = None,
+    reason: str = "kiln_hot_reload",
+    hook_name: str = "",
+) -> Any:
+    """Invoke a graph release/recapture hook safely according to its inspected signature.
+
+    Matches `vllm_omni/diffusion/graph.py` signatures:
+    - `invalidate_denoise_graphs(reason: str)` -> passes string `reason` (never `runner`).
+    - `release_denoise_graphs_after_denoise(od_config, runner: GraphedForward | None)` ->
+      passes `(od_config, graph_runner)` (never `(runner, pipeline)`).
+    - Zero-arg hooks -> calls `fn()`.
+    - Unknown/incompatible required parameters -> skips safely instead of crashing.
+    """
+    eff_hook = (hook_name or _safe_getattr(fn, "__name__", "") or "").strip()
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
-        return fn()
+        return None
 
     req_pos = [
         p
@@ -220,16 +309,48 @@ def _invoke_graph_hook(fn: Any, *, runner: Any, pipeline: Any, dit: Any) -> Any:
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
         and p.default is inspect.Parameter.empty
     ]
-    if not req_pos:
+    req_kw = [
+        p
+        for p in sig.parameters.values()
+        if p.kind == inspect.Parameter.KEYWORD_ONLY
+        and p.default is inspect.Parameter.empty
+    ]
+    if not req_pos and not req_kw:
         return fn()
-    if len(req_pos) == 1:
-        pname = req_pos[0].name.lower()
-        if "pipe" in pname:
-            return fn(pipeline if pipeline is not None else runner)
-        if "dit" in pname or "model" in pname or "transformer" in pname:
-            return fn(dit if dit is not None else (pipeline if pipeline is not None else runner))
-        return fn(runner if runner is not None else pipeline)
-    return fn(runner, pipeline)
+
+    pos_args: list[Any] = []
+    for p in req_pos:
+        ok, val = _resolve_graph_hook_param(
+            p,
+            hook_name=eff_hook,
+            runner=runner,
+            pipeline=pipeline,
+            dit=dit,
+            od_config=od_config,
+            graph_runner=graph_runner,
+            reason=reason,
+        )
+        if not ok:
+            return None
+        pos_args.append(val)
+
+    kw_args: dict[str, Any] = {}
+    for p in req_kw:
+        ok, val = _resolve_graph_hook_param(
+            p,
+            hook_name=eff_hook,
+            runner=runner,
+            pipeline=pipeline,
+            dit=dit,
+            od_config=od_config,
+            graph_runner=graph_runner,
+            reason=reason,
+        )
+        if not ok:
+            return None
+        kw_args[p.name] = val
+
+    return fn(*pos_args, **kw_args)
 
 
 def _to_numpy_if_array_like(val: Any) -> np.ndarray | None:
@@ -343,7 +464,16 @@ class OmniHotReloadExt:
         if pipeline is None and runner_model is not None:
             if any(
                 _safe_getattr(runner_model, attr, None) is not None
-                for attr in ("dit", "transformer", "video_vae", "audio_vae", "vae", "text_encoder", "scheduler")
+                for attr in (
+                    "dit",
+                    "transformer",
+                    "transformers_ref",
+                    "video_vae",
+                    "audio_vae",
+                    "vae",
+                    "text_encoder",
+                    "scheduler",
+                )
             ):
                 pipeline = runner_model
 
@@ -715,11 +845,18 @@ class OmniHotReloadExt:
         cg_mgr = _safe_getattr(runner, "cudagraph_manager", None)
         graphs = _safe_getattr(cg_mgr, "graphs", None)
         denoise_graphs = _first_attr((runner, omni_ctx.pipeline, omni_ctx.dit), ("denoise_graphs", "_denoise_graphs"))
+        graph_runner = _first_attr(
+            (omni_ctx.pipeline, runner, omni_ctx.dit, self),
+            ("_denoise_graph_runner", "denoise_graph_runner"),
+        )
         num_graphs = 0
         if isinstance(graphs, Mapping):
             num_graphs += len(graphs)
         if isinstance(denoise_graphs, Mapping):
             num_graphs += len(denoise_graphs)
+        gr_num = _safe_getattr(graph_runner, "num_graphs", None)
+        if isinstance(gr_num, int) and not isinstance(gr_num, bool) and gr_num > 0:
+            num_graphs += gr_num
 
         return {
             "engine": "vllm_omni",
@@ -993,10 +1130,25 @@ class OmniHotReloadExt:
         except Exception:
             return None
 
+    def _kiln_graph_hook_context(self, omni_ctx: OmniContext) -> tuple[Any, Any]:
+        runner = _safe_getattr(self, "model_runner", None)
+        pipeline = omni_ctx.pipeline
+        dit = omni_ctx.dit
+        od_config = _first_attr(
+            (self, runner, pipeline),
+            ("od_config", "diffusion_config", "omni_config"),
+        )
+        graph_runner = _first_attr(
+            (pipeline, runner, dit, self),
+            ("_denoise_graph_runner", "denoise_graph_runner"),
+        )
+        return od_config, graph_runner
+
     def _kiln_release_omni_graphs(self, omni_ctx: OmniContext) -> None:
         runner = _safe_getattr(self, "model_runner", None)
         pipeline = omni_ctx.pipeline
         dit = omni_ctx.dit
+        od_config, graph_runner = self._kiln_graph_hook_context(omni_ctx)
         graph_mod = self._kiln_load_omni_graph_module()
 
         called_hooks: set[tuple[int, str]] = set()
@@ -1010,7 +1162,16 @@ class OmniHotReloadExt:
                     if key in called_hooks:
                         continue
                     called_hooks.add(key)
-                    _invoke_graph_hook(fn, runner=runner, pipeline=pipeline, dit=dit)
+                    _invoke_graph_hook(
+                        fn,
+                        runner=runner,
+                        pipeline=pipeline,
+                        dit=dit,
+                        od_config=od_config,
+                        graph_runner=graph_runner,
+                        reason="kiln_hot_reload",
+                        hook_name=hook_name,
+                    )
 
         # Standard vLLM `cudagraph_manager` & CUDAGraphWrapper fallback.
         seen_mgrs: set[int] = set()
@@ -1086,6 +1247,7 @@ class OmniHotReloadExt:
         runner = _safe_getattr(self, "model_runner", None)
         pipeline = omni_ctx.pipeline
         dit = omni_ctx.dit
+        od_config, graph_runner = self._kiln_graph_hook_context(omni_ctx)
 
         for owner in (runner, pipeline, dit, graph_mod):
             if owner is None:
@@ -1093,7 +1255,15 @@ class OmniHotReloadExt:
             for pool_hook in ("switch_to_fresh_graph_pool", "fresh_graph_pool", "reset_graph_pool"):
                 fn = _safe_getattr(owner, pool_hook, None)
                 if callable(fn):
-                    _invoke_graph_hook(fn, runner=runner, pipeline=pipeline, dit=dit)
+                    _invoke_graph_hook(
+                        fn,
+                        runner=runner,
+                        pipeline=pipeline,
+                        dit=dit,
+                        od_config=od_config,
+                        graph_runner=graph_runner,
+                        hook_name=pool_hook,
+                    )
 
         try:
             from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
@@ -1134,6 +1304,7 @@ class OmniHotReloadExt:
         runner = _safe_getattr(self, "model_runner", None)
         pipeline = omni_ctx.pipeline
         dit = omni_ctx.dit
+        od_config, graph_runner = self._kiln_graph_hook_context(omni_ctx)
         graph_mod = self._kiln_load_omni_graph_module()
 
         unlocked = False
@@ -1154,7 +1325,15 @@ class OmniHotReloadExt:
                 for hook_name in _DENOISE_GRAPH_RECAPTURE_HOOKS:
                     fn = _safe_getattr(owner, hook_name, None)
                     if callable(fn):
-                        _invoke_graph_hook(fn, runner=runner, pipeline=pipeline, dit=dit)
+                        _invoke_graph_hook(
+                            fn,
+                            runner=runner,
+                            pipeline=pipeline,
+                            dit=dit,
+                            od_config=od_config,
+                            graph_runner=graph_runner,
+                            hook_name=hook_name,
+                        )
                         return
             # Fallback to cudagraph_manager capture methods if present.
             for owner in (runner, pipeline, dit):
@@ -1194,7 +1373,31 @@ class OmniHotReloadExt:
                     fn()
                     cleared.append(f"{label}.{mname}")
                     return
-            for sub_attr in ("cache", "state", "entries", "store"):
+            # Handle vLLM-Omni `RequestScopedCacheDiTRuntime` (`pipeline._cache_dit_runtime`):
+            # `disable()` cleanly strips candidate-tainted Cache-DiT hooks and clears `_backend`,
+            # allowing the next request's `.prepare(...)` to re-install cleanly.
+            inner_backend = _safe_getattr(obj, "_backend", None)
+            disable_fn = _safe_getattr(obj, "disable", None)
+            is_enabled_attr = _safe_getattr(obj, "is_enabled", False)
+            is_enabled_val = bool(is_enabled_attr() if callable(is_enabled_attr) else is_enabled_attr)
+            if callable(disable_fn) and (is_enabled_val or inner_backend is not None):
+                try:
+                    sig = inspect.signature(disable_fn)
+                    req_pos = [
+                        p
+                        for p in sig.parameters.values()
+                        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                        and p.default is inspect.Parameter.empty
+                    ]
+                except (TypeError, ValueError):
+                    req_pos = []
+                if not req_pos:
+                    disable_fn()
+                    cleared.append(f"{label}.disable")
+                    return
+            if inner_backend is not None and inner_backend is not obj:
+                _reset_cache_obj(f"{label}._backend", inner_backend)
+            for sub_attr in ("cache", "state", "entries", "store", "_store"):
                 sub = _safe_getattr(obj, sub_attr, None)
                 if isinstance(sub, (dict, list, set)):
                     sub.clear()

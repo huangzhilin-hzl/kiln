@@ -109,8 +109,10 @@ def test_minimax_h3_vllm_omni_hardware_configs_build_upstream_launch_specs():
         idx = cmd.index(pair[0])
         assert cmd[idx + 1] == pair[1]
     assert "--vae-use-tiling" in cmd
+    assert "--enable-diffusion-pipeline-profiler" in cmd
     cache_cfg = json.loads(cmd[cmd.index("--cache-config") + 1])
-    assert cache_cfg["minimax_h3_adaln_cache_mb"] == 2048
+    assert cache_cfg["minimax_h3_adaln_cache"] is True
+    assert "minimax_h3_adaln_cache_mb" not in cache_cfg
     assert env["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
     assert env["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] == "1800"
 
@@ -125,6 +127,10 @@ def test_minimax_h3_vllm_omni_hardware_configs_build_upstream_launch_specs():
     assert h20_cmd[h20_cmd.index("--diffusion-attention-backend") + 1] == "FLASH_ATTN"
     assert h20_cmd[h20_cmd.index("--vae-parallel-mode") + 1] == "tile"
     assert "--vae-use-tiling" in h20_cmd
+    assert "--enable-diffusion-pipeline-profiler" in h20_cmd
+    h20_cache_cfg = json.loads(h20_cmd[h20_cmd.index("--cache-config") + 1])
+    assert h20_cache_cfg["minimax_h3_adaln_cache"] is True
+    assert "minimax_h3_adaln_cache_mb" not in h20_cache_cfg
     assert h20_env["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] == "3600"
 
     # 3. 2-GPU 80GB TP2 + text_encoder layerwise offload (shared engine)

@@ -14,9 +14,11 @@
 #     `vae_parallel_mode: tile`, `vae_use_tiling: true`, `cfg_parallel_size: 1`.
 #   - `diffusion_attention_backend: FLASH_ATTN` (SM90 FlashAttention-3); regional `torch.compile`
 #     stays enabled (omit `enforce_eager`).
-#   - `cache_config.minimax_h3_adaln_cache_mb: 2048` prevents 50-step AdaLN cache thrashing.
+#   - `cache_config.minimax_h3_adaln_cache: true` enables exact AdaLN projection reuse.
+#   - `enable_diffusion_pipeline_profiler: true` + `sync_video_endpoint: true` expose real
+#     `X-Stage-Durations` / `X-Inference-Time-S` / `X-Peak-Memory-MB` headers on `/v1/videos/sync`.
 #   - Optional lossy acceleration (requires `allow_lossy_diffusion: true` in `correctness`):
-#       * FL2VA TeaCache: `cache_backend: tea_cache`, `cache_config: {rel_l1_thresh: 0.17, minimax_h3_adaln_cache_mb: 2048}`
+#       * FL2VA TeaCache: `cache_backend: tea_cache`, `cache_config: {rel_l1_thresh: 0.17, minimax_h3_adaln_cache: true}`
 #       * Cache-DiT: `cache_backend: cache_dit` (do not combine with `tea_cache`; keep `max_continuous_cached_steps <= 4` if TaylorSeer order 2 is enabled).
 #
 # Layout:
@@ -44,8 +46,10 @@ engine:
     cfg_parallel_size: 1
     diffusion_attention_backend: FLASH_ATTN
     quantization: fp8
+    enable_diffusion_pipeline_profiler: true
+    sync_video_endpoint: true
     cache_config:
-      minimax_h3_adaln_cache_mb: 2048
+      minimax_h3_adaln_cache: true
     trust_remote_code: true
 tiers:
   - name: fast

@@ -16,8 +16,9 @@
 #     for opt-in lossy SAGE FP8 Q/K + Skip-Softmax (`threshold: 0.05, disabled_until_timestep: 0.97`).
 #   - Do NOT pass `enforce_eager: true`: regional `torch.compile` is enabled by default for the
 #     50 repeated DiT blocks (treat the first request as compile warmup).
-#   - `cache_config.minimax_h3_adaln_cache_mb: 2048`: default 256 MiB cannot hold both the 8-step
-#     fast schedule and the ~970 MiB 50-step slow schedule, avoiding ~3s/req AdaLN recomputation.
+#   - `cache_config.minimax_h3_adaln_cache: true` enables exact AdaLN conditioning projection reuse.
+#   - `enable_diffusion_pipeline_profiler: true` + `sync_video_endpoint: true` expose per-stage
+#     timings on blocking `/v1/videos/sync`.
 #   - `cfg_parallel_size: 1`: mandatory because MiniMax-H3 is CFG-distilled (>1 is rejected).
 #   - Keep request mode (`--step-execution` off): H3 denoise steps are compute-bound long-sequence
 #     dense GEMMs where co-batching increases mean latency and disables `cache_backend`.
@@ -48,8 +49,10 @@ engine:
     vae_use_tiling: true
     cfg_parallel_size: 1
     diffusion_attention_backend: TRTLLM_ATTN
+    enable_diffusion_pipeline_profiler: true
+    sync_video_endpoint: true
     cache_config:
-      minimax_h3_adaln_cache_mb: 2048
+      minimax_h3_adaln_cache: true
     trust_remote_code: true
 tiers:
   - name: fast

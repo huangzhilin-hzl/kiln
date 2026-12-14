@@ -911,25 +911,30 @@ def test_vllm_omni_server_measure_probe_trace_fallback_and_snapshots(tmp_path: P
                     return _FakeResponse(200, json_body={"results": [{"snapshots": [{"id": "dit_block_M4096"}]}]})
                 return _FakeResponse(200, json_body={"results": [{"secs": 0.01, "baseline_graphs_valid": True}]})
 
-            # Media endpoints
-            payload = kwargs.get("json", {})
+            # Media endpoints (multipart for video endpoints, JSON for image endpoint)
+            if "files" in kwargs:
+                payload: dict[str, Any] = {}
+                for fname, fval in kwargs["files"]:
+                    if isinstance(fval, tuple) and len(fval) == 2 and fval[0] is None:
+                        payload[fname] = fval[1]
+                if "extra_params" in payload:
+                    payload["extra_params_parsed"] = json.loads(payload["extra_params"])
+            else:
+                payload = kwargs.get("json", {})
             posted_payloads.append(payload)
-            if url.endswith("/v1/videos"):
-                # Simulate 404 -> automatic fallback to /v1/videos/sync!
-                return _FakeResponse(404)
             if url.endswith("/v1/videos/sync"):
                 return _FakeResponse(
                     200,
                     json_body={
                         "stage_ms": {"text_encode": 100.0, "denoise": 1600.0, "vae_decode": 0.0},
-                        "num_steps": payload.get("num_inference_steps", 8),
+                        "num_steps": int(payload.get("num_inference_steps", 8)),
                         "video_frames": serialize_probe_value(frames),
                         "audio": serialize_probe_value(audio),
                         "media_contract": {
-                            "width": payload["width"],
-                            "height": payload["height"],
-                            "fps": payload["fps"],
-                            "frames": payload["num_frames"],
+                            "width": int(payload["width"]),
+                            "height": int(payload["height"]),
+                            "fps": float(payload["fps"]),
+                            "frames": int(payload["num_frames"]),
                             "audio_sample_rate": 24000,
                             "audio_channels": 1,
                         },
@@ -971,14 +976,16 @@ def test_vllm_omni_server_measure_probe_trace_fallback_and_snapshots(tmp_path: P
         )
     ]
     m = eng.measure(reqs, repeats=3, trace=True)
-    # Tier overrides honored in outgoing payload
-    sync_payloads = [p for p in posted_payloads if p.get("task") == "fl2va"]
+    # Tier overrides honored in outgoing multipart payload
+    sync_payloads = [
+        p for p in posted_payloads if p.get("extra_params_parsed", {}).get("task") == "fl2va"
+    ]
     assert sync_payloads
-    assert sync_payloads[0]["num_inference_steps"] == 8
-    assert sync_payloads[0]["width"] == 512 and sync_payloads[0]["height"] == 320
-    assert sync_payloads[0]["num_frames"] == 24
-    assert sync_payloads[0]["skip_vae_decode"] is True
-    assert sync_payloads[0]["output_type"] == "latent"
+    assert int(sync_payloads[0]["num_inference_steps"]) == 8
+    assert int(sync_payloads[0]["width"]) == 512 and int(sync_payloads[0]["height"]) == 320
+    assert int(sync_payloads[0]["num_frames"]) == 24
+    assert sync_payloads[0]["extra_params_parsed"]["skip_vae_decode"] is True
+    assert sync_payloads[0]["extra_params_parsed"]["output_type"] == "latent"
 
     # Metrics: median of [2.0, 2.2, 2.1] == 2.1s; media_dur_s = 24 / 24 = 1.0s
     assert m.runs_latency_s == pytest.approx([2.0, 2.2, 2.1])
@@ -1143,13 +1150,17 @@ def test_vllm_omni_server_concurrent_measure_http_profile_and_rpc_unsupported_pr
                     # Simulate bare worker returning supported=False -> HTTP latents still work!
                     return _FakeResponse(200, json_body={"results": [{"supported": False}]})
                 return _FakeResponse(200, json_body={"results": [{}]})
-            if url.endswith("/v1/videos"):
-                payload = kwargs["json"]
+            if url.endswith("/v1/videos/sync"):
+                form_map = {
+                    fname: fval[1]
+                    for fname, fval in kwargs.get("files", ())
+                    if isinstance(fval, tuple) and len(fval) == 2 and fval[0] is None
+                }
                 return _FakeResponse(
                     200,
                     json_body={
                         "stage_ms": {"denoise": 1000.0},
-                        "num_steps": payload.get("num_inference_steps", 10),
+                        "num_steps": int(form_map.get("num_inference_steps", 10)),
                         "latents": {"video": serialize_probe_value(lat_http)},
                     },
                 )

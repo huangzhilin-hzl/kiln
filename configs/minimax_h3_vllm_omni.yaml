@@ -30,8 +30,10 @@ engine:
     cfg_parallel_size: 1
     diffusion_attention_backend: FLASH_ATTN
     quantization: fp8
+    enable_diffusion_pipeline_profiler: true
+    sync_video_endpoint: true
     cache_config:
-      minimax_h3_adaln_cache_mb: 2048
+      minimax_h3_adaln_cache: true
     trust_remote_code: true
 tiers:
   - name: fast

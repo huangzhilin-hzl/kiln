@@ -1,0 +1,107 @@
+# MiniMax-H3 (33B dense DiT, 50 layers, 56 heads x 96, CFG-distilled, ~134 GiB BF16/partition)
+# on NVIDIA H20-3e GPUs (Hopper SM90, 141 GB HBM3e/GPU, 148 BF16 / 296 FP8 TFLOPS, NVLink)
+# via vLLM-Omni (`vllm serve <model> --omni`).
+#
+# Deployment strategy (aligned with `vllm-project/vllm-omni/recipes/MiniMaxAI/MiniMax-H3.md`):
+#   - `quantization: fp8`: online dynamic FP8 on DiT + Qwen3-VL decoder linears (vision tower,
+#     norms, RoPE, VAEs, and FP32 patch/timestep/output heads stay high precision). Unlocks
+#     2x SM90 FP8 Tensor Core throughput on H20-3e and cuts resident HBM peak ~22%, allowing
+#     pure USP=4 with ZERO CPU/layerwise offload inside 141 GB HBM3e.
+#     (For strict BF16 parity on 141 GB H20-3e / H200, remove `quantization: fp8` — single
+#     `fl2va` partition + `text_encoder_tp_size: 4` still fits resident at ~105-115 GB/GPU.)
+#   - `task_type: fl2va` (serves T2VA + FL2VA; switch to `ref2va` for reference-conditioned runs).
+#   - `num_gpus: 4`, `usp: 4`, `ring: 1`, `text_encoder_tp_size: 4`, `vae_patch_parallel_size: 4`,
+#     `vae_parallel_mode: tile`, `vae_use_tiling: true`, `cfg_parallel_size: 1`.
+#   - `diffusion_attention_backend: FLASH_ATTN` (SM90 FlashAttention-3); regional `torch.compile`
+#     stays enabled (omit `enforce_eager`).
+#   - `cache_config.minimax_h3_adaln_cache_mb: 2048` prevents 50-step AdaLN cache thrashing.
+#   - Optional lossy acceleration (requires `allow_lossy_diffusion: true` in `correctness`):
+#       * FL2VA TeaCache: `cache_backend: tea_cache`, `cache_config: {rel_l1_thresh: 0.17, minimax_h3_adaln_cache_mb: 2048}`
+#       * Cache-DiT: `cache_backend: cache_dit` (do not combine with `tea_cache`; keep `max_continuous_cached_steps <= 4` if TaylorSeer order 2 is enabled).
+#
+# Layout:
+#   - Default 1x8 H20-3e concurrent mode: `fast` on GPUs 0-3 (port 8300, 8-step) + `slow` on GPUs 4-7 (port 8301, 50-step).
+#   - For 8-GPU single shared instance (lower single-request latency): set `num_gpus: 8`,
+#     `tensor_parallel_size: 2`, `usp: 4` (or `usp: 8`), `text_encoder_tp_size: 8`,
+#     `vae_patch_parallel_size: 8`, `fast.share_engine: slow`, `gpus: [0,1,2,3,4,5,6,7]`.
+name: minimax-h3-h20-3e-vllm-omni
+engine:
+  kind: vllm_omni_server
+  model: MiniMaxAI/MiniMax-H3
+  env:
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+    VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "3600"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  extra_args:
+    task_type: fl2va
+    num_gpus: 4
+    usp: 4
+    ring: 1
+    text_encoder_tp_size: 4
+    vae_patch_parallel_size: 4
+    vae_parallel_mode: tile
+    vae_use_tiling: true
+    cfg_parallel_size: 1
+    diffusion_attention_backend: FLASH_ATTN
+    quantization: fp8
+    cache_config:
+      minimax_h3_adaln_cache_mb: 2048
+    trust_remote_code: true
+tiers:
+  - name: fast
+    engine_kind: vllm_omni_server
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    gpus: [0, 1, 2, 3]
+    port: 8300
+    max_requests: 4
+    num_inference_steps_override: 8
+    repeats: 3
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 1800
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: vllm_omni_server
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    gpus: [4, 5, 6, 7]
+    port: 8301
+    max_requests: 6
+    repeats: 2
+    trace_kernels: false
+    lazy_baseline: true
+    final_cold_retest: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    idle_auto_promote_require_certified: true
+traffic_file: traffic/sample_diffusion.jsonl
+correctness:
+  diffusion_seed: 42
+  num_prompts: 2
+  min_latent_cosine: 0.995
+  max_latent_rmse: 0.05
+  min_ssim: 0.98
+  lossy_min_ssim: 0.92
+  min_audio_snr_db: 20.0
+  max_audio_mel_l1: 0.15
+  allow_lossy_diffusion: false
+micro:
+  m_buckets: [256, 1024, 4096, 16384, 32768, 65536]
+  max_snapshot_mb: 256.0
+hw_profile: profiles/h20_3e_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

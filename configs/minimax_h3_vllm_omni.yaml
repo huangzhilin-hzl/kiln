@@ -17,15 +17,21 @@ engine:
   model: MiniMaxAI/MiniMax-H3
   env:
     VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+    VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "1800"
   extra_args:
     task_type: fl2va
     num_gpus: 4
     usp: 4
+    ring: 1
     text_encoder_tp_size: 4
     vae_patch_parallel_size: 4
+    vae_parallel_mode: tile
+    vae_use_tiling: true
     cfg_parallel_size: 1
     diffusion_attention_backend: FLASH_ATTN
     quantization: fp8
+    cache_config:
+      minimax_h3_adaln_cache_mb: 2048
     trust_remote_code: true
 tiers:
   - name: fast

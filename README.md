@@ -57,7 +57,10 @@ Keep `.venv-agentx/bin` on `PATH` (or set `agentx.binary` in the slow tier confi
 |---|---|
 | `configs/mock.yaml` | CPU dry run (no GPU) |
 | `configs/mock_diffusion.yaml` | CPU dry run for Diffusion/Omni (`e2e_latency_s`, no GPU) |
-| `configs/minimax_h3_vllm_omni.yaml` | 4-GPU vLLM-Omni MiniMax-H3 (`fl2va`, USP=4, FP8, 8-step `fast` + full-step `slow` + cold retest) |
+| `configs/minimax_h3_vllm_omni.yaml` | Generic 4-GPU vLLM-Omni MiniMax-H3 (`fl2va`, USP=4, FP8, `tile` VAE, 2 GiB AdaLN cache) |
+| `configs/minimax_h3_b300_vllm_omni.yaml` | 1×8 B300 concurrent 4+4 vLLM-Omni MiniMax-H3 (BF16 no-offload, USP=4, `TRTLLM_ATTN`, regional compile, `tile` VAE, 2 GiB AdaLN cache) |
+| `configs/minimax_h3_h20_3e_vllm_omni.yaml` | 1×8 H20-3e concurrent 4+4 vLLM-Omni MiniMax-H3 (online FP8 no-offload, USP=4, `FLASH_ATTN`, regional compile, `tile` VAE) |
+| `configs/minimax_h3_2gpu_vllm_omni.yaml` | 2-GPU 80 GB (A100/H100) TP2 + `text_encoder` layerwise offload (w/ drop-in 2× RTX 5090/4090 DLO override notes) |
 | `configs/minimax_h3_sglang_diffusion.yaml` | 4-GPU SGLang Diffusion MiniMax-H3 (`MiniMaxH3Pipeline`, SP=4/Ulysses=4, FP8, 8-step `fast` + full-step `slow` + cold retest) |
 | `configs/llama1b_vllm.yaml` / `configs/llama1b_sglang.yaml` | 2-GPU vLLM or SGLang (`fast` + `slow`) |
 | `configs/dsv41_flash_h20_1node.yaml` | 1×8 H20-3e, shared TP8 `vllm serve` (recommended single-node) |

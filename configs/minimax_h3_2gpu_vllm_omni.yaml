@@ -1,0 +1,106 @@
+# MiniMax-H3 on 2-GPU constrained-HBM nodes via vLLM-Omni (`vllm serve <model> --omni`).
+#
+# Default profile matches upstream `vllm-project/vllm-omni/recipes/MiniMaxAI/MiniMax-H3.md`
+# for **2x 80 GB GPUs (A100-SXM4-80GB / H100-80GB)**:
+#   - TP2 shards both the 33B DiT (~30 GiB/GPU) and Qwen3-VL text encoder (~25.8 GiB/GPU).
+#   - `diffusion_offload_config: {mode: layer, components: [text_encoder]}` keeps DiT and
+#     Video/Audio VAEs permanently resident while streaming Qwen3-VL decoder layers during
+#     conditioning (~41.7 GiB quiescent, ~54-68 GiB peak on 10s 1344x768 Ref2VA).
+#   - Pure Ulysses (`usp > 1, tp = 1`) replicates the full DiT on every GPU and CANNOT fit
+#     on <=80 GB cards without offload; always use `tensor_parallel_size: 2, usp: 1, ring: 1`.
+#
+# Drop-in override for **2x RTX 5090 (32 GB) / 2x RTX 4090 (24 GB)** (requires >=200 GiB
+# free host RAM, 384 GiB host recommended):
+#   - Replace `diffusion_offload_config` with:
+#       enable_distributed_layerwise_offload: true
+#       dlo_no_use_allgather: true
+#       dlo_resident_layers: 20   # 20 for 2x RTX 5090 (1344x768); 12 for 2x RTX 4090 (1024x576)
+#       enforce_eager: true
+#       diffusion_attention_backend: CUDNN_ATTN
+#   - NEVER enable DLO/CPU offload on unified-memory nodes (e.g. DGX Spark / GB10); use
+#     `quantization: fp8` without offload instead.
+name: minimax-h3-2gpu-vllm-omni
+engine:
+  kind: vllm_omni_server
+  model: MiniMaxAI/MiniMax-H3
+  tensor_parallel_size: 2
+  env:
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+    VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "3600"
+    VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "3600"
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+  extra_args:
+    task_type: fl2va
+    num_gpus: 2
+    usp: 1
+    ring: 1
+    text_encoder_tp_size: 2
+    vae_patch_parallel_size: 2
+    vae_parallel_mode: tile
+    vae_use_tiling: true
+    cfg_parallel_size: 1
+    diffusion_attention_backend: FLASH_ATTN
+    diffusion_offload_config:
+      mode: layer
+      components: [text_encoder]
+    cache_config:
+      minimax_h3_adaln_cache_mb: 2048
+    trust_remote_code: true
+tiers:
+  - name: fast
+    engine_kind: vllm_omni_server
+    workload_kind: diffusion
+    share_engine: slow
+    metric: e2e_latency_s
+    gpus: [0, 1]
+    port: 8300
+    max_requests: 2
+    num_inference_steps_override: 8
+    repeats: 2
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 3600
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: vllm_omni_server
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    gpus: [0, 1]
+    port: 8300
+    max_requests: 4
+    repeats: 2
+    trace_kernels: false
+    lazy_baseline: true
+    final_cold_retest: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    idle_auto_promote_require_certified: true
+traffic_file: traffic/sample_diffusion.jsonl
+correctness:
+  diffusion_seed: 42
+  num_prompts: 2
+  min_latent_cosine: 0.995
+  max_latent_rmse: 0.05
+  min_ssim: 0.98
+  lossy_min_ssim: 0.92
+  min_audio_snr_db: 20.0
+  max_audio_mel_l1: 0.15
+  allow_lossy_diffusion: false
+micro:
+  m_buckets: [256, 1024, 4096, 16384, 32768, 65536]
+  max_snapshot_mb: 256.0
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

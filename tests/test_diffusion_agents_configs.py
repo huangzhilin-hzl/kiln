@@ -80,6 +80,70 @@ def test_diffusion_and_mock_configs_validate_and_flag_diffusion_runs():
     assert sg_tiers["slow"].final_cold_retest is True
 
 
+def test_minimax_h3_vllm_omni_hardware_configs_build_upstream_launch_specs():
+    import json
+    from kiln.engine.vllm_omni_server import VLLMOmniServerEngine
+
+    # 1. B300 BF16 no-offload USP4 + TRTLLM_ATTN + regional compile + 2 GiB AdaLN cache
+    b300 = RunConfig.load(REPO_ROOT / "configs/minimax_h3_b300_vllm_omni.yaml")
+    assert b300.is_diffusion_run() is True
+    assert b300.hw_profile == "profiles/b300_hw_profile.json"
+    b300_fast = next(t for t in b300.tiers if t.name == "fast")
+    cmd, env, warnings = VLLMOmniServerEngine(b300.engine, b300_fast)._build_launch_spec()
+    assert warnings == []
+    assert "--omni" in cmd
+    assert "--max-model-len" not in cmd
+    assert "--enforce-eager" not in cmd
+    assert "--quantization" not in cmd
+    for pair in (
+        ("--task-type", "fl2va"),
+        ("--num-gpus", "4"),
+        ("--usp", "4"),
+        ("--ring", "1"),
+        ("--text-encoder-tp-size", "4"),
+        ("--vae-patch-parallel-size", "4"),
+        ("--vae-parallel-mode", "tile"),
+        ("--cfg-parallel-size", "1"),
+        ("--diffusion-attention-backend", "TRTLLM_ATTN"),
+    ):
+        idx = cmd.index(pair[0])
+        assert cmd[idx + 1] == pair[1]
+    assert "--vae-use-tiling" in cmd
+    cache_cfg = json.loads(cmd[cmd.index("--cache-config") + 1])
+    assert cache_cfg["minimax_h3_adaln_cache_mb"] == 2048
+    assert env["VLLM_WORKER_MULTIPROC_METHOD"] == "spawn"
+    assert env["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] == "1800"
+
+    # 2. H20-3e SM90 FP8 no-offload USP4 + FLASH_ATTN
+    h20 = RunConfig.load(REPO_ROOT / "configs/minimax_h3_h20_3e_vllm_omni.yaml")
+    assert h20.is_diffusion_run() is True
+    assert h20.hw_profile == "profiles/h20_3e_hw_profile.json"
+    h20_fast = next(t for t in h20.tiers if t.name == "fast")
+    h20_cmd, h20_env, h20_warnings = VLLMOmniServerEngine(h20.engine, h20_fast)._build_launch_spec()
+    assert h20_warnings == []
+    assert h20_cmd[h20_cmd.index("--quantization") + 1] == "fp8"
+    assert h20_cmd[h20_cmd.index("--diffusion-attention-backend") + 1] == "FLASH_ATTN"
+    assert h20_cmd[h20_cmd.index("--vae-parallel-mode") + 1] == "tile"
+    assert "--vae-use-tiling" in h20_cmd
+    assert h20_env["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"] == "3600"
+
+    # 3. 2-GPU 80GB TP2 + text_encoder layerwise offload (shared engine)
+    two_gpu = RunConfig.load(REPO_ROOT / "configs/minimax_h3_2gpu_vllm_omni.yaml")
+    assert two_gpu.is_diffusion_run() is True
+    two_tiers = {t.name: t for t in two_gpu.tiers}
+    assert two_tiers["fast"].share_engine == "slow"
+    two_cmd, two_env, two_warnings = VLLMOmniServerEngine(two_gpu.engine, two_tiers["slow"])._build_launch_spec()
+    assert two_warnings == []
+    assert two_cmd[two_cmd.index("--tensor-parallel-size") + 1] == "2"
+    assert two_cmd[two_cmd.index("--num-gpus") + 1] == "2"
+    assert two_cmd[two_cmd.index("--usp") + 1] == "1"
+    assert two_cmd[two_cmd.index("--text-encoder-tp-size") + 1] == "2"
+    assert two_cmd[two_cmd.index("--vae-patch-parallel-size") + 1] == "2"
+    offload_cfg = json.loads(two_cmd[two_cmd.index("--diffusion-offload-config") + 1])
+    assert offload_cfg == {"mode": "layer", "components": ["text_encoder"]}
+    assert two_env["VLLM_OMNI_DLO_DP_WAVE_TIMEOUT"] == "3600"
+
+
 # --------------------------------------------------------------------------- Prompt & launcher routing
 def test_diffusion_prompt_and_roles_cover_contract_guardrails_and_menu():
     from kiln.agents.launcher import DIFFUSION_ROLE_PROMPTS, PROMPT, PROMPT_DIFFUSION, ROLE_PROMPTS

@@ -69,6 +69,13 @@ def _looks_like_deepseek_v41(model_name: str, merged_args: dict) -> bool:
     return str(merged_args.get("attention_backend") or "").lower() == "dsv4"
 
 
+def _looks_like_glm53_flash(model_name: str, merged_args: dict) -> bool:
+    low = model_name.lower()
+    if any(tok in low for tok in ("glm53", "glm-5.3", "glm_5_3", "glm5_next")):
+        return True
+    return str(merged_args.get("reasoning_parser") or "").lower() == "glm53"
+
+
 def validate_sglang_pd_args(
     model_name: str,
     transfer_backend: str,
@@ -90,6 +97,10 @@ def validate_sglang_pd_args(
         if str(args.get("dsv4_attn_backend") or "").lower() == "trtllm":
             raise ValueError(
                 f"{role}[{idx}]: --dsv4-attn-backend trtllm does not support PD disaggregation"
+            )
+        if role == "decode" and args.get("enable_kv_cache_sharding"):
+            raise ValueError(
+                f"decode[{idx}]: enable_kv_cache_sharding is only supported on PD prefill workers"
             )
         if role == "decode" and args.get("disaggregation_decode_enable_radix_cache"):
             if args.get("speculative_algorithm") is not None:
@@ -184,6 +195,140 @@ def validate_sglang_pd_args(
             raise ValueError(
                 f"DeepSeek-V4.1 DSpark PD requires matching tp_size across P and D, got {sorted(tp_sizes)}"
             )
+
+    is_glm53 = any(_looks_like_glm53_flash(model_name, a) for _, _, a in all_nodes)
+    any_kv_shard = any(bool(a.get("enable_kv_cache_sharding")) for _, _, a in all_nodes)
+    if is_glm53 and any_kv_shard:
+        if transfer_backend != "mooncake":
+            raise ValueError(
+                "GLM-5.3 Flash page-sharded PD requires transfer_backend='mooncake', "
+                f"got {transfer_backend!r}"
+            )
+        tp_sizes_glm: set[int] = set()
+        draft_paths_glm: set[str] = set()
+        spec_steps_glm: set[int | None] = set()
+        spec_draft_tokens_glm: set[int | None] = set()
+        for role, idx, a in all_nodes:
+            tp = int(a.get("tp_size", 1))
+            dp = int(a.get("dp_size", 1))
+            attn_dp = int(a.get("attn_dp_size", 1))
+            attn_cp = int(a.get("attn_cp_size", 1))
+            if tp not in (4, 8):
+                raise ValueError(
+                    f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires tp_size in (4, 8), got {tp}"
+                )
+            tp_sizes_glm.add(tp)
+            if int(a.get("pp_size", 1)) != 1:
+                raise ValueError(
+                    f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires pp_size=1"
+                )
+            if int(a.get("dcp_size", 1)) != 1:
+                raise ValueError(
+                    f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires dcp_size=1"
+                )
+            if a.get("kv_cache_dtype") != "fp8_e4m3":
+                raise ValueError(
+                    f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires kv_cache_dtype='fp8_e4m3', "
+                    f"got {a.get('kv_cache_dtype')!r}"
+                )
+            if int(a.get("page_size", 0) or 0) != 256:
+                raise ValueError(
+                    f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires page_size=256, "
+                    f"got {a.get('page_size')!r}"
+                )
+            if a.get("dsa_prefill_backend") != "flashmla_kv" or a.get("dsa_decode_backend") != "flashmla_kv":
+                raise ValueError(
+                    f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires "
+                    "dsa_prefill_backend='flashmla_kv' and dsa_decode_backend='flashmla_kv'"
+                )
+            if role == "prefill":
+                if not a.get("enable_prefill_cp"):
+                    raise ValueError(
+                        f"prefill[{idx}]: GLM-5.3 Flash page-sharded PD requires enable_prefill_cp=True"
+                    )
+                if str(a.get("cp_strategy") or "") != "interleave":
+                    raise ValueError(
+                        f"prefill[{idx}]: GLM-5.3 Flash page-sharded PD requires cp_strategy='interleave'"
+                    )
+                if attn_cp != tp:
+                    raise ValueError(
+                        f"prefill[{idx}]: GLM-5.3 Flash page-sharded PD requires attn_cp_size == tp_size "
+                        f"(got tp_size={tp}, attn_cp_size={attn_cp})"
+                    )
+                if dp != 1:
+                    raise ValueError(
+                        f"prefill[{idx}]: GLM-5.3 Flash page-sharded PD requires dp_size=1 on prefill workers"
+                    )
+                if attn_dp != 1:
+                    raise ValueError(
+                        f"prefill[{idx}]: GLM-5.3 Flash page-sharded PD requires attn_dp_size=1 on prefill workers"
+                    )
+                if a.get("enable_dsa_cache_layer_split"):
+                    raise ValueError(
+                        f"prefill[{idx}]: disable enable_dsa_cache_layer_split with GLM-5.3 Flash page-sharded PD"
+                    )
+                if a.get("enable_hierarchical_cache") and a.get("hicache_storage_backend") is not None:
+                    raise ValueError(
+                        f"prefill[{idx}]: GLM-5.3 Flash page-sharded PD does not support hicache_storage_backend"
+                    )
+            else:
+                if a.get("enable_prefill_cp") or attn_cp != 1:
+                    raise ValueError(
+                        f"decode[{idx}]: GLM-5.3 Flash page-sharded PD forbids context parallelism (CP) on decode workers"
+                    )
+                if dp != 1:
+                    raise ValueError(
+                        f"decode[{idx}]: GLM-5.3 Flash page-sharded PD requires dp_size=1 on decode workers (use attn_dp_size)"
+                    )
+                if attn_dp < 1 or attn_dp > tp or tp % attn_dp != 0:
+                    raise ValueError(
+                        f"decode[{idx}]: attn_dp_size requires 1 <= attn_dp_size <= tp_size and "
+                        f"tp_size % attn_dp_size == 0 (got tp_size={tp}, attn_dp_size={attn_dp})"
+                    )
+            if any_spec:
+                alg = str(a.get("speculative_algorithm") or "").upper()
+                if alg not in ("NEXTN", "EAGLE"):
+                    raise ValueError(
+                        f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD speculative decoding requires "
+                        f"speculative_algorithm in ('NEXTN', 'EAGLE'), got {a.get('speculative_algorithm')!r}"
+                    )
+                if int(a.get("speculative_eagle_topk", 1) or 1) != 1:
+                    raise ValueError(
+                        f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD requires speculative_eagle_topk=1"
+                    )
+                if a.get("enable_multi_layer_eagle"):
+                    raise ValueError(
+                        f"{role}[{idx}]: GLM-5.3 Flash page-sharded PD forbids enable_multi_layer_eagle"
+                    )
+                draft_paths_glm.add(str(a.get("speculative_draft_model_path") or "").strip())
+                spec_steps_glm.add(
+                    int(a["speculative_num_steps"]) if a.get("speculative_num_steps") is not None else None
+                )
+                spec_draft_tokens_glm.add(
+                    int(a["speculative_num_draft_tokens"])
+                    if a.get("speculative_num_draft_tokens") is not None
+                    else None
+                )
+        if len(tp_sizes_glm) > 1:
+            raise ValueError(
+                f"GLM-5.3 Flash page-sharded PD requires matching tp_size across P and D, got {sorted(tp_sizes_glm)}"
+            )
+        if any_spec:
+            if len(draft_paths_glm) > 1:
+                raise ValueError(
+                    "GLM-5.3 Flash page-sharded PD requires matching speculative_draft_model_path across P and D, "
+                    f"got {sorted(draft_paths_glm)}"
+                )
+            if len(spec_steps_glm) > 1:
+                raise ValueError(
+                    "GLM-5.3 Flash page-sharded PD requires matching speculative_num_steps across P and D, "
+                    f"got {sorted(spec_steps_glm, key=lambda x: (-1 if x is None else x))}"
+                )
+            if len(spec_draft_tokens_glm) > 1:
+                raise ValueError(
+                    "GLM-5.3 Flash page-sharded PD requires matching speculative_num_draft_tokens across P and D, "
+                    f"got {sorted(spec_draft_tokens_glm, key=lambda x: (-1 if x is None else x))}"
+                )
 
 
 def build_pd_node_server_args(

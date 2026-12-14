@@ -750,3 +750,202 @@ def test_sglang_multi_dp_rank_window_delta_spec_metrics():
     assert res.extra["spec_accept_rate"] == pytest.approx(0.6)
     assert res.extra["effective_batch_tokens"] == 12
     assert res.extra["pd_topology"]["decode_instances"] == 1
+
+
+def test_glm53_flash_4p1d_h20_tp8_and_h20_3e_tp4_configs_and_validation(capsys, tmp_path: Path):
+    import kiln.cli as cli_mod
+    from kiln.agents.refs_index import _model_stems, build_refs_index
+
+    # --- 1) H20 4P1D TP8 config (40-GPU text slice of 41-GPU 1E4P1D) ---
+    h20_cfg = "configs/glm53_flash_h20_4p1d_tp8.yaml"
+    h20_run = RunConfig.load(h20_cfg)
+    assert [t.name for t in h20_run.tiers] == ["fast_decode", "fast_prefill", "slow"]
+    assert h20_run.engine.tensor_parallel_size == 8
+    assert h20_run.engine.source_ref == "007613d69c9a027d97bc7b0b0bcb020a82a5c665"
+    assert h20_run.refs_dir == "refs/glm53_flash"
+    assert "enable_kv_cache_sharding" not in h20_run.tiers[1].engine_overrides
+
+    h20_slow = h20_run.tiers[2]
+    assert h20_slow.pd is not None
+    assert len(h20_slow.pd.prefill) == 4 and len(h20_slow.pd.decode) == 1
+    h20_eng = make_engine(h20_run.engine, h20_slow)
+    assert isinstance(h20_eng, SGLangPDServerEngine)
+    assert h20_eng.total_gpus == 40  # 4P * 8 + 1D * 8
+
+    cli_mod.main(["pd-node", "-c", h20_cfg, "--role", "prefill", "--index", "3", "--host", "0.0.0.0", "--dry-run"])
+    h20_p = json.loads(capsys.readouterr().out)
+    p_cmd = h20_p["cmd"]
+    assert p_cmd[p_cmd.index("--port") + 1] == "31404"
+    assert p_cmd[p_cmd.index("--tp-size") + 1] == "8"
+    assert p_cmd[p_cmd.index("--quantization") + 1] == "humming"
+    assert p_cmd[p_cmd.index("--moe-runner-backend") + 1] == "humming"
+    assert p_cmd[p_cmd.index("--attention-backend") + 1] == "dsa"
+    assert p_cmd[p_cmd.index("--dsa-prefill-backend") + 1] == "flashmla_kv"
+    assert p_cmd[p_cmd.index("--dsa-decode-backend") + 1] == "flashmla_kv"
+    assert p_cmd[p_cmd.index("--kv-cache-dtype") + 1] == "fp8_e4m3"
+    assert p_cmd[p_cmd.index("--page-size") + 1] == "256"
+    assert "--enable-kv-cache-sharding" in p_cmd
+    assert "--enable-prefill-cp" in p_cmd
+    assert p_cmd[p_cmd.index("--attn-cp-size") + 1] == "8"
+    assert p_cmd[p_cmd.index("--cp-strategy") + 1] == "interleave"
+    assert p_cmd[p_cmd.index("--chunked-prefill-size") + 1] == "24576"
+    assert p_cmd[p_cmd.index("--mem-fraction-static") + 1] == "0.81"
+    assert p_cmd[p_cmd.index("--max-mamba-cache-size") + 1] == "1400"
+    assert p_cmd[p_cmd.index("--radix-eviction-policy") + 1] == "mamba_tiered_lru"
+    assert p_cmd[p_cmd.index("--hicache-ratio") + 1] == "1.3"
+    assert p_cmd[p_cmd.index("--speculative-algorithm") + 1] == "NEXTN"
+    assert p_cmd[p_cmd.index("--speculative-num-steps") + 1] == "5"
+    assert p_cmd[p_cmd.index("--speculative-eagle-topk") + 1] == "1"
+    assert p_cmd[p_cmd.index("--speculative-num-draft-tokens") + 1] == "6"
+    assert p_cmd[p_cmd.index("--tokenizer-backend") + 1] == "fastokens"
+    assert p_cmd[p_cmd.index("--tokenizer-worker-num") + 1] == "2"
+    assert "--disaggregation-decode-extra-slots" not in p_cmd
+    assert h20_p["env_overrides"]["SGLANG_GLM53_COMM_COMPUTE_FUSION"] == "1"
+    assert h20_p["env_overrides"]["SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL"] == "1"
+    assert h20_p["env_overrides"]["SGLANG_HICACHE_MAMBA_RATIO"] == "4.0"
+    assert h20_p["env_overrides"]["SGLANG_SET_CPU_AFFINITY"] == "1"
+    assert h20_p["env_overrides"]["SGLANG_DISAGG_PREFILL_PIPELINE_DEPTH"] == "3"
+    assert "SGLANG_OPT_GLM53_V11_FAST_KDA_FOLD" not in h20_p["env_overrides"]
+
+    cli_mod.main(["pd-node", "-c", h20_cfg, "--role", "decode", "--index", "0", "--host", "0.0.0.0", "--dry-run"])
+    h20_d = json.loads(capsys.readouterr().out)
+    d_cmd = h20_d["cmd"]
+    assert d_cmd[d_cmd.index("--port") + 1] == "31405"
+    assert d_cmd[d_cmd.index("--attn-dp-size") + 1] == "8"
+    assert "--enable-dp-lm-head" in d_cmd
+    assert "--enable-kv-cache-sharding" not in d_cmd
+    assert d_cmd[d_cmd.index("--mem-fraction-static") + 1] == "0.79"
+    assert d_cmd[d_cmd.index("--cuda-graph-max-bs-decode") + 1] == "32"
+    assert d_cmd[d_cmd.index("--disaggregation-decode-extra-slots") + 1] == "8"
+    assert d_cmd[d_cmd.index("--tokenizer-worker-num") + 1] == "4"
+    assert d_cmd[d_cmd.index("--batch-notify-size") + 1] == "128"
+    assert h20_d["env_overrides"]["SGLANG_GLM53_COMM_COMPUTE_FUSION"] == "1"
+    assert h20_d["env_overrides"]["SGLANG_GLM53_DECODE_KDA_QKV_HUMMING"] == "1"
+    assert h20_d["env_overrides"]["SGLANG_OPT_GLM53_V11_FAST_KDA_FOLD"] == "1"
+    assert h20_d["env_overrides"]["SGLANG_OPT_GLM53_V11_FUSED_VERIFY_PROBS_BF16"] == "1"
+    assert h20_d["env_overrides"]["SGLANG_OPT_GLM53_V11_DRAFT_SWAPAB_LM_HEAD"] == "1"
+
+    # --- 2) H20-3E 4P1D TP4 config (20 GPUs + concurrent 4+4 fast tiers) ---
+    e3_cfg = "configs/glm53_flash_h20_3e_4p1d_tp4.yaml"
+    e3_run = RunConfig.load(e3_cfg)
+    assert [t.name for t in e3_run.tiers] == ["fast_decode", "fast_prefill", "slow"]
+    assert e3_run.engine.tensor_parallel_size == 4
+    assert e3_run.tiers[0].gpus == [0, 1, 2, 3]
+    assert e3_run.tiers[1].gpus == [4, 5, 6, 7]
+    assert "enable_kv_cache_sharding" not in e3_run.tiers[1].engine_overrides
+
+    e3_eng = make_engine(e3_run.engine, e3_run.tiers[2])
+    assert isinstance(e3_eng, SGLangPDServerEngine)
+    assert e3_eng.total_gpus == 20  # 4P * 4 + 1D * 4
+
+    cli_mod.main(["pd-node", "-c", e3_cfg, "--role", "prefill", "--index", "0", "--host", "0.0.0.0", "--dry-run"])
+    e3_p = json.loads(capsys.readouterr().out)
+    e3_p_cmd = e3_p["cmd"]
+    assert e3_p_cmd[e3_p_cmd.index("--tp-size") + 1] == "4"
+    assert e3_p_cmd[e3_p_cmd.index("--attn-cp-size") + 1] == "4"
+    assert "--enable-kv-cache-sharding" in e3_p_cmd
+    assert e3_p_cmd[e3_p_cmd.index("--chunked-prefill-size") + 1] == "16384"
+    assert e3_p_cmd[e3_p_cmd.index("--mem-fraction-static") + 1] == "0.83"
+    assert e3_p_cmd[e3_p_cmd.index("--max-mamba-cache-size") + 1] == "1000"
+    assert e3_p_cmd[e3_p_cmd.index("--hicache-ratio") + 1] == "1.6"
+    assert e3_p_cmd[e3_p_cmd.index("--speculative-num-steps") + 1] == "3"
+    assert e3_p_cmd[e3_p_cmd.index("--speculative-num-draft-tokens") + 1] == "4"
+    assert e3_p["env_overrides"]["SGLANG_HICACHE_MAMBA_RATIO"] == "2.5"
+
+    cli_mod.main(["pd-node", "-c", e3_cfg, "--role", "decode", "--index", "0", "--host", "0.0.0.0", "--dry-run"])
+    e3_d = json.loads(capsys.readouterr().out)
+    e3_d_cmd = e3_d["cmd"]
+    assert e3_d_cmd[e3_d_cmd.index("--attn-dp-size") + 1] == "4"
+    assert e3_d_cmd[e3_d_cmd.index("--mem-fraction-static") + 1] == "0.8"
+    assert e3_d_cmd[e3_d_cmd.index("--cuda-graph-max-bs-decode") + 1] == "64"
+    assert e3_d_cmd[e3_d_cmd.index("--disaggregation-decode-extra-slots") + 1] == "16"
+    assert e3_d_cmd[e3_d_cmd.index("--batch-notify-size") + 1] == "128"
+    assert "--enable-kv-cache-sharding" not in e3_d_cmd
+
+    # --- 3) GLM-5.3 Flash page-sharded PD validation constraints ---
+    base_p = {
+        "tp_size": 4,
+        "dp_size": 1,
+        "enable_prefill_cp": True,
+        "attn_cp_size": 4,
+        "cp_strategy": "interleave",
+        "enable_kv_cache_sharding": True,
+        "kv_cache_dtype": "fp8_e4m3",
+        "page_size": 256,
+        "dsa_prefill_backend": "flashmla_kv",
+        "dsa_decode_backend": "flashmla_kv",
+        "speculative_algorithm": "NEXTN",
+        "speculative_num_steps": 3,
+        "speculative_eagle_topk": 1,
+        "speculative_num_draft_tokens": 4,
+        "speculative_draft_model_path": "/home/models/GLM-5.3-Flash-NextN",
+    }
+    base_d = {
+        "tp_size": 4,
+        "dp_size": 1,
+        "attn_dp_size": 4,
+        "enable_dp_lm_head": True,
+        "kv_cache_dtype": "fp8_e4m3",
+        "page_size": 256,
+        "dsa_prefill_backend": "flashmla_kv",
+        "dsa_decode_backend": "flashmla_kv",
+        "speculative_algorithm": "NEXTN",
+        "speculative_num_steps": 3,
+        "speculative_eagle_topk": 1,
+        "speculative_num_draft_tokens": 4,
+        "speculative_draft_model_path": "/home/models/GLM-5.3-Flash-NextN",
+    }
+    validate_sglang_pd_args("/home/models/GLM-5.3-Flash", "mooncake", [base_p], [base_d])
+
+    with pytest.raises(ValueError, match="enable_kv_cache_sharding is only supported on PD prefill"):
+        validate_sglang_pd_args(
+            "/home/models/GLM-5.3-Flash",
+            "mooncake",
+            [base_p],
+            [{**base_d, "enable_kv_cache_sharding": True}],
+        )
+    with pytest.raises(ValueError, match="attn_cp_size == tp_size"):
+        validate_sglang_pd_args(
+            "/home/models/GLM-5.3-Flash",
+            "mooncake",
+            [{**base_p, "attn_cp_size": 2}],
+            [base_d],
+        )
+    with pytest.raises(ValueError, match="page_size=256"):
+        validate_sglang_pd_args(
+            "/home/models/GLM-5.3-Flash",
+            "mooncake",
+            [{**base_p, "page_size": 64}],
+            [{**base_d, "page_size": 64}],
+        )
+    with pytest.raises(ValueError, match="speculative_num_steps"):
+        validate_sglang_pd_args(
+            "/home/models/GLM-5.3-Flash",
+            "mooncake",
+            [base_p],
+            [{**base_d, "speculative_num_steps": 5}],
+        )
+
+    # --- 4) Glm5Next stem resolution & sibling indexing in refs_index ---
+    for hint in ("/home/models/GLM-5.3-Flash", "/home/models/prod_glm53_flash"):
+        stems = _model_stems(hint)
+        assert stems.index("glm5_next") < stems.index("glm53")
+
+    syn_refs = tmp_path / "refs_glm53"
+    models_dir = syn_refs / "sglang" / "srt" / "models"
+    models_dir.mkdir(parents=True)
+    (models_dir / "glm5_next.py").write_text(
+        "class Glm5NextForConditionalGeneration:\n    def forward(self, x):\n        return x\n"
+    )
+    (models_dir / "glm5_next_nextn.py").write_text(
+        "class Glm5NextForConditionalGenerationNextN:\n    def forward(self, x):\n        return x\n"
+    )
+    (models_dir / "glm53_draft_fp8_lm_head.py").write_text(
+        "def try_draft_fp8_lm_head(x):\n    return x\n"
+    )
+    for hint in ("/home/models/GLM-5.3-Flash", "/home/models/prod_glm53_flash"):
+        md = build_refs_index(syn_refs, model_hint=hint, engine_hint="sglang_server")
+        assert "sglang/srt/models/glm5_next.py" in md
+        assert "sglang/srt/models/glm5_next_nextn.py" in md
+        assert "sglang/srt/models/glm53_draft_fp8_lm_head.py" in md
+        assert md.index("sglang/srt/models/glm5_next.py") < md.index("sglang/srt/models/glm53_draft_fp8_lm_head.py")

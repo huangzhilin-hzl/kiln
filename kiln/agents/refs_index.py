@@ -86,11 +86,30 @@ def _model_stems(model_hint: str | None) -> list[str]:
         return []
     parts = [p for p in norm.split("_") if p]
     stems: list[str] = []
+
+    def _add(form: str) -> None:
+        if len(form) >= 3 and form not in stems:
+            stems.append(form)
+
+    def _emit_variants(cand: str) -> None:
+        collapsed = re.sub(r"_(\d+)", r"\1", cand)
+        v_collapsed = re.sub(r"_v(\d)\d+", r"_v\1", cand)
+        if re.fullmatch(r"glm_?5_?3(?:_flash)?", cand) or re.fullmatch(r"glm53(?:_flash)?", collapsed):
+            _add("glm5_next")
+        for form in (cand, collapsed, v_collapsed):
+            _add(form)
+        minor_collapsed = re.sub(r"(^|_)([a-z]+)(\d)\d+(?=_|$)", r"\1\2\3", collapsed)
+        _add(minor_collapsed)
+
     for k in range(len(parts), 0, -1):
-        cand = "_".join(parts[:k])
-        for form in (cand, re.sub(r"_(\d+)", r"\1", cand), re.sub(r"_v(\d)\d+", r"_v\1", cand)):
-            if len(form) >= 3 and form not in stems:
-                stems.append(form)
+        _emit_variants("_".join(parts[:k]))
+
+    # Also match model stems after deployment/service prefixes (e.g. `prod_glm53_flash`).
+    for start in range(1, len(parts)):
+        if not parts[start][0].isalpha():
+            continue
+        for k in range(len(parts), start, -1):
+            _emit_variants("_".join(parts[start:k]))
     return stems
 
 
@@ -518,6 +537,30 @@ def build_refs_index(
             key=lambda p: p.stat().st_size,
             reverse=True,
         )
+        target_norm = _normalize_token(target.stem)
+        alpha_match = re.match(r"^[a-z]+", target_norm)
+        alpha_prefix = alpha_match.group(0) if alpha_match else ""
+        sibling_stems = [
+            s
+            for s in _model_stems(model_hint)
+            if len(s) >= 4 and (len(alpha_prefix) < 3 or s.startswith(alpha_prefix))
+        ]
+        seen_sibs = {target, *siblings}
+        stem_siblings = sorted(
+            [
+                p
+                for p in target.parent.glob("*.py")
+                if p not in seen_sibs
+                and p.name != "__init__.py"
+                and any(
+                    _normalize_token(p.stem) == s or _normalize_token(p.stem).startswith(s)
+                    for s in sibling_stems
+                )
+            ],
+            key=lambda p: p.stat().st_size,
+            reverse=True,
+        )
+        siblings = [*siblings, *stem_siblings]
         family_stem = re.sub(r"\d+$", "", target.stem)
         common_files: list[Path] = []
         for cname in dict.fromkeys((f"{target.stem}_common", f"{family_stem}_common")):

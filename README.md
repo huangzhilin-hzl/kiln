@@ -67,6 +67,8 @@ Keep `.venv-agentx/bin` on `PATH` (or set `agentx.binary` in the slow tier confi
 | `configs/dsv41_flash_h20_1node_tp4.yaml` | 1×8 H20-3e, concurrent TP4+TP4 w/ Engram CPU offload (≥400 GB free RAM) |
 | `configs/dsv41_flash_h20.yaml` | 2×8 H20-3e, parallel TP8 `fast` (Node 0) + TP8 `slow` (Node 1) |
 | `configs/dsv41_flash_h20_sglang_pd.yaml` | SGLang PD disaggregation (`fast_prefill` + `fast_decode` + `1P1D` Mooncake + `sglang_router`) |
+| `configs/glm53_flash_h20_4p1d_tp8.yaml` | 40-GPU H20 `4P1D` (`language_only` slice of 41-GPU `1E4P1D`), SGLang `GLM-5.3-Flash` (`32P` TP8/CP8 page-sharded + `8D` TP8/DP8, Humming W4A8 + `flashmla_kv` + `mamba_tiered_lru` HiCache + NEXTN `5/1/6`) |
+| `configs/glm53_flash_h20_3e_4p1d_tp4.yaml` | 20-GPU H20-3e `4P1D` (plus 1×8 concurrent 4+4 `fast_decode`/`fast_prefill`), SGLang `GLM-5.3-Flash` (`16P` TP4/CP4 page-sharded + `4D` TP4/DP4, Humming W4A8 + `flashmla_kv` + `mamba_tiered_lru` HiCache + NEXTN `3/1/4`) |
 | `configs/ergo_b300.yaml` | 1×8 B300 (or 2×8), Amazon Ergo (`Amazon-FMR/Ergo`) TP8+EP8 `deep_gemm_mega_moe` + selective FP8 KV + DSpark K=8 |
 | `configs/ergo_h20_3e.yaml` | 1×8 H20-3e (or 2×8), Amazon Ergo (`Amazon-FMR/Ergo` MXFP4) TP8+EP8 `marlin` + BF16 KV + DSpark K=8 |
 | `configs/inkling2_mini_h20_3e_sglang.yaml` | 1×8 H20-3e, SGLang `Inkling-2-Mini` concurrent TP4+EP4 (`fast` GPUs 0–3 + `slow` GPUs 4–7) `fa4` + SM90 `marlin` + DSpark |

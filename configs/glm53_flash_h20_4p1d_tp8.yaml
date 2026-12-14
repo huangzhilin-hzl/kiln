@@ -1,0 +1,336 @@
+# GLM-5.3-Flash Speculative Optimization Config — 4P1D H20 TP8 (SGLang SM90 + NEXTN MTP).
+#
+# Key stack alignment (4P1D = 40-GPU text-only `language_only=true` slice of a 41-GPU 1E4P1D layout:
+# 32P TP8/CP8 + 8D TP8/DP8 + 1E):
+# - Shared P/D stack (`Glm5NextForConditionalGeneration`, 45 layers = KDA/Mamba + KPool4 Sparse MLA/DSA,
+#   288 routed + 1 shared W4A8 Humming MoE, 4-stream mHC, 1M context):
+#   `tp_size=8`, `ep_size=1`, `quantization=humming`, `moe_runner_backend=humming`, `moe_a2a_backend=none`,
+#   `attention_backend=dsa`, `dsa_prefill_backend=flashmla_kv`, `dsa_decode_backend=flashmla_kv`,
+#   `kv_cache_dtype=fp8_e4m3`, `page_size=256`, `language_only=true`, `tokenizer_backend=fastokens`,
+#   `speculative_algorithm=NEXTN`, `speculative_num_steps=5`, `speculative_eagle_topk=1`,
+#   `speculative_num_draft_tokens=6`, `speculative_draft_model_path=/home/models/GLM-5.3-Flash-NextN`
+#   (replace with your local external NextN draft checkpoint path, or remove to use built-in NextN weights).
+#   Shared env: `SGLANG_GLM53_COMM_COMPUTE_FUSION=1`, `SGLANG_OPT_GLM53_V10_TRACE_FASTPATH=1`,
+#   `SGLANG_SET_CPU_AFFINITY=1`, `SGLANG_DISAGG_STAGING_BUFFER=0`.
+# - Decode (`fast_decode` & `slow` 1D):
+#   `attn_dp_size=8`, `enable_dp_lm_head=true`, `load_balance_method=total_tokens`,
+#   `mem_fraction_static=0.79`, `max_running_requests=256`, `cuda_graph_max_bs_decode=32`,
+#   `tokenizer_worker_num=4`, `batch_notify_size=128`, plus `disaggregation_decode_extra_slots=8` on `slow`
+#   (32 running + 8 extra = 40 Mamba slots/DP).
+#   Decode kernel env: Humming FP8 KDA QKV (`SGLANG_GLM53_DECODE_KDA_QKV_HUMMING=1`), V11 fast KDA fold
+#   (`SGLANG_OPT_GLM53_V11_FAST_KDA_FOLD=1`), BF16 fused verify probs
+#   (`SGLANG_OPT_GLM53_V11_FUSED_VERIFY_PROBS_BF16=1`), and V10/V11 SwapAB draft FP8 LM head.
+# - Prefill (`fast_prefill` & `slow` 4P):
+#   `dp_size=1`, `enable_prefill_cp=true`, `attn_cp_size=8`, `cp_strategy=interleave`,
+#   `chunked_prefill_size=24576`, `mem_fraction_static=0.81`, `max_running_requests=128`,
+#   `max_mamba_cache_size=1400`, `radix_eviction_policy=mamba_tiered_lru`, HiCache (`cache`,
+#   `hicache_ratio=1.3`, `write_through`, `kernel`, `page_first`, `SGLANG_HICACHE_MAMBA_RATIO=4.0`
+#   -> 5,601 Host Mamba slots/rank), `SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL=1`, `tokenizer_worker_num=2`.
+# - NOTE on `--enable-kv-cache-sharding` (`kv_shard_hook.py`):
+#   KPool4 256-token page-sharded KV (`enable_kv_cache_sharding=true`) requires `--disaggregation-mode prefill`,
+#   so it is enabled on all 4 `slow` PD prefill nodes (along with prefill pipeline overlap env vars) and omitted
+#   on standalone 1-node `fast_prefill` so local greedy correctness probes succeed.
+#
+# Recommended cluster layouts:
+# 1) Minimal 1-Node Decode Spec Loop (1x8 H20):
+#      kiln serve -c configs/glm53_flash_h20_4p1d_tp8.yaml --tiers fast_decode --host 0.0.0.0
+# 2) 2-Node P+D Fast Loop (2x8 H20):
+#      Pod 0 (Decode fast):  kiln serve  -c configs/glm53_flash_h20_4p1d_tp8.yaml --tiers fast_decode --host 0.0.0.0
+#      Pod 1 (Prefill fast): kiln worker -c configs/glm53_flash_h20_4p1d_tp8.yaml --tier fast_prefill --server http://kiln-control:18765
+# 3) Full 4P1D End-to-End Promotion Loop (add 5x8 H20 = 40 GPUs for `slow`):
+#      Prefill 0: kiln pd-node -c configs/glm53_flash_h20_4p1d_tp8.yaml --role prefill --index 0 --host 0.0.0.0
+#      Prefill 1: kiln pd-node -c configs/glm53_flash_h20_4p1d_tp8.yaml --role prefill --index 1 --host 0.0.0.0
+#      Prefill 2: kiln pd-node -c configs/glm53_flash_h20_4p1d_tp8.yaml --role prefill --index 2 --host 0.0.0.0
+#      Prefill 3: kiln pd-node -c configs/glm53_flash_h20_4p1d_tp8.yaml --role prefill --index 3 --host 0.0.0.0
+#      Decode  0: kiln pd-node -c configs/glm53_flash_h20_4p1d_tp8.yaml --role decode  --index 0 --host 0.0.0.0
+#      Driver:    kiln worker  -c configs/glm53_flash_h20_4p1d_tp8.yaml --tier slow --server http://kiln-control:18765
+name: glm53-flash-h20-4p1d-tp8
+engine:
+  kind: sglang_server
+  model: /home/models/GLM-5.3-Flash
+  # Pin container image in your local pod/live config; must match `source_ref` (SM90 PD build).
+  source_ref: 007613d69c9a027d97bc7b0b0bcb020a82a5c665
+  tensor_parallel_size: 8
+  max_model_len: 1048576
+  env:
+    SGLANG_GLM53_COMM_COMPUTE_FUSION: "1"
+    SGLANG_OPT_GLM53_V10_TRACE_FASTPATH: "1"
+    SGLANG_SET_CPU_AFFINITY: "1"
+    SGLANG_DISAGG_STAGING_BUFFER: "0"
+    PYTHONUNBUFFERED: "1"
+  extra_args:
+    trust_remote_code: true
+    ep_size: 1
+    quantization: humming
+    moe_runner_backend: humming
+    moe_a2a_backend: none
+    attention_backend: dsa
+    dsa_prefill_backend: flashmla_kv
+    dsa_decode_backend: flashmla_kv
+    kv_cache_dtype: fp8_e4m3
+    page_size: 256
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 5
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 6
+    speculative_draft_model_path: /home/models/GLM-5.3-Flash-NextN
+    language_only: true
+    tokenizer_backend: fastokens
+    reasoning_parser: glm53
+    tool_call_parser: glm47
+    enable_cache_report: true
+    enable_metrics: true
+tiers:
+  - name: fast_decode
+    phase: decode
+    metric: decode_tps
+    engine_kind: sglang_server
+    gpus: []
+    port: 31410
+    # 16 concurrent reqs / 8 attn-DP ranks = 2 reqs/DP-rank (target low-latency decode screening).
+    max_requests: 16
+    repeats: 3
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 900
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+    env:
+      SGLANG_GLM53_DECODE_KDA_QKV_HUMMING: "1"
+      SGLANG_OPT_GLM53_V11_FAST_KDA_FOLD: "1"
+      SGLANG_OPT_GLM53_V11_FUSED_VERIFY_PROBS_BF16: "1"
+      SGLANG_GLM53_H20_DRAFT_FP8_LM_HEAD: "1"
+      SGLANG_OPT_GLM53_V10_FAST_DRAFT_FP8_LM_HEAD: "1"
+      SGLANG_OPT_GLM53_V11_DRAFT_SWAPAB_LM_HEAD: "1"
+    engine_overrides:
+      attn_dp_size: 8
+      enable_dp_lm_head: true
+      load_balance_method: total_tokens
+      mem_fraction_static: 0.79
+      max_running_requests: 256
+      cuda_graph_max_bs_decode: 32
+      tokenizer_worker_num: 4
+      batch_notify_size: 128
+  - name: fast_prefill
+    phase: prefill
+    metric: prefill_tps
+    engine_kind: sglang_server
+    gpus: []
+    port: 31411
+    max_requests: 8
+    repeats: 2
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 900
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+    env:
+      SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL: "1"
+      SGLANG_HICACHE_MAMBA_RATIO: "4.0"
+    engine_overrides:
+      dp_size: 1
+      enable_prefill_cp: true
+      attn_cp_size: 8
+      cp_strategy: interleave
+      chunked_prefill_size: 24576
+      mem_fraction_static: 0.81
+      max_running_requests: 128
+      max_mamba_cache_size: 1400
+      radix_eviction_policy: mamba_tiered_lru
+      enable_hierarchical_cache: true
+      hicache_host_memory_mode: cache
+      hicache_ratio: 1.3
+      hicache_write_policy: write_through
+      hicache_io_backend: kernel
+      hicache_mem_layout: page_first
+      tokenizer_worker_num: 2
+  - name: slow
+    phase: both
+    engine_kind: sglang_pd_server
+    port: 31480
+    # 32 concurrent reqs / 8 attn-DP ranks on 1D = 4 reqs/DP-rank.
+    max_requests: 32
+    repeats: 1
+    lazy_baseline: true
+    idle_auto_promote_from: fast_decode
+    idle_auto_promote_after_s: 30.0
+    idle_auto_promote_require_certified: true
+    trace_kernels: false
+    timeout_s: 3600
+    pd:
+      transfer_backend: mooncake
+      router_host: 127.0.0.1
+      router_port: 31480
+      router_policy: cache_aware
+      prefill:
+        - url: http://kiln-prefill-0:31401
+          port: 31401
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL: "1"
+            SGLANG_HICACHE_MAMBA_RATIO: "4.0"
+            SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING: "1"
+            SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING: "1"
+            SGLANG_DISAGG_PREFILL_PIPELINE_DEPTH: "3"
+          engine_overrides:
+            dp_size: 1
+            enable_prefill_cp: true
+            attn_cp_size: 8
+            cp_strategy: interleave
+            enable_kv_cache_sharding: true
+            chunked_prefill_size: 24576
+            mem_fraction_static: 0.81
+            max_running_requests: 128
+            max_mamba_cache_size: 1400
+            radix_eviction_policy: mamba_tiered_lru
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_ratio: 1.3
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 2
+        - url: http://kiln-prefill-1:31402
+          port: 31402
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL: "1"
+            SGLANG_HICACHE_MAMBA_RATIO: "4.0"
+            SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING: "1"
+            SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING: "1"
+            SGLANG_DISAGG_PREFILL_PIPELINE_DEPTH: "3"
+          engine_overrides:
+            dp_size: 1
+            enable_prefill_cp: true
+            attn_cp_size: 8
+            cp_strategy: interleave
+            enable_kv_cache_sharding: true
+            chunked_prefill_size: 24576
+            mem_fraction_static: 0.81
+            max_running_requests: 128
+            max_mamba_cache_size: 1400
+            radix_eviction_policy: mamba_tiered_lru
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_ratio: 1.3
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 2
+        - url: http://kiln-prefill-2:31403
+          port: 31403
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL: "1"
+            SGLANG_HICACHE_MAMBA_RATIO: "4.0"
+            SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING: "1"
+            SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING: "1"
+            SGLANG_DISAGG_PREFILL_PIPELINE_DEPTH: "3"
+          engine_overrides:
+            dp_size: 1
+            enable_prefill_cp: true
+            attn_cp_size: 8
+            cp_strategy: interleave
+            enable_kv_cache_sharding: true
+            chunked_prefill_size: 24576
+            mem_fraction_static: 0.81
+            max_running_requests: 128
+            max_mamba_cache_size: 1400
+            radix_eviction_policy: mamba_tiered_lru
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_ratio: 1.3
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 2
+        - url: http://kiln-prefill-3:31404
+          port: 31404
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_EXPERIMENTAL_FUSED_KDA_PREFILL: "1"
+            SGLANG_HICACHE_MAMBA_RATIO: "4.0"
+            SGLANG_ENABLE_DISAGG_PREFILL_CONTINUOUS_INPUT_POLLING: "1"
+            SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING: "1"
+            SGLANG_DISAGG_PREFILL_PIPELINE_DEPTH: "3"
+          engine_overrides:
+            dp_size: 1
+            enable_prefill_cp: true
+            attn_cp_size: 8
+            cp_strategy: interleave
+            enable_kv_cache_sharding: true
+            chunked_prefill_size: 24576
+            mem_fraction_static: 0.81
+            max_running_requests: 128
+            max_mamba_cache_size: 1400
+            radix_eviction_policy: mamba_tiered_lru
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_ratio: 1.3
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 2
+      decode:
+        - url: http://kiln-decode-0:31405
+          port: 31405
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_GLM53_DECODE_KDA_QKV_HUMMING: "1"
+            SGLANG_OPT_GLM53_V11_FAST_KDA_FOLD: "1"
+            SGLANG_OPT_GLM53_V11_FUSED_VERIFY_PROBS_BF16: "1"
+            SGLANG_GLM53_H20_DRAFT_FP8_LM_HEAD: "1"
+            SGLANG_OPT_GLM53_V10_FAST_DRAFT_FP8_LM_HEAD: "1"
+            SGLANG_OPT_GLM53_V11_DRAFT_SWAPAB_LM_HEAD: "1"
+          engine_overrides:
+            attn_dp_size: 8
+            enable_dp_lm_head: true
+            load_balance_method: total_tokens
+            mem_fraction_static: 0.79
+            max_running_requests: 256
+            cuda_graph_max_bs_decode: 32
+            disaggregation_decode_extra_slots: 8
+            tokenizer_worker_num: 4
+            batch_notify_size: 128
+# Replace with a shape-matched replay file when available.
+traffic_file: traffic/agentx.jsonl
+correctness:
+  min_token_match: 0.85
+  num_prompts: 16
+  max_new_tokens: 16
+  min_spec_accept_ratio: 0.90
+  spec_policy_min_accept_ratio: 0.35
+# Swap to an H20-96GB `kiln probe` JSON when calibrating non-3e H20 HBM bandwidth rooflines.
+hw_profile: profiles/h20_3e_hw_profile.json
+refs_dir: refs/glm53_flash
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.3-astra, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=ultra"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://0.0.0.0:18765

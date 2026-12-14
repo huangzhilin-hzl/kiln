@@ -1,0 +1,20 @@
+kiln/engine/factory.py
+  h_7339bf36ecd0bc 19-24
+kiln/engine/vllm_omni_ext.py
+  h_7339bf36ecd0bc 1-1303
+kiln/engine/vllm_omni_server.py
+  h_7339bf36ecd0bc 1-1265
+tests/test_vllm_omni.py
+  h_7339bf36ecd0bc 1-1190
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5e7c23dad704458ee97f732a790308b851bf2179",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

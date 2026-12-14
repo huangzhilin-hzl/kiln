@@ -1,0 +1,22 @@
+configs/dsv41_flash_h20_3p2d_v24_dspark.yaml
+  h_7339bf36ecd0bc 1-284
+kiln/config.py
+  h_7339bf36ecd0bc 66-67
+kiln/engine/sglang_pd.py
+  h_7339bf36ecd0bc 109,119,122,133-136,158-165,178-181
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 549-551,556
+tests/test_sglang_pd.py
+  h_7339bf36ecd0bc 516-617
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c74c31f086f9194223949b0c5a97768bc4fa616a",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

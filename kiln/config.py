@@ -18,14 +18,88 @@ EngineKind = Literal[
     "vllm_offline",
     "vllm_server",
     "vllm",
+    "vllm_omni_server",
+    "vllm_omni_offline",
+    "vllm_omni",
     "sglang_offline",
     "sglang_server",
     "sglang_pd_server",
     "sglang",
+    "sglang_diffusion_server",
+    "sglang_diffusion_offline",
+    "sglang_diffusion",
 ]
 
-TierPhase = Literal["both", "prefill", "decode"]
-TierMetric = Literal["decode_tps", "prefill_tps", "ttft"]
+DIFFUSION_ENGINE_KINDS: frozenset[str] = frozenset(
+    {
+        "vllm_omni_server",
+        "vllm_omni_offline",
+        "vllm_omni",
+        "sglang_diffusion_server",
+        "sglang_diffusion_offline",
+        "sglang_diffusion",
+    }
+)
+
+LOWER_IS_BETTER_METRICS: frozenset[str] = frozenset(
+    {
+        "ttft",
+        "e2e_latency_s",
+        "denoise_step_ms",
+        "rtf",
+    }
+)
+
+DIFFUSION_TIER_PHASES: frozenset[str] = frozenset(
+    {
+        "text_encode",
+        "denoise",
+        "vae_decode",
+        "audio_vae",
+    }
+)
+
+DIFFUSION_METRICS: frozenset[str] = frozenset(
+    {
+        "e2e_latency_s",
+        "denoise_step_ms",
+        "throughput_rps",
+        "fps",
+        "rtf",
+    }
+)
+
+
+def is_diffusion_engine_kind(kind: str | None) -> bool:
+    """Return True if `kind` identifies a Diffusion/Omni engine backend."""
+    return bool(kind) and str(kind).strip() in DIFFUSION_ENGINE_KINDS
+
+
+def is_lower_better_metric(metric: str | None) -> bool:
+    """Return True if lower numeric values are better for `metric`."""
+    return bool(metric) and str(metric).strip() in LOWER_IS_BETTER_METRICS
+
+
+TierPhase = Literal[
+    "both",
+    "prefill",
+    "decode",
+    "text_encode",
+    "denoise",
+    "vae_decode",
+    "audio_vae",
+]
+TierMetric = Literal[
+    "decode_tps",
+    "prefill_tps",
+    "ttft",
+    "e2e_latency_s",
+    "denoise_step_ms",
+    "throughput_rps",
+    "fps",
+    "rtf",
+]
+WorkloadKind = Literal["auto", "llm", "diffusion"]
 PDTransferBackend = Literal["mooncake", "mooncake_tcp", "nixl", "ascend", "mori", "fake"]
 _TIER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
@@ -141,6 +215,26 @@ class TierConfig(BaseModel):
     idle_auto_promote_from: str | None = None
     idle_auto_promote_after_s: float | None = Field(default=None, gt=0.0)
     idle_auto_promote_require_certified: bool = False
+    workload_kind: WorkloadKind = "auto"
+    num_inference_steps_override: int | None = Field(default=None, ge=1)
+    resolution_override: list[int] | None = None
+    num_frames_override: int | None = Field(default=None, ge=1)
+    skip_vae_decode: bool = False
+    final_cold_retest: bool = False
+
+    @field_validator("resolution_override", mode="before")
+    @classmethod
+    def validate_resolution_override(cls, value: list[int] | tuple[int, int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            raise ValueError("resolution_override must be a 2-element list [width, height] of positive integers")
+        out: list[int] = []
+        for dim in value:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                raise ValueError("resolution_override entries must be positive integers")
+            out.append(int(dim))
+        return out
 
     @model_validator(mode="after")
     def _validate_screening(self) -> "TierConfig":
@@ -164,11 +258,39 @@ class TierConfig(BaseModel):
             raise ValueError("Tier name 'micro' is reserved for the lock-free micro sandbox")
         return clean
 
+    def is_diffusion_for(self, default_engine_kind: str) -> bool:
+        """Return True if this tier executes a Diffusion/Omni workload."""
+        if self.workload_kind == "diffusion":
+            return True
+        if self.workload_kind == "llm":
+            return False
+        eff_kind = self.engine_kind or default_engine_kind
+        if is_diffusion_engine_kind(eff_kind):
+            return True
+        if self.metric in DIFFUSION_METRICS or self.phase in DIFFUSION_TIER_PHASES:
+            return True
+        return bool(
+            self.num_inference_steps_override is not None
+            or self.resolution_override is not None
+            or self.num_frames_override is not None
+            or self.skip_vae_decode
+        )
+
     @property
     def resolved_metric(self) -> TierMetric:
         if self.metric is not None:
             return self.metric
+        if self.is_diffusion_for(""):
+            return "e2e_latency_s"
         return "prefill_tps" if self.phase == "prefill" else "decode_tps"
+
+    def resolved_metric_for(self, default_engine_kind: str) -> TierMetric:
+        """Resolve tier metric using `default_engine_kind` when `self.metric` is unset."""
+        if self.metric is not None:
+            return self.metric
+        if self.is_diffusion_for(default_engine_kind):
+            return "e2e_latency_s"
+        return self.resolved_metric
 
     @field_validator("agentx")
     @classmethod
@@ -204,6 +326,34 @@ class CorrectnessConfig(BaseModel):
     min_spec_accept_ratio: float = Field(default=0.90, gt=0.0, le=1.0)
     spec_policy_min_accept_ratio: float = Field(default=0.35, gt=0.0, le=1.0)
     spec_probe_seed: int = 42
+    # Diffusion / Omni correctness gate thresholds.
+    diffusion_seed: int = 42
+    diffusion_probe_steps: int | None = Field(default=None, ge=1)
+    min_latent_cosine: float = 0.995
+    max_latent_rmse: float = 0.05
+    max_latent_abs_diff: float = 0.25
+    min_psnr_db: float = 35.0
+    min_ssim: float = 0.98
+    lossy_min_ssim: float = 0.92
+    min_audio_snr_db: float = 20.0
+    max_audio_mel_l1: float = 0.15
+    min_audio_rms: float = 1e-4
+    video_sharpness_ratio_bounds: tuple[float, float] = (0.85, 1.20)
+    video_temporal_ratio_bounds: tuple[float, float] = (0.80, 1.25)
+    video_luma_delta_bounds: tuple[float, float] = (-8.0, 8.0)
+    allow_lossy_diffusion: bool = False
+
+    @model_validator(mode="after")
+    def _validate_diffusion_bounds(self) -> "CorrectnessConfig":
+        for field_name in (
+            "video_sharpness_ratio_bounds",
+            "video_temporal_ratio_bounds",
+            "video_luma_delta_bounds",
+        ):
+            lo, hi = getattr(self, field_name)
+            if lo > hi:
+                raise ValueError(f"{field_name} lower bound {lo} must be <= upper bound {hi}")
+        return self
 
 
 AgentProvider = Literal["agy", "codex", "claude", "custom"]
@@ -496,6 +646,12 @@ class RunConfig(BaseModel):
     @property
     def client_url(self) -> str:
         return self.server_url.replace("://0.0.0.0:", "://127.0.0.1:")
+
+    def is_diffusion_run(self) -> bool:
+        """Return True if the run targets a Diffusion/Omni engine or any diffusion tier."""
+        return is_diffusion_engine_kind(self.engine.kind) or any(
+            t.is_diffusion_for(self.engine.kind) for t in self.tiers
+        )
 
     def resolve_hw_profile(self) -> Path | None:
         if self.hw_profile:

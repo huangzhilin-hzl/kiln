@@ -14,8 +14,32 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
 
 
-VALID_PATCH_PHASES = ("all", "prefill", "decode", "draft", "verify", "spec_policy")
+VALID_PATCH_PHASES = (
+    "all",
+    "prefill",
+    "decode",
+    "draft",
+    "verify",
+    "spec_policy",
+    "text_encode",
+    "denoise",
+    "dit_attn",
+    "vae_decode",
+    "audio_vae",
+    "cache_policy",
+    "offload_policy",
+)
 DECODE_SIDE_PHASES = ("decode", "draft", "verify", "spec_policy")
+DIFFUSION_PATCH_PHASES = (
+    "text_encode",
+    "denoise",
+    "dit_attn",
+    "vae_decode",
+    "audio_vae",
+    "cache_policy",
+    "offload_policy",
+)
+DENOISE_SIDE_PHASES = ("denoise", "dit_attn", "cache_policy", "offload_policy")
 
 
 def normalize_pd_role(role: str | None) -> str:
@@ -44,8 +68,31 @@ def current_spec_context(model: Any = None) -> Any:
     return getattr(model, "_kiln_spec", None)
 
 
-def invoke_with_optional_spec(fn: Callable, model: Any, spec_ctx: Any = None) -> Any:
-    """Call `fn(model)` or `fn(model, spec_ctx)` depending on `fn`'s signature."""
+def current_omni_context(model: Any = None) -> Any:
+    """Return the active `OmniContext` attached to `model`, or `None` if absent."""
+    if model is None:
+        return None
+    return getattr(model, "_kiln_omni", None)
+
+
+def _current_diffusion_stage(model: Any = None, ctx: Any = None) -> str | None:
+    """Return active diffusion stage name if attached to `model`, `ctx`, or `KILN_DIFFUSION_STAGE`."""
+    if model is not None:
+        attr = getattr(model, "_kiln_stage", None)
+        if isinstance(attr, str) and attr.strip():
+            return attr.strip().lower()
+    if ctx is not None:
+        role = getattr(ctx, "model_role", None)
+        if isinstance(role, str) and role.strip():
+            return role.strip().lower()
+    env_stage = os.environ.get("KILN_DIFFUSION_STAGE")
+    if isinstance(env_stage, str) and env_stage.strip():
+        return env_stage.strip().lower()
+    return None
+
+
+def invoke_with_optional_context(fn: Callable, model: Any, ctx: Any = None) -> Any:
+    """Call `fn(model)` or `fn(model, ctx)` (or keyword `spec_ctx`/`omni_ctx`/`ctx`) per `fn`'s signature."""
     try:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
@@ -58,13 +105,17 @@ def invoke_with_optional_spec(fn: Callable, model: Any, spec_ctx: Any = None) ->
     )
     has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
     if pos_count >= 2 or has_varargs:
-        return fn(model, spec_ctx)
+        return fn(model, ctx)
     names = {p.name for p in params}
-    if "spec_ctx" in names:
-        return fn(model, spec_ctx=spec_ctx)
-    if "spec" in names:
-        return fn(model, spec=spec_ctx)
+    for kw in ("omni_ctx", "spec_ctx", "ctx", "omni", "spec", "context"):
+        if kw in names:
+            return fn(model, **{kw: ctx})
     return fn(model)
+
+
+def invoke_with_optional_spec(fn: Callable, model: Any, spec_ctx: Any = None) -> Any:
+    """Backward-compatible wrapper over `invoke_with_optional_context` for `SpecContext`."""
+    return invoke_with_optional_context(fn, model, spec_ctx)
 
 
 def _resolve_patch_phase(phase: str, regime: str) -> str:
@@ -77,6 +128,16 @@ def _resolve_patch_phase(phase: str, regime: str) -> str:
         p = "verify"
     elif p == "policy":
         p = "spec_policy"
+    elif p in ("text_encoder",):
+        p = "text_encode"
+    elif p in ("dit", "dit_step"):
+        p = "denoise"
+    elif p in ("vae", "video_vae"):
+        p = "vae_decode"
+    elif p in ("cache",):
+        p = "cache_policy"
+    elif p in ("offload",):
+        p = "offload_policy"
     if p == "all":
         reg = str(regime or "").strip().lower()
         if reg in ("prefill", "prefill_only"):
@@ -89,6 +150,8 @@ def _resolve_patch_phase(phase: str, regime: str) -> str:
             p = "verify"
         elif reg == "spec_policy":
             p = "spec_policy"
+        elif reg in DIFFUSION_PATCH_PHASES:
+            p = reg
     if p not in VALID_PATCH_PHASES:
         raise ValueError(f"Unsupported patch phase {phase!r}; expected one of {VALID_PATCH_PHASES}")
     return p
@@ -127,6 +190,43 @@ def patch_matches_pd_role(spec: PatchSpec | None, pd_role: str) -> bool:
     if role == "decode":
         return spec.phase in DECODE_SIDE_PHASES
     return False
+
+
+def _normalize_diffusion_stage(stage: str | None) -> str:
+    val = (stage or "").strip().lower()
+    if not val or val in ("all", "both", "full", "e2e"):
+        return "all"
+    if val in ("text_encode", "text_encoder", "encode"):
+        return "text_encode"
+    if val in ("denoise", "dit", "dit_step", "transformer"):
+        return "denoise"
+    if val in ("dit_attn",):
+        return "dit_attn"
+    if val in ("vae_decode", "video_vae", "vae"):
+        return "vae_decode"
+    if val in ("audio_vae", "audio_decode", "audio"):
+        return "audio_vae"
+    if val in ("cache_policy", "cache"):
+        return "cache_policy"
+    if val in ("offload_policy", "offload"):
+        return "offload_policy"
+    if val in ("prefill", "prefill_only", "kv_producer"):
+        return "prefill"
+    if val in ("decode", "decode_only", "kv_consumer"):
+        return "decode"
+    return val
+
+
+def patch_matches_stage(spec: PatchSpec | None, stage: str | None) -> bool:
+    """Return True if `spec` applies to a Diffusion/Omni pipeline `stage` (or PD role)."""
+    norm = _normalize_diffusion_stage(stage)
+    if spec is None or norm == "all" or spec.phase == "all":
+        return True
+    if norm in ("prefill", "decode"):
+        return patch_matches_pd_role(spec, norm)
+    if norm == "denoise":
+        return spec.phase in DENOISE_SIDE_PHASES
+    return spec.phase == norm
 
 
 def kiln_patch(
@@ -177,28 +277,32 @@ def make_composite_forward(
     patches = _discover_patches(namespace_or_patches)
     applied_undos: list[Callable[..., Any]] = []
 
-    def _run_undos(model: Any, spec_ctx: Any = None) -> list[BaseException]:
+    def _run_undos(model: Any, ctx: Any = None) -> list[BaseException]:
         errors: list[BaseException] = []
-        eff_spec = spec_ctx if spec_ctx is not None else current_spec_context(model)
+        eff_ctx = ctx if ctx is not None else (current_spec_context(model) or current_omni_context(model))
         while applied_undos:
             undo = applied_undos.pop()
             try:
-                invoke_with_optional_spec(undo, model, eff_spec)
+                invoke_with_optional_context(undo, model, eff_ctx)
             except BaseException as exc:
                 errors.append(exc)
         return errors
 
-    def make_forward(model: Any, spec_ctx: Any = None):
+    def make_forward(model: Any, ctx: Any = None):
         applied_undos.clear()
         root_forward = None
         active_role = current_pd_role(model)
-        eff_spec = spec_ctx if spec_ctx is not None else current_spec_context(model)
+        eff_ctx = ctx if ctx is not None else (current_spec_context(model) or current_omni_context(model))
+        active_stage = _current_diffusion_stage(model, eff_ctx)
         try:
             for patch_fn in patches:
                 spec = getattr(patch_fn, "__kiln_patch__", None)
-                if isinstance(spec, PatchSpec) and not patch_matches_pd_role(spec, active_role):
-                    continue
-                res = invoke_with_optional_spec(patch_fn, model, eff_spec)
+                if isinstance(spec, PatchSpec):
+                    if active_role != "both" and not patch_matches_pd_role(spec, active_role):
+                        continue
+                    if active_stage is not None and not patch_matches_stage(spec, active_stage):
+                        continue
+                res = invoke_with_optional_context(patch_fn, model, eff_ctx)
                 undo_fn = None
                 if isinstance(spec, PatchSpec) and spec.returns_forward:
                     if isinstance(res, tuple) and len(res) == 2:
@@ -218,12 +322,12 @@ def make_composite_forward(
                 if callable(undo_fn):
                     applied_undos.append(undo_fn)
         except BaseException:
-            _run_undos(model, eff_spec)
+            _run_undos(model, eff_ctx)
             raise
         return root_forward
 
-    def restore(model: Any, spec_ctx: Any = None) -> None:
-        errors = _run_undos(model, spec_ctx)
+    def restore(model: Any, ctx: Any = None) -> None:
+        errors = _run_undos(model, ctx)
         if errors:
             raise errors[0]
 
@@ -242,6 +346,21 @@ _CANONICAL_TAG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("moe", ("moe", "humming", "experts", "grouped_gemm")),
     ("mla_rope", ("mla_rope", "inverse_rope", "rotary")),
     ("mla", ("mla", "flashmla", "sparse_mla")),
+    ("dit", ("dit_block", "ditblock", "dit_attn", "dit_model", "diffusion_transformer", "mmdit")),
+    ("adaln", ("adaln", "ada_ln", "indexed_mod", "modulation")),
+    ("rope_3d", ("rope_3d", "rope3d", "rotary_3d", "3d_rope", "qk_norm_rope")),
+    ("sparse_attn", ("sparse_attn", "sparse_video_attn", "block_sparse", "vsa_h3")),
+    ("subblock", ("subblock", "sub_block")),
+    ("rainfusion", ("rainfusion", "rain_fusion")),
+    ("cache_dit", ("cache_dit", "cachedit", "dbcache", "taylorseer")),
+    ("teacache", ("teacache", "tea_cache")),
+    ("ulysses_sp", ("ulysses_sp", "ulysses", "seq_parallel_ulysses")),
+    ("ring_attn", ("ring_attn", "ring_attention", "ring_p2p", "ring_sp")),
+    ("conv3d", ("conv3d", "conv_3d", "causal_conv3d", "upsample3d")),
+    ("video_vae", ("video_vae", "vae_decode", "autoencoder_kl", "causal_vae")),
+    ("audio_vae", ("audio_vae", "audio_decode", "vocoder", "mel_vae")),
+    ("qwen_vl", ("qwen_vl", "qwen3_vl", "qwen2_vl", "text_encoder")),
+    ("offload", ("offload", "layerwise_dlo", "dlo_manager", "cpu_offload")),
     ("attention", ("attention", "attn", "flashinfer", "flash_attn")),
     ("all_reduce", ("allreduce", "all_reduce", "multicast", "symm_mem", "nccl")),
     ("embed", ("embed", "lm_head", "vocab_parallel")),
@@ -343,11 +462,17 @@ def _extract_decorator_patch(call: ast.Call) -> dict[str, Any]:
     return {"name": name, "regime": regime, "phase": resolved_phase, "targets": targets}
 
 
+_DIT_WORD_RE = re.compile(r"(?:^|[^a-z])dit(?:$|[^a-z])")
+
+
 def _infer_tags(tokens: Sequence[str]) -> list[str]:
-    joined = " ".join(tokens).lower()
+    joined_raw = " ".join(tokens)
+    joined = joined_raw.lower()
     out: list[str] = []
     for tag, keywords in _CANONICAL_TAG_KEYWORDS:
         if any(kw in joined for kw in keywords):
+            out.append(tag)
+        elif tag == "dit" and ("DiT" in joined_raw or _DIT_WORD_RE.search(joined)):
             out.append(tag)
     return out
 
@@ -817,6 +942,7 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
             "effective_phase": "all",
             "only_kiln_patches": False,
             "allows_spec_drop": False,
+            "allows_lossy_diffusion": False,
             "needs_prebuild": False,
             "build_triggers": [],
             "patches": [],
@@ -850,6 +976,8 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
     explicit_only_patches: bool | None = None
     explicit_prebuild: bool | None = None
     explicit_allow_spec_drop: bool = False
+    explicit_allow_lossy: bool = False
+    emb_allows_lossy: bool = False
     has_custom_make_forward = False
     has_toplevel_mutation = False
     imports_subprocess = False
@@ -945,6 +1073,9 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
                 elif tgt.id == "KILN_ALLOW_SPEC_DROP":
                     if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
                         explicit_allow_spec_drop = stmt.value.value
+                elif tgt.id == "KILN_ALLOW_LOSSY":
+                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, bool):
+                        explicit_allow_lossy = stmt.value.value
                 elif tgt.id == "SPEEDUP":
                     num = _literal_num(stmt.value)
                     if num is not None:
@@ -988,6 +1119,7 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
                 patches.append(pinfo)
                 if pinfo["name"]:
                     _add_tag(pinfo["name"])
+                    symbol_tokens.append(pinfo["name"])
                 if pinfo["regime"] and pinfo["regime"] != "all":
                     _add_regime(pinfo["regime"])
                 if pinfo["phase"] and pinfo["phase"] != "all" and pinfo["phase"] not in seen_phases:
@@ -1090,6 +1222,10 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
             effective_phase = "prefill"
         elif patch_phases and patch_phases.issubset(set(DECODE_SIDE_PHASES)):
             effective_phase = next(iter(patch_phases)) if len(patch_phases) == 1 else "decode"
+        elif patch_phases and patch_phases.issubset(set(DENOISE_SIDE_PHASES)):
+            effective_phase = next(iter(patch_phases)) if len(patch_phases) == 1 else "denoise"
+        elif len(patch_phases) == 1 and next(iter(patch_phases)) in DIFFUSION_PATCH_PHASES:
+            effective_phase = next(iter(patch_phases))
         else:
             effective_phase = "all"
     else:
@@ -1132,6 +1268,8 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
                 if ph and ph != "all" and ph not in seen_phases:
                     seen_phases.add(ph)
                     phases.append(ph)
+            if emb_info.get("allows_lossy_diffusion"):
+                emb_allows_lossy = True
             for w in emb_info.get("warnings", ()):
                 if w not in seen_warnings:
                     seen_warnings.add(w)
@@ -1143,6 +1281,12 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
         or "spec_policy" in seen_tags
         or "spec_policy" in seen_phases
     )
+    allows_lossy_diffusion = bool(
+        explicit_allow_lossy
+        or emb_allows_lossy
+        or effective_phase == "cache_policy"
+        or "cache_policy" in seen_phases
+    )
 
     return {
         "syntax_ok": True,
@@ -1153,6 +1297,7 @@ def inspect_candidate_source(source: str, *, _depth: int = 0) -> dict[str, Any]:
         "effective_phase": effective_phase,
         "only_kiln_patches": only_kiln_patches,
         "allows_spec_drop": allows_spec_drop,
+        "allows_lossy_diffusion": allows_lossy_diffusion,
         "needs_prebuild": needs_prebuild,
         "build_triggers": build_triggers,
         "patches": patches,
@@ -1260,6 +1405,7 @@ def compose_candidates(
     merged_phase = next(iter(parent_phases)) if len(parent_phases) == 1 else "all"
     merged_only_patches = all(bool(info.get("only_kiln_patches")) for _, info in inspected)
     merged_needs_prebuild = any(bool(info.get("needs_prebuild")) for _, info in inspected)
+    merged_allows_lossy = any(bool(info.get("allows_lossy_diffusion")) for _, info in inspected)
 
     lines: list[str] = [
         '"""Auto-composed orthogonal candidate synthesized by `kiln merge`."""',
@@ -1272,12 +1418,14 @@ def compose_candidates(
         f"KILN_PARENTS = {parent_ids!r}",
         f"KILN_TAGS = {merged_tags!r}",
     ]
-    if merged_phase in ("prefill", "decode"):
+    if merged_phase in ("prefill", "decode", *DIFFUSION_PATCH_PHASES):
         lines.append(f"KILN_PHASE = {merged_phase!r}")
     if merged_only_patches:
         lines.append("KILN_ONLY_PATCHES = True")
     if merged_needs_prebuild:
         lines.append("KILN_PREBUILD = True")
+    if merged_allows_lossy:
+        lines.append("KILN_ALLOW_LOSSY = True")
     if has_mock_speedup:
         lines.append(f"SPEEDUP = {round(combined_speedup, 6)!r}")
     if combined_buckets:
@@ -1313,13 +1461,14 @@ def compose_candidates(
         "    _LOADED_PARENTS.clear()",
         "",
         "",
-        "def _restore_applied(applied: list[tuple[str, types.ModuleType]], model) -> None:",
+        "def _restore_applied(applied: list[tuple[str, types.ModuleType]], model, ctx=None) -> None:",
+        "    from kiln.patches import invoke_with_optional_context",
         "    first_err = None",
         "    for mod_name, mod in reversed(applied):",
         "        restore_fn = getattr(mod, 'restore', None)",
         "        if callable(restore_fn):",
         "            try:",
-        "                restore_fn(model)",
+        "                invoke_with_optional_context(restore_fn, model, ctx)",
         "            except BaseException as exc:",
         "                if first_err is None:",
         "                    first_err = exc",
@@ -1329,8 +1478,10 @@ def compose_candidates(
         "        raise first_err",
         "",
         "",
-        "def make_forward(model):",
-        "    restore(model)",
+        "def make_forward(model, ctx=None):",
+        "    from kiln.patches import current_omni_context, current_spec_context, invoke_with_optional_context",
+        "    eff_ctx = ctx if ctx is not None else (current_spec_context(model) or current_omni_context(model))",
+        "    restore(model, eff_ctx)",
         "    root_forward = None",
         "    applied: list[tuple[str, types.ModuleType]] = []",
         "    try:",
@@ -1344,22 +1495,22 @@ def compose_candidates(
         "                mk, auto_restore = make_composite_forward(vars(mod))",
         "                if not hasattr(mod, 'restore'):",
         "                    mod.restore = auto_restore",
-        "            new_fwd = mk(model)",
+        "            new_fwd = invoke_with_optional_context(mk, model, eff_ctx)",
         "            if new_fwd is not None:",
         "                model.forward = new_fwd",
         "                root_forward = new_fwd",
         "    except BaseException:",
         "        _LOADED_PARENTS.clear()",
-        "        _restore_applied(applied, model)",
+        "        _restore_applied(applied, model, eff_ctx)",
         "        raise",
         "    return root_forward",
         "",
         "",
-        "def restore(model) -> None:",
+        "def restore(model, ctx=None) -> None:",
         "    applied = list(_LOADED_PARENTS)",
         "    _LOADED_PARENTS.clear()",
         "    if applied:",
-        "        _restore_applied(applied, model)",
+        "        _restore_applied(applied, model, ctx)",
         "",
     ])
     if merged_needs_prebuild:

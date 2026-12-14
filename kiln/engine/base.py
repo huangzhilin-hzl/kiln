@@ -16,8 +16,9 @@ from collections.abc import Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import Any
 
-from kiln.bench.traffic import Request
+from kiln.bench.traffic import MediaRequest, Request, media_request_bucket_label
 from kiln.config import TierPhase
 
 
@@ -78,13 +79,26 @@ class MeasureResult:
     extra: dict = field(default_factory=dict)   # e.g. AgentX P90 interactivity, export path
 
     itl_samples_ms: list[float] = field(default_factory=list)
+    e2e_latency_s: float = 0.0
+    denoise_step_ms: float = 0.0
+    throughput_rps: float = 0.0
+    fps: float = 0.0
+    rtf: float = 0.0
+    runs_latency_s: list[float] = field(default_factory=list)
+    stage_ms: dict[str, float] = field(default_factory=dict)
 
     @property
     def variance_pct(self) -> float:
-        r = self.runs_decode_tps if self.runs_decode_tps else self.runs_prefill_tps
+        r = (
+            self.runs_decode_tps
+            if self.runs_decode_tps
+            else (self.runs_prefill_tps if self.runs_prefill_tps else self.runs_latency_s)
+        )
         if len(r) < 2:
             return 0.0
         mean = sum(r) / len(r)
+        if mean == 0.0:
+            return 0.0
         return 100.0 * (max(r) - min(r)) / mean
 
 
@@ -121,6 +135,31 @@ def bucket_tps_for_requests(
             out["decode_verify_65_128"] = decode_tps
     if prefill_tps > 0:
         out["prefill_large"] = prefill_tps
+    return out
+
+
+def bucket_latencies_for_media(
+    requests: Sequence[MediaRequest],
+    e2e_latency_s: float,
+    denoise_step_ms: float = 0.0,
+) -> dict[str, float]:
+    """Classify Diffusion/Omni media measurements into canonical shape/task latency buckets."""
+    out: dict[str, float] = {}
+    labels: list[str] = []
+    seen: set[str] = set()
+    for req in requests:
+        if isinstance(req, MediaRequest):
+            lbl = media_request_bucket_label(req)
+            if lbl not in seen:
+                seen.add(lbl)
+                labels.append(lbl)
+    if not labels and (e2e_latency_s > 0 or denoise_step_ms > 0):
+        labels = ["media_default"]
+    if e2e_latency_s > 0 and math.isfinite(e2e_latency_s):
+        for lbl in labels:
+            out[lbl] = float(e2e_latency_s)
+    if denoise_step_ms > 0 and math.isfinite(denoise_step_ms):
+        out["denoise_step_ms"] = float(denoise_step_ms)
     return out
 
 
@@ -361,6 +400,11 @@ class Engine(abc.ABC):
     def assessment_phase(self) -> TierPhase:
         return _borrower_phase.get() or self.tier.phase
 
+    @property
+    def is_diffusion(self) -> bool:
+        """Return True when this engine serves a Diffusion/Omni workload."""
+        return False
+
     @abc.abstractmethod
     def start(self) -> None: ...
 
@@ -416,6 +460,20 @@ class Engine(abc.ABC):
     def is_alive(self) -> bool:
         """Return whether the backing engine/worker processes are healthy and alive."""
         return True
+
+    def health_probe(self) -> bool:
+        """Lightweight liveness/readiness health probe (defaults to `is_alive()`)."""
+        return self.is_alive()
+
+    def diffusion_probe(
+        self,
+        requests: Sequence[MediaRequest],
+        *,
+        seed: int = 42,
+        steps: int | None = None,
+    ) -> dict[str, Any]:
+        """Run a deterministic Diffusion/Omni correctness probe returning latents/frames/audio/controls."""
+        return {}
 
     def capture_snapshots(self, snapshot_dir: str, m_buckets: list[int]) -> dict | None:
         """Optionally capture representative submodule tensor snapshots for `kiln micro`."""

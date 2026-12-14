@@ -513,6 +513,108 @@ def test_deepseek_v41_dspark_allows_decode_dp_attention_v16_fix(capsys):
     assert p_spec["env_overrides"]["KILN_PD_ROLE"] == "prefill"
 
 
+def test_deepseek_v41_dspark_v24_3p2d_config_and_attn_dp_validation(capsys):
+    import kiln.cli as cli_mod
+
+    base_p = {
+        "tp_size": 8,
+        "dp_size": 1,
+        "enable_prefill_cp": True,
+        "cp_strategy": "interleave",
+        "dsv4_prefill_backend": "flashmla_sparse_q8",
+        "speculative_algorithm": "DSPARK",
+        "speculative_dspark_block_size": 5,
+        "speculative_draft_model_path": "/home/models/dsv41flash-dspark",
+    }
+    base_d = {
+        "tp_size": 8,
+        "attn_dp_size": 8,
+        "enable_dp_lm_head": True,
+        "speculative_algorithm": "DSPARK",
+        "speculative_dspark_block_size": 5,
+        "speculative_draft_model_path": "/home/models/dsv41flash-dspark",
+        "speculative_dspark_align_verify_tokens_to_graph_tier": True,
+    }
+    validate_sglang_pd_args(
+        "/home/models/DeepSeek-V4.1-Flash-1017",
+        "mooncake",
+        [base_p, base_p, base_p],
+        [base_d, base_d],
+    )
+
+    with pytest.raises(ValueError, match="attn_dp_size=1 on prefill"):
+        validate_sglang_pd_args(
+            "/home/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [{**base_p, "attn_dp_size": 8}],
+            [base_d],
+        )
+
+    with pytest.raises(ValueError, match="tp_size % attn_dp_size == 0"):
+        validate_sglang_pd_args(
+            "/home/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [base_p],
+            [{**base_d, "attn_dp_size": 3}],
+        )
+
+    with pytest.raises(ValueError, match="speculative_draft_model_path"):
+        validate_sglang_pd_args(
+            "/home/models/DeepSeek-V4.1-Flash-1017",
+            "mooncake",
+            [{**base_p, "speculative_draft_model_path": None}],
+            [base_d],
+        )
+
+    # resolved_num_gpus respects attn_dp_size without multiplying tp_size * dp_size
+    node_attn_dp = PDNodeConfig(url="http://d0:31404", engine_overrides={"attn_dp_size": 8, "dp_size": 8})
+    assert node_attn_dp.resolved_num_gpus(EngineConfig(tensor_parallel_size=8), {}) == 8
+
+    cfg_path = "configs/dsv41_flash_h20_3p2d_v24_dspark.yaml"
+    run = RunConfig.load(cfg_path)
+    assert [t.name for t in run.tiers] == ["fast_decode", "fast_prefill", "slow"]
+    fast_decode = run.tiers[0]
+    assert fast_decode.env["SGLANG_RAGGED_VERIFY_MODE"] == "compact"
+    assert fast_decode.engine_overrides["attn_dp_size"] == 8
+    assert fast_decode.engine_overrides["speculative_dspark_align_verify_tokens_to_graph_tier"] is True
+
+    slow_tier = run.tiers[2]
+    assert slow_tier.pd is not None
+    assert len(slow_tier.pd.prefill) == 3 and len(slow_tier.pd.decode) == 2
+    eng = make_engine(run.engine, slow_tier)
+    assert isinstance(eng, SGLangPDServerEngine)
+    assert eng.total_gpus == 40  # 3P * 8 + 2D * 8
+
+    cli_mod.main(["pd-node", "-c", cfg_path, "--role", "decode", "--index", "1", "--host", "0.0.0.0", "--dry-run"])
+    d_spec = json.loads(capsys.readouterr().out)
+    d_cmd = d_spec["cmd"]
+    assert d_cmd[d_cmd.index("--port") + 1] == "31405"
+    assert d_cmd[d_cmd.index("--attn-dp-size") + 1] == "8"
+    assert "--dp-size" not in d_cmd
+    assert "--enable-dp-attention" not in d_cmd
+    assert "--enable-dp-lm-head" in d_cmd
+    assert "--speculative-dspark-align-verify-tokens-to-graph-tier" in d_cmd
+    assert d_cmd[d_cmd.index("--speculative-draft-model-path") + 1] == "/home/models/dsv41flash-dspark"
+    assert d_cmd[d_cmd.index("--chunked-prefill-size") + 1] == "16384"
+    assert d_cmd[d_cmd.index("--mem-fraction-static") + 1] == "0.85"
+    assert d_spec["env_overrides"]["SGLANG_OPT_DSV41_SM90"] == "1"
+    assert d_spec["env_overrides"]["SGLANG_RAGGED_VERIFY_MODE"] == "compact"
+    assert "SGLANG_USE_CUDA_IPC_TRANSPORT" not in d_spec["env_overrides"]
+
+    cli_mod.main(["pd-node", "-c", cfg_path, "--role", "prefill", "--index", "2", "--host", "0.0.0.0", "--dry-run"])
+    p_spec = json.loads(capsys.readouterr().out)
+    p_cmd = p_spec["cmd"]
+    assert p_cmd[p_cmd.index("--port") + 1] == "31403"
+    assert p_cmd[p_cmd.index("--dsv4-prefill-backend") + 1] == "flashmla_sparse_q8"
+    assert p_cmd[p_cmd.index("--chunked-prefill-size") + 1] == "32768"
+    assert p_cmd[p_cmd.index("--mem-fraction-static") + 1] == "0.78"
+    assert p_cmd[p_cmd.index("--shortest-prefill-aging-factor") + 1] == "0.05"
+    assert p_cmd[p_cmd.index("--speculative-draft-model-path") + 1] == "/home/models/dsv41flash-dspark"
+    assert "--speculative-dspark-align-verify-tokens-to-graph-tier" not in p_cmd
+    assert "SGLANG_RAGGED_VERIFY_MODE" not in p_spec["env_overrides"]
+    assert p_spec["env_overrides"]["KILN_PD_ROLE"] == "prefill"
+
+
 def test_sglang_multi_dp_rank_window_delta_spec_metrics():
     from kiln.bench.traffic import Request
     from kiln.engine.base import compute_sglang_spec_metrics_delta

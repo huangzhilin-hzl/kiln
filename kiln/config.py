@@ -63,7 +63,8 @@ class PDNodeConfig(BaseModel):
         merged = {**cfg.extra_args, **tier_overrides, **self.engine_overrides}
         tp = int(merged.get("tp_size", cfg.tensor_parallel_size))
         dp = int(merged.get("dp_size", 1))
-        dp_attn = bool(merged.get("enable_dp_attention", False))
+        attn_dp = int(merged.get("attn_dp_size", 1))
+        dp_attn = bool(merged.get("enable_dp_attention", False)) or attn_dp > 1
         return tp if dp_attn else tp * dp
 
 

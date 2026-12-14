@@ -106,6 +106,7 @@ def validate_sglang_pd_args(
                 f"got {transfer_backend!r}"
             )
         spec_blocks: set[int] = set()
+        draft_paths: set[str] = set()
         tp_sizes: set[int] = set()
         for role, idx, a in all_nodes:
             alg = str(a.get("speculative_algorithm") or "").upper()
@@ -115,8 +116,10 @@ def validate_sglang_pd_args(
                     f"speculative_algorithm='DSPARK' ({role}[{idx}] has {a.get('speculative_algorithm')!r})"
                 )
             spec_blocks.add(int(a.get("speculative_dspark_block_size", 5)))
+            draft_paths.add(str(a.get("speculative_draft_model_path") or "").strip())
             tp = int(a.get("tp_size", 1))
             dp = int(a.get("dp_size", 1))
+            attn_dp = int(a.get("attn_dp_size", 1))
             tp_sizes.add(tp)
             if int(a.get("dcp_size", 1)) != 1:
                 raise ValueError(
@@ -126,6 +129,10 @@ def validate_sglang_pd_args(
                 if dp != 1:
                     raise ValueError(
                         f"prefill[{idx}]: DeepSeek-V4.1 DSpark PD requires dp_size=1 on prefill workers"
+                    )
+                if attn_dp != 1:
+                    raise ValueError(
+                        f"prefill[{idx}]: DeepSeek-V4.1 DSpark PD requires attn_dp_size=1 on prefill workers"
                     )
                 if a.get("enable_prefill_cp"):
                     cp_strat = str(a.get("cp_strategy") or "interleave")
@@ -148,7 +155,14 @@ def validate_sglang_pd_args(
                     )
                 if dp < 1:
                     raise ValueError(f"decode[{idx}]: invalid dp_size={dp}")
-                if dp > 1 and not a.get("enable_dp_attention"):
+                if attn_dp < 1:
+                    raise ValueError(f"decode[{idx}]: invalid attn_dp_size={attn_dp}")
+                if attn_dp > 1 and (attn_dp > tp or tp % attn_dp != 0):
+                    raise ValueError(
+                        f"decode[{idx}]: attn_dp_size requires 1 <= attn_dp_size <= tp_size and "
+                        f"tp_size % attn_dp_size == 0 (got tp_size={tp}, attn_dp_size={attn_dp})"
+                    )
+                if dp > 1 and not a.get("enable_dp_attention") and attn_dp <= 1:
                     raise ValueError(
                         f"decode[{idx}]: DeepSeek-V4.1 DSpark PD requires enable_dp_attention when dp_size > 1"
                     )
@@ -160,6 +174,10 @@ def validate_sglang_pd_args(
         if len(spec_blocks) > 1:
             raise ValueError(
                 f"DeepSeek-V4.1 DSpark PD requires matching speculative_dspark_block_size across P and D, got {sorted(spec_blocks)}"
+            )
+        if len(draft_paths) > 1:
+            raise ValueError(
+                f"DeepSeek-V4.1 DSpark PD requires matching speculative_draft_model_path across P and D, got {sorted(draft_paths)}"
             )
         if len(tp_sizes) > 1:
             raise ValueError(

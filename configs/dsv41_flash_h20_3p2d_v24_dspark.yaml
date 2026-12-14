@@ -1,0 +1,284 @@
+# DeepSeek-V4.1-Flash-1017 Speculative Optimization Config — 3P2D H20 / H20-3e (SGLang v24 + external DSpark draft).
+#
+# Key stack alignment (3P2D = 40 GPUs text-only `language_only=true` slice of a 1E3P2D layout):
+# - Shared P/D stack (`SGLANG_OPT_DSV41_SM90=1`):
+#   `tp_size=8`, `ep_size=1`, `attention_backend=dsv4`, `moe_runner_backend=humming`,
+#   `moe_a2a_backend=none`, `swa_full_tokens_ratio=0.05`, `language_only=true`,
+#   `speculative_algorithm=DSPARK`, `speculative_dspark_block_size=5`,
+#   `speculative_draft_model_path=/home/models/dsv41flash-dspark`
+#   (replace with your local external draft checkpoint path, or remove to use built-in DSpark weights).
+# - Decode (`fast_decode` & `slow` 2D):
+#   `attn_dp_size=8`, `enable_dp_lm_head=true`, `chunked_prefill_size=16384`,
+#   `speculative_dspark_align_verify_tokens_to_graph_tier=true`,
+#   `SGLANG_RAGGED_VERIFY_MODE=compact`, `cuda_graph_max_bs_decode=32`,
+#   `max_running_requests=256`, `mem_fraction_static=0.85`, `load_balance_method=total_tokens`.
+# - Prefill (`fast_prefill` & `slow` 3P):
+#   `dp_size=1`, `dsv4_prefill_backend=flashmla_sparse_q8`, `chunked_prefill_size=32768`,
+#   `mem_fraction_static=0.78`, `enable_prefill_cp=true`, `cp_strategy=interleave`,
+#   `enable_cp_decode_attn_tp=true`, `enable_decoder_swa_bounded_replay=true`,
+#   `schedule_policy=shortest-prefill-first`, `shortest_prefill_aging_factor=0.05`,
+#   HiCache (`130 GiB`, `page_first`, `write_through`, `kernel`).
+#
+# Recommended cluster layouts:
+# 1) Minimal 1-Node Decode Spec Loop (1x8 H20 / H20-3e):
+#      kiln serve -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --tiers fast_decode --host 0.0.0.0
+# 2) 2-Node P+D Fast Loop (2x8 H20 / H20-3e):
+#      Pod 0 (Decode fast):  kiln serve  -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --tiers fast_decode --host 0.0.0.0
+#      Pod 1 (Prefill fast): kiln worker -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --tier fast_prefill --server http://kiln-control:18765
+# 3) Full 3P2D End-to-End Promotion Loop (add 5x8 H20 / H20-3e = 40 GPUs for `slow`):
+#      Prefill 0: kiln pd-node -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --role prefill --index 0 --host 0.0.0.0
+#      Prefill 1: kiln pd-node -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --role prefill --index 1 --host 0.0.0.0
+#      Prefill 2: kiln pd-node -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --role prefill --index 2 --host 0.0.0.0
+#      Decode  0: kiln pd-node -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --role decode  --index 0 --host 0.0.0.0
+#      Decode  1: kiln pd-node -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --role decode  --index 1 --host 0.0.0.0
+#      Driver:    kiln worker  -c configs/dsv41_flash_h20_3p2d_v24_dspark.yaml --tier slow --server http://kiln-control:18765
+name: dsv41-flash-h20-3p2d-v24-dspark
+engine:
+  kind: sglang_server
+  model: /home/models/DeepSeek-V4.1-Flash-1017
+  tensor_parallel_size: 8
+  max_model_len: 262144
+  env:
+    SGLANG_OPT_DSV41_SM90: "1"
+    SGLANG_DEFAULT_THINKING: "1"
+    PYTHONUNBUFFERED: "1"
+  extra_args:
+    trust_remote_code: true
+    ep_size: 1
+    attention_backend: dsv4
+    moe_runner_backend: humming
+    moe_a2a_backend: none
+    swa_full_tokens_ratio: 0.05
+    speculative_algorithm: DSPARK
+    speculative_dspark_block_size: 5
+    speculative_draft_model_path: /home/models/dsv41flash-dspark
+    language_only: true
+    default_thinking: true
+    thinking_trigger: thinking
+    reasoning_parser: auto
+    tool_call_parser: auto
+    enable_repetition_detection: true
+    allow_auto_output_truncate: true
+    enable_cache_report: true
+    enable_metrics: true
+tiers:
+  - name: fast_decode
+    phase: decode
+    metric: decode_tps
+    engine_kind: sglang_server
+    gpus: []
+    port: 31410
+    # 16 concurrent reqs / 8 attn-DP ranks = 2 reqs/DP-rank (target bs_local = 1..4).
+    max_requests: 16
+    repeats: 3
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 900
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+    env:
+      SGLANG_RAGGED_VERIFY_MODE: compact
+    engine_overrides:
+      attn_dp_size: 8
+      enable_dp_lm_head: true
+      speculative_dspark_align_verify_tokens_to_graph_tier: true
+      chunked_prefill_size: 16384
+      load_balance_method: total_tokens
+      mem_fraction_static: 0.85
+      max_running_requests: 256
+      cuda_graph_max_bs_decode: 32
+      tokenizer_worker_num: 8
+  - name: fast_prefill
+    phase: prefill
+    metric: prefill_tps
+    engine_kind: sglang_server
+    gpus: []
+    port: 31411
+    max_requests: 8
+    repeats: 2
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 900
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+    engine_overrides:
+      dp_size: 1
+      dsv4_prefill_backend: flashmla_sparse_q8
+      chunked_prefill_size: 32768
+      enable_prefill_cp: true
+      cp_strategy: interleave
+      enable_cp_decode_attn_tp: true
+      enable_decoder_swa_bounded_replay: true
+      mem_fraction_static: 0.78
+      max_running_requests: 128
+      cuda_graph_max_bs_decode: 128
+      schedule_policy: shortest-prefill-first
+      shortest_prefill_aging_factor: 0.05
+      enable_hierarchical_cache: true
+      hicache_host_memory_mode: cache
+      hicache_size: 130
+      hicache_write_policy: write_through
+      hicache_io_backend: kernel
+      hicache_mem_layout: page_first
+      tokenizer_worker_num: 4
+  - name: slow
+    phase: both
+    engine_kind: sglang_pd_server
+    port: 31480
+    # 32 concurrent reqs / 16 attn-DP ranks across 2D = 2 reqs/DP-rank.
+    max_requests: 32
+    repeats: 1
+    lazy_baseline: true
+    idle_auto_promote_from: fast_decode
+    idle_auto_promote_after_s: 30.0
+    idle_auto_promote_require_certified: true
+    trace_kernels: false
+    timeout_s: 3600
+    pd:
+      transfer_backend: mooncake
+      router_host: 127.0.0.1
+      router_port: 31480
+      router_policy: cache_aware
+      prefill:
+        - url: http://kiln-prefill-0:31401
+          port: 31401
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+          engine_overrides:
+            dp_size: 1
+            dsv4_prefill_backend: flashmla_sparse_q8
+            chunked_prefill_size: 32768
+            enable_prefill_cp: true
+            cp_strategy: interleave
+            enable_cp_decode_attn_tp: true
+            enable_decoder_swa_bounded_replay: true
+            mem_fraction_static: 0.78
+            max_running_requests: 128
+            cuda_graph_max_bs_decode: 128
+            schedule_policy: shortest-prefill-first
+            shortest_prefill_aging_factor: 0.05
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_size: 130
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 4
+        - url: http://kiln-prefill-1:31402
+          port: 31402
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+          engine_overrides:
+            dp_size: 1
+            dsv4_prefill_backend: flashmla_sparse_q8
+            chunked_prefill_size: 32768
+            enable_prefill_cp: true
+            cp_strategy: interleave
+            enable_cp_decode_attn_tp: true
+            enable_decoder_swa_bounded_replay: true
+            mem_fraction_static: 0.78
+            max_running_requests: 128
+            cuda_graph_max_bs_decode: 128
+            schedule_policy: shortest-prefill-first
+            shortest_prefill_aging_factor: 0.05
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_size: 130
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 4
+        - url: http://kiln-prefill-2:31403
+          port: 31403
+          bootstrap_port: 8998
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+          engine_overrides:
+            dp_size: 1
+            dsv4_prefill_backend: flashmla_sparse_q8
+            chunked_prefill_size: 32768
+            enable_prefill_cp: true
+            cp_strategy: interleave
+            enable_cp_decode_attn_tp: true
+            enable_decoder_swa_bounded_replay: true
+            mem_fraction_static: 0.78
+            max_running_requests: 128
+            cuda_graph_max_bs_decode: 128
+            schedule_policy: shortest-prefill-first
+            shortest_prefill_aging_factor: 0.05
+            enable_hierarchical_cache: true
+            hicache_host_memory_mode: cache
+            hicache_size: 130
+            hicache_write_policy: write_through
+            hicache_io_backend: kernel
+            hicache_mem_layout: page_first
+            tokenizer_worker_num: 4
+      decode:
+        - url: http://kiln-decode-0:31404
+          port: 31404
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_RAGGED_VERIFY_MODE: compact
+          engine_overrides:
+            attn_dp_size: 8
+            enable_dp_lm_head: true
+            speculative_dspark_align_verify_tokens_to_graph_tier: true
+            chunked_prefill_size: 16384
+            load_balance_method: total_tokens
+            mem_fraction_static: 0.85
+            max_running_requests: 256
+            cuda_graph_max_bs_decode: 32
+            tokenizer_worker_num: 8
+        - url: http://kiln-decode-1:31405
+          port: 31405
+          num_gpus: 8
+          spawn: false
+          env:
+            MOONCAKE_PROTOCOL: rdma
+            SGLANG_RAGGED_VERIFY_MODE: compact
+          engine_overrides:
+            attn_dp_size: 8
+            enable_dp_lm_head: true
+            speculative_dspark_align_verify_tokens_to_graph_tier: true
+            chunked_prefill_size: 16384
+            load_balance_method: total_tokens
+            mem_fraction_static: 0.85
+            max_running_requests: 256
+            cuda_graph_max_bs_decode: 32
+            tokenizer_worker_num: 8
+# Replace with a shape-matched replay file when available.
+traffic_file: traffic/agentx.jsonl
+correctness:
+  min_token_match: 0.85
+  num_prompts: 16
+  max_new_tokens: 16
+  min_spec_accept_ratio: 0.90
+  spec_policy_min_accept_ratio: 0.35
+hw_profile: profiles/h20_3e_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://0.0.0.0:18765

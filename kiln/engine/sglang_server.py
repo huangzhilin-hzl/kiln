@@ -546,11 +546,14 @@ class SGLangServerEngine(Engine):
             )
         )
         dp = int(self.tier.engine_overrides.get("dp_size", self.cfg.extra_args.get("dp_size", 1)))
+        attn_dp = int(
+            self.tier.engine_overrides.get("attn_dp_size", self.cfg.extra_args.get("attn_dp_size", 1))
+        )
         dp_attn = bool(
             self.tier.engine_overrides.get(
                 "enable_dp_attention", self.cfg.extra_args.get("enable_dp_attention", False)
             )
-        )
+        ) or attn_dp > 1
         n_gpus = len(self.tier.gpus) or (tp if dp_attn else tp * dp)
         artifact_root = Path("runs") / "agentx"
         artifact_root.mkdir(parents=True, exist_ok=True)

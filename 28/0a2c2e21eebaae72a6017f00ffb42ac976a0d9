@@ -1,0 +1,47 @@
+configs/minimax_h3_2gpu_vllm_omni.yaml
+  s_f46a6987eb8294::t_2bae310b1f9389 43-44,49
+configs/minimax_h3_b300_vllm_omni.yaml
+  s_f46a6987eb8294::t_91cab4306a227f 19-21,52-53,55
+configs/minimax_h3_h20_3e_vllm_omni.yaml
+  s_f46a6987eb8294::t_dcd463b314c07a 17-19,21,49-50,52
+configs/minimax_h3_vllm_omni.yaml
+  s_f46a6987eb8294::t_9bdb4e6511792d 33-34,36
+kiln/engine/media_replay.py
+  s_00dae23c1baa6f::t_7519538a46e778 8,22-76,204-528,576-621,624,627,629-631,636,638-640,645,649-659,663-674,777,781-786,789,795-835,872-883,890,897-900,910-913,923,927-928,937
+kiln/engine/vllm_omni_ext.py
+  s_f46a6987eb8294::t_6d94aa060582a9 69-70,113-114,124,134-135,143,153,158,220-300,304,312-318,320-353,467-476,848-851,857-859,1133-1146,1151,1165-1174,1250,1258-1266,1307,1328-1336,1376-1400
+kiln/engine/vllm_omni_server.py
+  s_f46a6987eb8294::t_4c7762921fb5fc 23,36,62-63,74,86-87,259-334,337-356,361-374,377,380-382,384-385,388-397,400,438-439,461-466,510-513,532,534-535,540-549,551,561-764,858-861,952-953,982-985,1010-1026,1041,1055,1059,1062-1063,1076,1080-1087,1226-1236,1257,1276,1278-1309,1312-1335,1367-1371,1375-1381,1471-1472,1498-1499,1522-1525,1635-1645,1676-1691,1715-1718,1721-1727
+tests/test_diffusion_agents_configs.py
+  s_f46a6987eb8294::t_ba95670c0e2676 112,114-115,130-133
+tests/test_vllm_omni.py
+  s_f46a6987eb8294::t_405488b6363499 914-923,930,934-937,979-982,984-988,1153-1158,1163
+tests/test_vllm_omni_runtime_compat.py
+  s_f46a6987eb8294::t_29984fd65b60c3 1-1019
+traffic/sample_diffusion.jsonl
+  s_f46a6987eb8294::t_228236fae0ed3f 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "280a2c2e21eebaae72a6017f00ffb42ac976a0d9",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

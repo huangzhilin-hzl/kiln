@@ -1,0 +1,56 @@
+kiln/config.py
+  s_a1321daa4d57a8::t_ae38fcb5f7c5e2 369-370,497-498
+tests/test_regressions.py
+  s_a1321daa4d57a8::t_ae38fcb5f7c5e2 796-798,801,803-805,811-812
+configs/dsv41_flash_h20.yaml
+  s_a1321daa4d57a8::t_74f5b6db7fef87 73
+configs/dsv41_flash_h20_1node_tp4.yaml
+  s_a1321daa4d57a8::t_68e8dd375d969f 49
+configs/dsv41_flash_h20_2p1d_v16_spec.yaml
+  s_a1321daa4d57a8::t_e99ad5c204832b 214
+configs/dsv41_flash_h20_3p2d_v24_dspark.yaml
+  s_a1321daa4d57a8::t_ac7aa14d5d70ef 288
+configs/dsv41_flash_h20_sglang.yaml
+  s_a1321daa4d57a8::t_42a286bd6cc62f 85
+configs/dsv41_flash_h20_sglang_pd.yaml
+  s_a1321daa4d57a8::t_4f766e0d8284b4 112
+configs/ergo_b300.yaml
+  s_a1321daa4d57a8::t_b2e0bc7ec424e7 136
+configs/ergo_h20_3e.yaml
+  s_a1321daa4d57a8::t_f7b0afbfd4691e 111
+configs/inkling2_mini_h20_3e_sglang.yaml
+  s_a1321daa4d57a8::t_26b79f9b7d34e4 99
+configs/minimax_h3_2gpu_vllm_omni.yaml
+  s_a1321daa4d57a8::t_088df51437cb2c 102
+configs/minimax_h3_b300_vllm_omni.yaml
+  s_a1321daa4d57a8::t_002d87e4344a7a 107
+configs/minimax_h3_h20_3e_vllm_omni.yaml
+  s_a1321daa4d57a8::t_99a867c96e4788 103
+configs/minimax_h3_sglang_diffusion.yaml
+  s_a1321daa4d57a8::t_d8a6368b049d5a 79
+configs/minimax_h3_vllm_omni.yaml
+  s_a1321daa4d57a8::t_ddd7dfd5f32be0 89
+configs/qwen4_35b_a3b_b300_sglang.yaml
+  s_a1321daa4d57a8::t_875fda64b6d020 101
+configs/qwen4_35b_a3b_h20_3e_sglang.yaml
+  s_a1321daa4d57a8::t_38e459f3809cf3 103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1108f7a7929fcbcb6b9b9c9e4563eed7711db6b9",
+  "prompts": {},
+  "sessions": {
+    "s_a1321daa4d57a8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2738a-bef2-78f1-9db5-39b99e9a2bb8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_ae38fcb5f7c5e2": 1
+  }
+}

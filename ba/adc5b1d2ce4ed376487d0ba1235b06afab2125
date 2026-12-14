@@ -1,0 +1,32 @@
+configs/dsv41_flash_h20_3p2d_v24_dspark.yaml
+  h_7339bf36ecd0bc 21-25,44-45,283
+kiln/agents/launcher.py
+  h_7339bf36ecd0bc 181,317-321,326-338,402-404,507-509,643,654-661,669-677
+kiln/agents/refs_index.py
+  h_7339bf36ecd0bc 69-71
+kiln/cli.py
+  h_7339bf36ecd0bc 73,79-84,875,880-883,886,894,1122
+kiln/config.py
+  h_7339bf36ecd0bc 188-189,473,512-518
+kiln/engine/sglang_ext.py
+  h_7339bf36ecd0bc 123-133,137-157,160,168,176-183,432-485,644,655-656,662,679,729,876-877,882-883,888,967-973,1044-1047,1050-1054,1154-1157
+kiln/engine/sglang_pd.py
+  h_7339bf36ecd0bc 52,624
+kiln/engine/sglang_server.py
+  h_7339bf36ecd0bc 48,228,232,239,243
+tests/test_sglang.py
+  h_7339bf36ecd0bc 1016-1182
+tests/test_sglang_pd.py
+  h_7339bf36ecd0bc 616-652
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "baadc5b1d2ce4ed376487d0ba1235b06afab2125",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

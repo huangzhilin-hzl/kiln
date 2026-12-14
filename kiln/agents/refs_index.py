@@ -66,16 +66,9 @@ def _model_stems(model_hint: str | None) -> list[str]:
     stems: list[str] = []
     for k in range(len(parts), 0, -1):
         cand = "_".join(parts[:k])
-        if len(cand) >= 3 and cand not in stems:
-            stems.append(cand)
-        joined = re.sub(r"_(\d+)", r"\1", cand)
-        if joined != cand and len(joined) >= 3 and joined not in stems:
-            stems.append(joined)
-    # Also try collapsing `v41` -> `v4` as a lower-priority fallback.
-    for s in list(stems):
-        m = re.sub(r"_v(\d)\d+", r"_v\1", s)
-        if m != s and m not in stems:
-            stems.append(m)
+        for form in (cand, re.sub(r"_(\d+)", r"\1", cand), re.sub(r"_v(\d)\d+", r"_v\1", cand)):
+            if len(form) >= 3 and form not in stems:
+                stems.append(form)
     return stems
 
 

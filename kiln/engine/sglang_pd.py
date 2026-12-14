@@ -49,6 +49,7 @@ from .sglang_ext import (
     encode_rpc,
     extract_output_ids,
     extract_output_logprobs,
+    max_rpc_timing,
     merge_json_model_override_args,
     parse_rpc_message,
 )
@@ -620,7 +621,7 @@ class SGLangPDServerEngine(Engine):
         self._reset_all_caches()
         self._candidate_active = True
         self._baseline_graphs_dirty = True
-        nums = [float(x) for x in timings if isinstance(x, (int, float))]
+        nums = [t for x in timings if (t := max_rpc_timing(x)) is not None]
         if nums:
             print(f"[kiln] {self.tier.name}: PD hot reload max {max(nums):.1f}s across {len(calls)} nodes")
 

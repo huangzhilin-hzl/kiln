@@ -185,6 +185,8 @@ class EngineConfig(BaseModel):
     kind: EngineKind = "mock"
     model: str = "meta-llama/Llama-3.2-1B-Instruct"
     tokenizer: str | None = None                 # defaults to model
+    image: str | None = None                     # optional container image matching this serving config
+    source_ref: str | None = None                # optional engine git commit/branch matching `image`
     tensor_parallel_size: int = 1
     max_model_len: int = 8192
     extra_args: dict = Field(default_factory=dict)
@@ -468,6 +470,7 @@ class RunConfig(BaseModel):
     agents: AgentConfig = Field(default_factory=AgentConfig)
     micro: MicroConfig = Field(default_factory=MicroConfig)
     hw_profile: str | None = None    # optional `kiln probe` JSON (auto-discovered in workdir if unset)
+    refs_dir: str | None = None      # optional version-pinned engine/model refs dir for agents (default: refs/)
     workdir: str = "runs"
     server_url: str = "http://127.0.0.1:8765"
 
@@ -505,6 +508,13 @@ class RunConfig(BaseModel):
             if cand.exists():
                 return cand
         return None
+
+    def resolve_refs_dir(self, repo_root: str | Path | None = None) -> Path:
+        base = Path(repo_root) if repo_root is not None else Path.cwd()
+        if not self.refs_dir:
+            return base / "refs"
+        p = Path(self.refs_dir).expanduser()
+        return p if p.is_absolute() else (base / p)
 
     @classmethod
     def load(cls, path: str | Path) -> "RunConfig":

@@ -18,6 +18,11 @@
 #   `enable_cp_decode_attn_tp=true`, `enable_decoder_swa_bounded_replay=true`,
 #   `schedule_policy=shortest-prefill-first`, `shortest_prefill_aging_factor=0.05`,
 #   HiCache (`130 GiB`, `page_first`, `write_through`, `kernel`).
+# - NOTE on `SGLANG_OPT_DSV41_SM90=1` role gating in v24 (`dsv41_sm90.py`):
+#   In `slow` (`sglang_pd_server`, `--disaggregation-mode prefill|decode`), v24 automatically enables all
+#   role-scoped `_LAUNCH_ENV` optimizations and `DEFAULT_LOSSY['decode']`. In standalone 1-node `fast_decode` /
+#   `fast_prefill` (`disaggregation_mode=null`), `dsv41_sm90` resolves `role=mix` — use a `1P1D`/`3P2D` PD tier
+#   for exact v24 PD parity, or explicitly export the non-PD v24 kernel env vars on the standalone tier.
 #
 # Recommended cluster layouts:
 # 1) Minimal 1-Node Decode Spec Loop (1x8 H20 / H20-3e):
@@ -36,6 +41,8 @@ name: dsv41-flash-h20-3p2d-v24-dspark
 engine:
   kind: sglang_server
   model: /home/models/DeepSeek-V4.1-Flash-1017
+  # Pin container image in your local pod/live config; must match `source_ref` (v24 SM90 build).
+  source_ref: 71116e5e7ddbdf2c8fe586991cc0ed576a367148
   tensor_parallel_size: 8
   max_model_len: 262144
   env:
@@ -273,6 +280,7 @@ correctness:
   min_spec_accept_ratio: 0.90
   spec_policy_min_accept_ratio: 0.35
 hw_profile: profiles/h20_3e_hw_profile.json
+refs_dir: refs/dsv41_v24
 agents:
   slots:
     - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}

@@ -45,6 +45,7 @@ from .sglang_ext import (
     encode_rpc,
     extract_output_ids,
     extract_output_logprobs,
+    max_rpc_timing,
     merge_json_model_override_args,
     parse_rpc_message,
     unwrap_sglang_snapshot_manifest,
@@ -224,22 +225,22 @@ class SGLangServerEngine(Engine):
             if self.assessment_phase == "both"
             else [os.path.abspath(candidate_path), self.assessment_phase]
         )
-        secs = self._rpc("kiln_hot_reload", *args)
+        secs = max_rpc_timing(self._rpc("kiln_hot_reload", *args))
         self._reset_cache()
         self._candidate_active = True
         self._baseline_graphs_dirty = True
-        if isinstance(secs, (int, float)):
+        if secs is not None:
             print(f"[kiln] {self.tier.name}: hot reload {secs:.1f}s")
 
     def hot_reload_source(
         self, source: str, label: str = "candidate.py", pd_role: str | None = None
     ) -> None:
         args = [source, label] if pd_role is None else [source, label, pd_role]
-        secs = self._rpc("kiln_hot_reload_source", *args)
+        secs = max_rpc_timing(self._rpc("kiln_hot_reload_source", *args))
         self._reset_cache()
         self._candidate_active = True
         self._baseline_graphs_dirty = True
-        if isinstance(secs, (int, float)):
+        if secs is not None:
             print(f"[kiln] {self.tier.name}: hot reload (inline) {secs:.1f}s")
 
     def teardown_candidate(self) -> None:

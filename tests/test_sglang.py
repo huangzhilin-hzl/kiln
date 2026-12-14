@@ -1013,3 +1013,170 @@ def test_sglang_inline_source_rpc_and_pd_role_patches(monkeypatch):
     d_ctrl.kiln_teardown()
     assert prefill_model.forward(5) == 6
     assert decode_model.forward(5) == 6
+
+
+def test_sglang_v24_dp8_rpc_parsing_prefill_graph_and_accept_graph_reset(tmp_path: Path):
+    import dataclasses
+    import types
+    from types import SimpleNamespace
+
+    from kiln.engine.sglang_ext import (
+        SGLangHotReloadController,
+        all_sglang_baseline_valid,
+        any_sglang_rebuilt,
+        encode_rpc,
+        max_rpc_timing,
+        parse_rpc_message,
+        patch_module,
+        unwrap_sglang_snapshot_manifest,
+    )
+
+    # 1. Multi-DP-worker ` | `-joined JSON payload from TokenizerManager._wait_for_model_update_from_disk
+    joined_lazy = " | ".join([
+        json.dumps({"ok": True, "result": {"secs": 0.1, "baseline_graphs_valid": True}}),
+        json.dumps({"ok": True, "result": {"secs": 0.2, "baseline_graphs_valid": True}}),
+    ])
+    parsed_lazy = parse_rpc_message(joined_lazy)
+    assert isinstance(parsed_lazy, list) and len(parsed_lazy) == 2
+    assert all_sglang_baseline_valid([{"baseline_graphs_valid": True}, parsed_lazy]) is True
+    assert all_sglang_baseline_valid([{"baseline_graphs_valid": True}, [{"baseline_graphs_valid": False}]]) is False
+
+    joined_rebuilt = " | ".join([
+        json.dumps({"ok": True, "result": {"secs": 1.0, "rebuilt": False}}),
+        json.dumps({"ok": True, "result": {"secs": 1.2, "rebuilt": True}}),
+    ])
+    assert any_sglang_rebuilt([{"rebuilt": False}, parse_rpc_message(joined_rebuilt)]) is True
+
+    joined_snaps = " | ".join([
+        json.dumps({"ok": True, "result": {"tp_rank": 1, "skipped": True}}),
+        json.dumps({"ok": True, "result": {"tp_rank": 0, "snapshots": [{"tag": "moe"}]}}),
+    ])
+    snap = unwrap_sglang_snapshot_manifest(parse_rpc_message(joined_snaps))
+    assert snap is not None and snap["snapshots"] == [{"tag": "moe"}]
+
+    joined_times = " | ".join([
+        json.dumps({"ok": True, "result": 1.25}),
+        json.dumps({"ok": True, "result": 2.75}),
+    ])
+    assert max_rpc_timing(parse_rpc_message(joined_times)) == pytest.approx(2.75)
+
+    # 2. v24 model-level PrefillGraphRunner, DsparkSamplingAcceptGraph in-place clear,
+    #    draft capture_head_hooks clear, and Scheduler.wait_for_launched_forward sync.
+    events: list[str] = []
+
+    class FakePrefillGraph:
+        def __init__(self):
+            self.graphs = {("full", 128): object(), ("tail", 64): object()}
+            self._seen = {("full", 128): 2}
+            self._failed = {("bad", 16)}
+            self._buffers = {("full", 128): "buf"}
+
+        def eligible(self, _batch):
+            return True
+
+    class FakeAcceptGraph:
+        def __init__(self):
+            self._graphs = {("bs8", 5): object()}
+            self._pool = "accept_pool_handle"
+
+    class FakeInnerModel:
+        def __init__(self):
+            self.prefill_graph = FakePrefillGraph()
+
+    class FakeModel:
+        def __init__(self):
+            self.model = FakeInnerModel()
+
+        def forward(self, x):
+            return x + 1
+
+        def named_modules(self):
+            return [("", self)]
+
+    class FakeDraftRunner:
+        def __init__(self):
+            self.capture_head_hooks = ["deferred_draft_kv_head_hook"]
+            self.capture_tail_hooks = ["draft_sampler_tail_hook"]
+            self.decode_cuda_graph_runner = SimpleNamespace(graphs={1: object()})
+
+        def get_model(self):
+            return SimpleNamespace(forward=lambda x: x, named_modules=lambda: [])
+
+    accept_graph = FakeAcceptGraph()
+
+    class FakeDraftWorker:
+        def __init__(self):
+            self.draft_model_runner = FakeDraftRunner()
+            self._sampling_accept_graph = accept_graph
+            self._draft_sampler = "sampler"
+
+        def init_cuda_graphs(self):
+            events.append("draft_init")
+            self.draft_model_runner.capture_head_hooks.append("deferred_draft_kv_head_hook")
+            self.draft_model_runner.capture_tail_hooks.append("draft_sampler_tail_hook")
+
+    model = FakeModel()
+    target_runner = SimpleNamespace(
+        model=model,
+        server_args=SimpleNamespace(disable_cuda_graph=False, disaggregation_mode="null"),
+        decode_cuda_graph_runner=SimpleNamespace(graphs={1: object()}),
+        init_decode_cuda_graph=lambda: events.append("target_decode_init"),
+    )
+    scheduler = SimpleNamespace(
+        tp_worker=SimpleNamespace(model_runner=target_runner),
+        draft_worker=FakeDraftWorker(),
+        dp_rank=0,
+        wait_for_launched_forward=lambda: events.append("wait_forward"),
+        flush_cache=lambda: events.append("flush"),
+    )
+
+    @dataclasses.dataclass(kw_only=True, slots=True)
+    class FakeV24WeightUpdater:
+        scheduler: object
+        tp_worker: object
+        draft_worker: object
+
+        def update_weights_from_disk(self, recv_req):
+            return SimpleNamespace(success=True, message="orig", num_paused_requests=0)
+
+    wu_mod = types.ModuleType("sglang.srt.managers.scheduler_components.weight_updater")
+    wu_mod.SchedulerWeightUpdaterManager = FakeV24WeightUpdater
+    patch_module(wu_mod)
+
+    mgr = FakeV24WeightUpdater(
+        scheduler=scheduler,
+        tp_worker=scheduler.tp_worker,
+        draft_worker=scheduler.draft_worker,
+    )
+    info = parse_rpc_message(
+        mgr.update_weights_from_disk(SimpleNamespace(model_path=encode_rpc("kiln_info"))).message
+    )
+    assert "wait_forward" in events
+    assert info["has_prefill_cuda_graph"] is True
+    assert info["num_graphs"] == 5  # 1 target_decode + 1 draft_decode + 2 prefill_graph + 1 accept_graph
+
+    # Snapshot guard shadows model.model.prefill_graph.eligible -> False and restores it
+    ctrl = SGLangHotReloadController(mgr)
+    ctrl._install_snapshot_graph_guards(target_runner, scheduler.draft_worker, [scheduler.draft_worker.draft_model_runner])
+    assert model.model.prefill_graph.eligible(None) is False
+    ctrl._restore_snapshot_graph_guards()
+    assert model.model.prefill_graph.eligible(None) is True
+
+    # Prefill-only patch must NOT treat model with active prefill_graph as decode-only
+    assert ctrl._is_decode_only_graph_engine(target_runner.server_args, None, model=model) is False
+
+    cand = tmp_path / "v24_cand.py"
+    cand.write_text("import types\ndef make_forward(model):\n    return types.MethodType(lambda self, x: x * 2, model)\n")
+    out = mgr.update_weights_from_disk(SimpleNamespace(model_path=encode_rpc("kiln_hot_reload", str(cand))))
+    assert out.success is True
+    assert model.forward(7) == 14
+    assert model.model.prefill_graph.graphs == {}
+    assert model.model.prefill_graph._seen == {}
+    assert model.model.prefill_graph._failed == set()
+    assert model.model.prefill_graph._buffers == {}
+    # Accept graph cleared in-place (same object reference preserved for scheduler observers)
+    assert scheduler.draft_worker._sampling_accept_graph is accept_graph
+    assert accept_graph._graphs == {}
+    assert accept_graph._pool is None
+    assert scheduler.draft_worker.draft_model_runner.capture_head_hooks == ["deferred_draft_kv_head_hook"]
+    assert scheduler.draft_worker.draft_model_runner.capture_tail_hooks == ["draft_sampler_tail_hook"]

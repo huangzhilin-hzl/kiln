@@ -120,12 +120,44 @@ def parse_rpc_message(message: str | None):
             return data["result"]
         return data
     except (TypeError, json.JSONDecodeError):
+        if isinstance(message, str) and " | " in message:
+            parts = [p.strip() for p in message.split(" | ") if p.strip()]
+            parsed: list = []
+            try:
+                for part in parts:
+                    item = json.loads(part)
+                    parsed.append(item["result"] if isinstance(item, dict) and "result" in item else item)
+                if parsed:
+                    return parsed
+            except (TypeError, json.JSONDecodeError):
+                pass
         return message
+
+
+def max_rpc_timing(res: object) -> float | None:
+    """Extract max reload duration (seconds) from a scalar or multi-rank list RPC result."""
+    if isinstance(res, (int, float)) and not isinstance(res, bool):
+        return float(res)
+    if isinstance(res, (list, tuple)):
+        nums = [float(x) for x in res if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        return max(nums) if nums else None
+    return None
+
+
+def _flatten_rpc_items(res: object) -> list:
+    if res is None:
+        return []
+    if isinstance(res, (list, tuple)):
+        out: list = []
+        for item in res:
+            out.extend(_flatten_rpc_items(item))
+        return out
+    return [res]
 
 
 def all_sglang_baseline_valid(res: object) -> bool:
     """Return True when every SGLang rank RPC result reports `baseline_graphs_valid=True`."""
-    items = list(res) if isinstance(res, (list, tuple)) else ([res] if res is not None else [])
+    items = _flatten_rpc_items(res)
     if not items:
         return False
     return all(isinstance(r, dict) and bool(r.get("baseline_graphs_valid", False)) for r in items)
@@ -133,7 +165,7 @@ def all_sglang_baseline_valid(res: object) -> bool:
 
 def any_sglang_rebuilt(res: object) -> bool:
     """Return True when any SGLang rank RPC result reports `rebuilt=True`."""
-    items = list(res) if isinstance(res, (list, tuple)) else ([res] if res is not None else [])
+    items = _flatten_rpc_items(res)
     return any(isinstance(r, dict) and bool(r.get("rebuilt", False)) for r in items)
 
 
@@ -141,17 +173,14 @@ def unwrap_sglang_snapshot_manifest(res: object) -> dict | None:
     """Pick the rank-0 snapshot manifest dict from a single-rank or multi-rank SGLang RPC reply."""
     if isinstance(res, dict):
         return res
-    if isinstance(res, (list, tuple)):
-        dicts = [r for r in res if isinstance(r, dict)]
-        for r in dicts:
-            if r.get("snapshots"):
-                return r
-        for r in dicts:
-            if not r.get("skipped"):
-                return r
-        if dicts:
-            return dicts[0]
-    return None
+    dicts = [r for r in _flatten_rpc_items(res) if isinstance(r, dict)]
+    for r in dicts:
+        if r.get("snapshots"):
+            return r
+    for r in dicts:
+        if not r.get("skipped"):
+            return r
+    return dicts[0] if dicts else None
 
 
 def bootstrap_dir() -> Path:
@@ -400,6 +429,60 @@ def _get_model_runner(worker):
     return getattr(worker, "model_runner", None)
 
 
+def _iter_model_prefill_graphs(model) -> list:
+    """Discover model-level lazy prefill graph runners (e.g. DeepSeek-V4.1 v24 `PrefillGraphRunner`)."""
+    if model is None:
+        return []
+    found: list = []
+    seen: set[int] = set()
+    candidates = [model]
+    inner = getattr(model, "model", None)
+    if inner is not None and inner is not model:
+        candidates.append(inner)
+    for owner in candidates:
+        pg = getattr(owner, "prefill_graph", None)
+        if pg is not None and id(pg) not in seen:
+            seen.add(id(pg))
+            found.append(pg)
+    return found
+
+
+def _clear_model_prefill_graphs(model) -> int:
+    """Invalidate model-level lazy prefill graphs so subsequent forwards recapture candidate kernels."""
+    cleared = 0
+    for pg in _iter_model_prefill_graphs(model):
+        graphs = getattr(pg, "graphs", None)
+        if isinstance(graphs, dict):
+            cleared += len(graphs)
+            graphs.clear()
+        for attr in ("_seen", "_failed", "_buffers"):
+            box = getattr(pg, attr, None)
+            if isinstance(box, (dict, set, list)):
+                box.clear()
+    return cleared
+
+
+def _reset_accept_graph_inplace(spec_worker) -> int:
+    """Clear `DsparkSamplingAcceptGraph` caches in-place without breaking observer references."""
+    if spec_worker is None:
+        return 0
+    ag = getattr(spec_worker, "_sampling_accept_graph", None)
+    if ag is None:
+        return 0
+    cleared = 0
+    for attr in ("_graphs", "graphs"):
+        box = getattr(ag, attr, None)
+        if isinstance(box, dict):
+            cleared += len(box)
+            box.clear()
+    if hasattr(ag, "_pool"):
+        try:
+            ag._pool = None
+        except Exception:
+            pass
+    return cleared
+
+
 def _get_raw_model(model_runner):
     getter = getattr(model_runner, "get_model", None)
     model = getter() if callable(getter) else getattr(model_runner, "model", None)
@@ -558,7 +641,7 @@ class SGLangHotReloadController:
             self._target_graph_attrs |= cur_target
             self._capture_draft_graphs = self._capture_draft_graphs or cur_draft
 
-    def _is_decode_only_graph_engine(self, server_args, spec_worker) -> bool:
+    def _is_decode_only_graph_engine(self, server_args, spec_worker, model=None) -> bool:
         if bool(getattr(server_args, "enable_torch_compile", False)):
             return False
         if bool(getattr(server_args, "enable_piecewise_cuda_graph", False)):
@@ -569,12 +652,14 @@ class SGLangHotReloadController:
             "piecewise_cuda_graph_runner",
         }:
             return False
+        if _iter_model_prefill_graphs(model):
+            return False
         if spec_worker is not None or self._capture_draft_graphs:
             return False
         return True
 
     def _can_skip_graph_rebuild(
-        self, source: str | None, role: str, server_args, spec_worker
+        self, source: str | None, role: str, server_args, spec_worker, model=None
     ) -> bool:
         if not source:
             return False
@@ -591,7 +676,7 @@ class SGLangHotReloadController:
             and eff_role != norm_role
         ):
             return True
-        if eff_phase == "prefill" and self._is_decode_only_graph_engine(server_args, spec_worker):
+        if eff_phase == "prefill" and self._is_decode_only_graph_engine(server_args, spec_worker, model=model):
             return True
         return False
 
@@ -641,7 +726,7 @@ class SGLangHotReloadController:
             p_obj = Path(path)
             if p_obj.is_file():
                 src = p_obj.read_text(encoding="utf-8")
-        skip_rebuild = self._can_skip_graph_rebuild(src, role, server_args, spec_worker)
+        skip_rebuild = self._can_skip_graph_rebuild(src, role, server_args, spec_worker, model=model)
         if skip_rebuild and not self._kiln_baseline_graphs_valid:
             try:
                 self._rebuild_baseline()
@@ -788,14 +873,19 @@ class SGLangHotReloadController:
         disagg_mode = getattr(server_args, "disaggregation_mode", None)
         if disagg_mode is None:
             disagg_mode = getattr(getattr(server_args, "disagg", None), "disaggregation_mode", "null")
+        model_pgs = _iter_model_prefill_graphs(model)
+        accept_graph = getattr(spec_worker, "_sampling_accept_graph", None) if spec_worker is not None else None
         num_graphs = (
             _count_graphs(target_runner, _MODEL_RUNNER_GRAPH_ATTRS)
             + _count_graphs(spec_worker, _SPEC_WORKER_GRAPH_ATTRS)
             + sum(_count_graphs(dr, _MODEL_RUNNER_GRAPH_ATTRS) for dr in draft_runners)
+            + sum(len(getattr(pg, "graphs", {}) or {}) for pg in model_pgs)
+            + (len(getattr(accept_graph, "_graphs", {}) or {}) if accept_graph is not None else 0)
         )
         has_prefill_cg = (
             getattr(target_runner, "prefill_cuda_graph_runner", None) is not None
             or getattr(target_runner, "prefill_graph_runner", None) is not None
+            or bool(model_pgs)
         )
         return {
             "engine": "sglang",
@@ -874,6 +964,13 @@ class SGLangHotReloadController:
                 for meth in ("can_run", "can_run_cuda_graph", "can_run_prefill_cuda_graph"):
                     if callable(getattr(gr, meth, None)):
                         _shadow_attr(gr, meth, _always_false)
+        try:
+            model = _get_raw_model(target_runner)
+        except Exception:
+            model = None
+        for pg in _iter_model_prefill_graphs(model):
+            if callable(getattr(pg, "eligible", None)):
+                _shadow_attr(pg, "eligible", _always_false)
 
     def kiln_enable_snapshot_capture(
         self, snapshot_dir: str, m_buckets=None, max_snapshot_mb: float = 64.0
@@ -944,11 +1041,17 @@ class SGLangHotReloadController:
         for runner in draft_runners:
             for attr in _MODEL_RUNNER_GRAPH_ATTRS:
                 _release_graph_attr(runner, attr)
+        try:
+            _clear_model_prefill_graphs(_get_raw_model(target_runner))
+        except Exception:
+            pass
         if spec_worker is not None:
             for dr in draft_runners:
-                hooks = getattr(dr, "capture_tail_hooks", None)
-                if isinstance(hooks, list):
-                    hooks.clear()
+                for hook_attr in ("capture_head_hooks", "capture_tail_hooks"):
+                    hooks = getattr(dr, hook_attr, None)
+                    if isinstance(hooks, list):
+                        hooks.clear()
+            _reset_accept_graph_inplace(spec_worker)
             if hasattr(spec_worker, "_draft_sampler"):
                 spec_worker._draft_sampler = None
 
@@ -1048,6 +1151,10 @@ def patch_scheduler_cls(scheduler_cls) -> None:
         if rpc is None:
             return orig(self, recv_req)
         try:
+            sched = getattr(self, "scheduler", None) or self
+            wait_fn = getattr(sched, "wait_for_launched_forward", None)
+            if callable(wait_fn):
+                wait_fn()
             ctrl = _get_controller(self)
             res = ctrl.dispatch(rpc["method"], rpc.get("args", []), rpc.get("kwargs", {}))
             return _make_update_output(True, json.dumps({"ok": True, "result": res}))

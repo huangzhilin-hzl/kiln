@@ -70,13 +70,18 @@ def cmd_pd_node(a):
         port_override=a.port,
     )
     if a.dry_run:
-        _print({
+        payload = {
             "tier": a.tier,
             "role": a.role,
             "index": a.index,
             "cmd": cmd,
             "env_overrides": overrides,
-        })
+        }
+        if run.engine.image:
+            payload["image"] = run.engine.image
+        if run.engine.source_ref:
+            payload["source_ref"] = run.engine.source_ref
+        _print(payload)
         return
     os.execvpe(cmd[0], cmd, full_env)
 
@@ -867,13 +872,18 @@ def cmd_index_refs(a):
 
     model = a.model
     engine = a.engine
+    refs = a.refs
     if a.config:
         run = RunConfig.load(a.config)
         model = model or run.engine.model
         engine = engine or run.engine.kind
+        if refs is None:
+            refs = str(run.resolve_refs_dir())
+    if refs is None:
+        refs = "refs"
 
     out = ensure_refs_index(
-        a.refs,
+        refs,
         model_hint=model,
         engine_hint=engine,
         out_path=a.out,
@@ -881,7 +891,7 @@ def cmd_index_refs(a):
         force=a.force,
     )
     if out is None:
-        raise SystemExit(f"Refs directory does not exist: {a.refs}")
+        raise SystemExit(f"Refs directory does not exist: {refs}")
     if a.print_index:
         print(Path(out).read_text(encoding="utf-8"), end="")
     else:
@@ -1109,7 +1119,7 @@ def main(argv=None):
     s.set_defaults(f=cmd_agentx_export)
 
     s = sp.add_parser("index-refs", help="generate a compact source index (refs/INDEX.md) for agents")
-    s.add_argument("--refs", default="refs", help="refs directory path")
+    s.add_argument("--refs", default=None, help="refs directory path (defaults to config refs_dir or 'refs')")
     s.add_argument("-c", "--config", help="optional run config YAML to infer model and engine")
     s.add_argument("--model", help="model name or path hint (overrides --config)")
     s.add_argument("--engine", help="engine kind hint (overrides --config)")

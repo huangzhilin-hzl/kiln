@@ -178,7 +178,7 @@ def _strip_sensitive_env(
 
 def describe_slots(run: RunConfig) -> list[dict]:
     """Return resolved per-slot CLI metadata without spawning any agent processes."""
-    refs_dir = REPO / "refs"
+    refs_dir = run.resolve_refs_dir(REPO)
     out: list[dict] = []
     for i in range(1, run.agents.num_agents + 1):
         slot = run.agents.resolve_slot(i - 1)
@@ -314,10 +314,28 @@ def _validate_offline_model_paths(
     spec_cfg = run.engine.extra_args.get("speculative_config")
     if isinstance(spec_cfg, dict) and spec_cfg.get("model"):
         targets.append(("engine.extra_args.speculative_config.model", str(spec_cfg["model"])))
+    if run.engine.extra_args.get("speculative_draft_model_path"):
+        targets.append((
+            "engine.extra_args.speculative_draft_model_path",
+            str(run.engine.extra_args["speculative_draft_model_path"]),
+        ))
     for tier in run.tiers:
         t_spec = tier.engine_overrides.get("speculative_config")
         if isinstance(t_spec, dict) and t_spec.get("model"):
             targets.append((f"tiers.{tier.name}.engine_overrides.speculative_config.model", str(t_spec["model"])))
+        if tier.engine_overrides.get("speculative_draft_model_path"):
+            targets.append((
+                f"tiers.{tier.name}.engine_overrides.speculative_draft_model_path",
+                str(tier.engine_overrides["speculative_draft_model_path"]),
+            ))
+        if tier.pd is not None:
+            for role, nodes in (("prefill", tier.pd.prefill), ("decode", tier.pd.decode)):
+                for idx, node in enumerate(nodes):
+                    if node.engine_overrides.get("speculative_draft_model_path"):
+                        targets.append((
+                            f"tiers.{tier.name}.pd.{role}[{idx}].engine_overrides.speculative_draft_model_path",
+                            str(node.engine_overrides["speculative_draft_model_path"]),
+                        ))
 
     errors: list[str] = []
     seen_vals: set[str] = set()
@@ -381,7 +399,9 @@ def doctor_slots(
     offline_errors = _validate_offline_model_paths(run)
     codex_cached = _load_codex_cached_models(codex_models_cache)
 
-    refs_dir = REPO / "refs"
+    refs_dir = run.resolve_refs_dir(REPO)
+    if run.refs_dir and not refs_dir.is_dir():
+        offline_errors.append(f"refs_dir does not exist: {refs_dir}")
     venv_bin = str(Path(sys.executable).parent)
     reports: list[dict] = []
     for i in range(1, run.agents.num_agents + 1):
@@ -484,6 +504,9 @@ def doctor_slots(
         "server_url": target_url,
         "server_ok": server_ok,
         "server_error": server_error,
+        "engine_image": run.engine.image,
+        "engine_source_ref": run.engine.source_ref,
+        "refs_dir": str(refs_dir),
         "offline_path_errors": offline_errors,
         "ok": server_ok and (not offline_errors) and all(r["ok"] for r in reports),
         "slots": reports,
@@ -617,7 +640,7 @@ def launch(run: RunConfig, baseline: str = "candidates/baseline_forward.py") -> 
         except Exception:
             pass
 
-    refs_dir = REPO / "refs"
+    refs_dir = run.resolve_refs_dir(REPO)
     if refs_dir.exists():
         ensure_refs_index(refs_dir, model_hint=run.engine.model, engine_hint=run.engine.kind)
     slots: list[dict] = []
@@ -628,8 +651,14 @@ def launch(run: RunConfig, baseline: str = "candidates/baseline_forward.py") -> 
             name = f"agent_{i}"
             ws = root / name
             ws.mkdir(exist_ok=True)
-            if refs_dir.exists() and not (ws / "refs").exists():
-                (ws / "refs").symlink_to(refs_dir)
+            ws_refs = ws / "refs"
+            if refs_dir.exists():
+                if ws_refs.is_symlink():
+                    if ws_refs.resolve() != refs_dir.resolve():
+                        ws_refs.unlink()
+                        ws_refs.symlink_to(refs_dir)
+                elif not ws_refs.exists():
+                    ws_refs.symlink_to(refs_dir)
             triton_dir = (ws / ".triton").resolve()
             triton_dir.mkdir(exist_ok=True)
             if not (ws / "forward.py").exists():
@@ -637,6 +666,15 @@ def launch(run: RunConfig, baseline: str = "candidates/baseline_forward.py") -> 
             slot = run.agents.resolve_slot(i - 1)
             prompt = PROMPT.read_text().format(agent=name, n=n, model=run.engine.model,
                                                engine=run.engine.kind)
+            if run.engine.image or run.engine.source_ref or run.refs_dir:
+                rt_lines = ["\n\n## Runtime Target"]
+                if run.engine.image:
+                    rt_lines.append(f"- Container image: `{run.engine.image}`")
+                if run.engine.source_ref:
+                    rt_lines.append(f"- Engine source ref: `{run.engine.source_ref}`")
+                if run.refs_dir:
+                    rt_lines.append(f"- Local source mirror (`./refs/`): `{run.refs_dir}`")
+                prompt = prompt.rstrip() + "\n" + "\n".join(rt_lines) + "\n"
             if hw_profile is not None:
                 hw_profile.save(ws / "hw_profile.json")
                 (ws / "HARDWARE.md").write_text(hw_profile.to_markdown(), encoding="utf-8")

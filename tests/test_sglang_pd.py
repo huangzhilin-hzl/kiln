@@ -613,6 +613,43 @@ def test_deepseek_v41_dspark_v24_3p2d_config_and_attn_dp_validation(capsys):
     assert "--speculative-dspark-align-verify-tokens-to-graph-tier" not in p_cmd
     assert "SGLANG_RAGGED_VERIFY_MODE" not in p_spec["env_overrides"]
     assert p_spec["env_overrides"]["KILN_PD_ROLE"] == "prefill"
+    assert p_spec["source_ref"] == "71116e5e7ddbdf2c8fe586991cc0ed576a367148"
+    assert run.refs_dir == "refs/dsv41_v24"
+
+
+def test_config_image_source_ref_refs_dir_and_draft_path_validation(tmp_path: Path):
+    from kiln.agents.launcher import _validate_offline_model_paths, describe_slots
+    from kiln.agents.refs_index import _model_stems
+
+    # Collapsed `v41 -> v4` stem ranks above generic single-word `deepseek`
+    stems = _model_stems("/home/models/DeepSeek-V4.1-Flash-1017")
+    assert stems.index("deepseek_v4") < stems.index("deepseek")
+
+    custom_refs = tmp_path / "refs_v24"
+    custom_refs.mkdir()
+    target_dir = tmp_path / "target_model"
+    target_dir.mkdir()
+    missing_draft = tmp_path / "missing_draft"
+
+    run = RunConfig(
+        name="v24-test",
+        engine=EngineConfig(
+            kind="sglang_server",
+            model=str(target_dir),
+            image="example/sglang:71116e5e",
+            source_ref="71116e5e7ddbdf2c8fe586991cc0ed576a367148",
+            extra_args={"speculative_draft_model_path": str(missing_draft)},
+        ),
+        refs_dir=str(custom_refs),
+    )
+    assert run.resolve_refs_dir() == custom_refs
+    slots = describe_slots(run)
+    assert str(custom_refs) in slots[0]["argv"]
+
+    errs = _validate_offline_model_paths(run, env={})
+    assert any("speculative_draft_model_path" in e for e in errs)
+    missing_draft.mkdir()
+    assert _validate_offline_model_paths(run, env={}) == []
 
 
 def test_sglang_multi_dp_rank_window_delta_spec_metrics():

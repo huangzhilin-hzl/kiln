@@ -21,6 +21,7 @@ from kiln.config import RunConfig
 from kiln.engine.base import shutdown_process_group
 
 PROMPT = Path(__file__).with_name("prompt.md")
+PROMPT_DIFFUSION = Path(__file__).with_name("prompt_diffusion.md")
 REPO = Path(__file__).resolve().parents[2]
 
 ROLE_PROMPTS: dict[str, str] = {
@@ -48,6 +49,47 @@ ROLE_PROMPTS: dict[str, str] = {
         "certified parents enter ensembles, check stacked speedups on `fast`, and promote verified composite winners to `slow`."
     ),
 }
+
+DIFFUSION_ROLE_PROMPTS: dict[str, str] = {
+    "explorer": (
+        "Focus on bold, high-upside Diffusion/Omni algorithmic and kernel optimizations: AdaLN schedule caching "
+        "and indexed modulation fusion, QK-Norm + 3D RoPE + SwiGLU fusion, SubBlock/VSA/RainFusion sparse attention, "
+        "Cache-DiT/TaylorSeer calibration (`KILN_ALLOW_LOSSY = True` when altering lossy schedules), async H2D prefetch "
+        "overlap for DLO/layerwise offload, and stacked VAE tiling / Conv3D+GroupNorm fusion. Pre-screen kernels in "
+        "`kiln micro` on large-sequence and 5D snapshots and post `stage_ms` hypotheses and gains on the board."
+    ),
+    "auditor": (
+        "Focus on numerical and perceptual verification across Diffusion/Omni stages: audit FP32 modulation precision "
+        "boundaries, Ulysses/Ring SP sharding invariants, layerwise-offload placeholder and `_forward_pre_hooks` "
+        "preservation (never dereference offloaded tensors or enable `--use-fsdp-inference true` on MiniMax-H3), "
+        "cross-request cache reset isolation, Triton `equal_to_1` hazards, latent cosine/RMSE, video sharpness/temporal/luma "
+        "bounds + SSIM (noting PSNR is diagnostic for lossy/cross-layout trajectories), audio RMS/SNR/Mel-L1, and "
+        "`final_cold_retest` parity. Attach AST certificates with `kiln certify <id> --patch <name>` and withdraw "
+        "defective ASTs with `kiln withdraw <id> --cascade-ast <patch>`."
+    ),
+    "integrator": (
+        "Focus on pulling verified winning Diffusion/Omni candidates via `kiln checkout <job_id>` / `kiln pull <job_id>` "
+        "and `kiln diff [id_a] <id_b>`, inspecting `kiln archive --tier fast` for orthogonal stepping stones across "
+        "pipeline phases (`text_encode`, `denoise`, `dit_attn`, `vae_decode`, `audio_vae`, `cache_policy`, `offload_policy`), "
+        "combining disjoint wins cleanly via `kiln merge <id_a>[:patch] <id_b>[:patch] -o forward.py`, and verifying stacked "
+        "`e2e_latency_s` / `denoise_step_ms` speedups and media fidelity."
+    ),
+    "synthesizer": (
+        "Dedicated Diffusion/Omni Synthesizer / Ensembler slot: continuously monitor `kiln archive --tier fast` and "
+        "`kiln board` for orthogonal stepping stones across media shape/task buckets and diffusion submodule tags "
+        "(`adaln`, `rope_3d`, `sparse_attn`, `subblock`, `rainfusion`, `cache_dit`, `conv3d`, `video_vae`, `audio_vae`, "
+        "`offload`). Synthesize combined candidates via `kiln merge <id_a>[:patch1] <id_b>[:patch2] -o forward.py` "
+        "(keeping lossless and `KILN_ALLOW_LOSSY` tracks distinct unless intentionally building a lossy stack), verify "
+        "only certified parents enter ensembles, check stacked speedups on `fast`, and promote verified composite winners to `slow`."
+    ),
+}
+
+
+def select_prompt_and_roles(run: RunConfig) -> tuple[Path, dict[str, str]]:
+    """Return `(prompt_path, role_prompts)` tailored to LLM vs Diffusion/Omni runs."""
+    if run.is_diffusion_run():
+        return PROMPT_DIFFUSION, DIFFUSION_ROLE_PROMPTS
+    return PROMPT, ROLE_PROMPTS
 
 CONTINUE_NOTE = (
     "\n\n## Continuation\n"
@@ -640,6 +682,15 @@ def launch(run: RunConfig, baseline: str = "candidates/baseline_forward.py") -> 
         except Exception:
             pass
 
+    is_diffusion = run.is_diffusion_run()
+    prompt_path, role_prompts = select_prompt_and_roles(run)
+    effective_baseline = baseline
+    if (
+        is_diffusion
+        and baseline == "candidates/baseline_forward.py"
+        and (REPO / "candidates/baseline_diffusion_forward.py").is_file()
+    ):
+        effective_baseline = "candidates/baseline_diffusion_forward.py"
     refs_dir = run.resolve_refs_dir(REPO)
     if refs_dir.exists():
         ensure_refs_index(refs_dir, model_hint=run.engine.model, engine_hint=run.engine.kind)
@@ -662,10 +713,14 @@ def launch(run: RunConfig, baseline: str = "candidates/baseline_forward.py") -> 
             triton_dir = (ws / ".triton").resolve()
             triton_dir.mkdir(exist_ok=True)
             if not (ws / "forward.py").exists():
-                shutil.copy(REPO / baseline, ws / "forward.py")
+                shutil.copy(REPO / effective_baseline, ws / "forward.py")
             slot = run.agents.resolve_slot(i - 1)
-            prompt = PROMPT.read_text().format(agent=name, n=n, model=run.engine.model,
-                                               engine=run.engine.kind)
+            prompt = prompt_path.read_text(encoding="utf-8").format(
+                agent=name,
+                n=n,
+                model=run.engine.model,
+                engine=run.engine.kind,
+            )
             if run.engine.image or run.engine.source_ref or run.refs_dir:
                 rt_lines = ["\n\n## Runtime Target"]
                 if run.engine.image:
@@ -682,7 +737,7 @@ def launch(run: RunConfig, baseline: str = "candidates/baseline_forward.py") -> 
             if slot.role or slot.prompt_extra:
                 role_lines = ["\n\n## Your Assigned Role"]
                 if slot.role:
-                    role_lines.append(f"- Role: `{slot.role}` — {ROLE_PROMPTS[slot.role]}")
+                    role_lines.append(f"- Role: `{slot.role}` — {role_prompts[slot.role]}")
                 if slot.prompt_extra and slot.prompt_extra.strip():
                     role_lines.append(f"- Guidance: {slot.prompt_extra.strip()}")
                 prompt = prompt.rstrip() + "\n" + "\n".join(role_lines) + "\n"

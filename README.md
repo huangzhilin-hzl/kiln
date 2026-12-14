@@ -56,6 +56,9 @@ Keep `.venv-agentx/bin` on `PATH` (or set `agentx.binary` in the slow tier confi
 | Config | Setup |
 |---|---|
 | `configs/mock.yaml` | CPU dry run (no GPU) |
+| `configs/mock_diffusion.yaml` | CPU dry run for Diffusion/Omni (`e2e_latency_s`, no GPU) |
+| `configs/minimax_h3_vllm_omni.yaml` | 4-GPU vLLM-Omni MiniMax-H3 (`fl2va`, USP=4, FP8, 8-step `fast` + full-step `slow` + cold retest) |
+| `configs/minimax_h3_sglang_diffusion.yaml` | 4-GPU SGLang Diffusion MiniMax-H3 (`MiniMaxH3Pipeline`, SP=4/Ulysses=4, FP8, 8-step `fast` + full-step `slow` + cold retest) |
 | `configs/llama1b_vllm.yaml` / `configs/llama1b_sglang.yaml` | 2-GPU vLLM or SGLang (`fast` + `slow`) |
 | `configs/dsv41_flash_h20_1node.yaml` | 1×8 H20-3e, shared TP8 `vllm serve` (recommended single-node) |
 | `configs/dsv41_flash_h20_1node_tp4.yaml` | 1×8 H20-3e, concurrent TP4+TP4 w/ Engram CPU offload (≥400 GB free RAM) |
@@ -132,6 +135,44 @@ kiln pd-node -c configs/dsv41_flash_h20_sglang_pd.yaml --role decode  --host 0.0
 kiln costmodel --model deepseek-v4.1-flash -p profiles/h20_3e_hw_profile.json --disagg --cluster-gpus 16
 ```
 
+## vLLM-Omni & SGLang Diffusion Tuning
+
+Kiln supports continual agentic optimization of Diffusion and Omni pipelines (`vllm_omni_server` and `sglang_diffusion_server`), with offload-safe hot reload via `OmniContext`, diffusion kernel attribution, large-sequence/5D `kiln micro` snapshots, and latency/FPS/RTF tracking.
+
+### CPU mock diffusion quickstart
+
+```bash
+.venv/bin/kiln synth-traffic --kind diffusion --out traffic/sample_diffusion.jsonl
+.venv/bin/kiln serve -c configs/mock_diffusion.yaml &
+.venv/bin/kiln submit candidates/baseline_diffusion_forward.py --tier fast --wait
+.venv/bin/kiln leaderboard --tier fast --sort e2e_latency_s
+```
+
+### MiniMax-H3 configs, smoke tests & cost model
+
+```bash
+# Optional Diffusion/Omni extras
+uv pip install -e '.[vllm-omni,media,dev]'          # vLLM-Omni
+uv pip install -e '.[sglang-diffusion,media,dev]'   # SGLang Diffusion
+
+# Smoke-test hot reload, probe parity, and teardown before `kiln serve`
+python -m scripts.smoke_vllm_omni -c configs/minimax_h3_vllm_omni.yaml --tier fast
+python -m scripts.smoke_sglang_diffusion -c configs/minimax_h3_sglang_diffusion.yaml --tier fast
+
+# Rank Ulysses/Ring SP, TP, and layerwise-offload topologies for MiniMax-H3
+kiln costmodel --model minimax-h3 -p profiles/h20_3e_hw_profile.json --max-chips 8
+```
+
+- Production MiniMax-H3 recipes (`configs/minimax_h3_vllm_omni.yaml`, `configs/minimax_h3_sglang_diffusion.yaml`) use 4-GPU USP/SP4 FP8 with 8-step `fast` screening and full-step `slow` verification (`final_cold_retest: true`). Never enable `--use-fsdp-inference true` on MiniMax-H3 (known silent corruption) or layerwise CPU offload on unified-memory nodes (e.g. GB10).
+- `kiln agents -c <diffusion_config>` automatically switches agent workspaces to `kiln/agents/prompt_diffusion.md`, diffusion role prompts, and `candidates/baseline_diffusion_forward.py`.
+
+### Lossless vs `KILN_ALLOW_LOSSY` gating
+
+Diffusion candidates implement `make_forward(model, omni_ctx=None)` and optional `restore(model, omni_ctx=None)` (see `candidates/baseline_diffusion_forward.py`) plus modular `@kiln_patch(..., phase="denoise|dit_attn|text_encode|vae_decode|audio_vae|cache_policy|offload_policy")`.
+
+- **Lossless (default):** deterministic seeded probes enforce latent cosine/RMSE/max-abs parity, exact media contract (`width`, `height`, `fps`, `frames`), video SSIM (`min_ssim`) + PSNR (`min_psnr_db`) + two-sided sharpness/temporal/luma bounds, and audio RMS/SNR/Mel-L1.
+- **Lossy opt-in (`KILN_ALLOW_LOSSY = True` or `phase="cache_policy"`):** intended for deliberate caching/sparsity schedule changes (Cache-DiT/TaylorSeer, SubBlock/VSA/RainFusion). Enforces non-collapse latent floor, two-sided video sharpness/temporal/luma bounds + `lossy_min_ssim`, and audio RMS/SNR/Mel-L1 while treating PSNR as diagnostic (the same diagnostic-PSNR rule applies to cross-layout parallel trajectories).
+
 ## Hardware Probe & Cost Model
 
 ```bash
@@ -152,19 +193,19 @@ Archived winner `candidates/dsv41_flash_h20_tp8_forward.py` (DeepSeek-V4.1-Flash
 
 | Path | Role | TKCC |
 |---|---|---|
-| `kiln/engine/` | Hot-reloadable vLLM (`vllm_offline`, `vllm_server`), SGLang (`sglang_offline`, `sglang_server`), out-of-lock C++/CUDA `prebuild`, lazy baseline teardown & phase-aware CUDA graph skip, CPU `mock`, baseline trace diff & roofline attribution | §4.2, Fig. 3 |
-| `kiln/server/` | FastAPI job queues, remote workers, token auth, crash recovery, multi-island archive, lineage, and shared board | §4.2, Fig. 5c |
-| `kiln/micro/` | Lock-free isolated kernel sandbox, cold-boot layer tensor snapshots, `ptxas` spill & `ncu` bank-conflict counters | — |
-| `kiln/patches.py` | `@kiln_patch` modular patch contract, static AST target/conflict analysis, and orthogonal candidate composer | — |
-| `kiln/bench/` | Traffic replay, AgentX export & harness runner, greedy-token + logprob correctness check | §3, §4.1 |
-| `kiln/costmodel/` | Hardware roofline prober (`kiln probe`) and parallelism ranker (`kiln costmodel`) | §4.3, App. D |
-| `kiln/agents/` | Parallel CLI agent supervisor (respawn, 429 backoff, synthesizer slot) and minimal prompt | §4.4 |
-| `configs/`, `profiles/` | Ready-to-run YAML configs and measured H20-3e / B300 hardware profiles | §4.3 |
-| `candidates/`, `scripts/` | Baseline contract, archived DeepSeek-V4.1-Flash winner, and vLLM/SGLang smoke tests | — |
+| `kiln/engine/` | Hot-reloadable vLLM (`vllm_offline`, `vllm_server`), vLLM-Omni (`vllm_omni_server`), SGLang (`sglang_offline`, `sglang_server`, `sglang_pd_server`), SGLang Diffusion (`sglang_diffusion_server`), out-of-lock C++/CUDA `prebuild`, offload-safe `OmniContext`, lazy baseline teardown, CPU `mock`, and trace diff / roofline attribution | §4.2, Fig. 3 |
+| `kiln/server/` | FastAPI job queues, remote workers, token auth, crash recovery, multi-island archive (LLM M-regimes & diffusion shape buckets), cold retest, lineage, and shared board | §4.2, Fig. 5c |
+| `kiln/micro/` | Lock-free isolated kernel sandbox, cold-boot layer tensor snapshots (including large-sequence & 5D diffusion tensors), `ptxas` spill & `ncu` bank-conflict counters | — |
+| `kiln/patches.py` | `@kiln_patch` modular patch contract (LLM & Diffusion/Omni phases), static AST target/conflict analysis, and orthogonal candidate composer | — |
+| `kiln/bench/` | LLM & media traffic replay, AgentX export & harness runner, greedy-token + logprob and Diffusion/Omni latent/video/audio correctness gates | §3, §4.1 |
+| `kiln/costmodel/` | Hardware roofline prober (`kiln probe`) and LLM / Diffusion SP + offload parallelism ranker (`kiln costmodel`) | §4.3, App. D |
+| `kiln/agents/` | Parallel CLI agent supervisor (respawn, 429 backoff, synthesizer slot), LLM & Diffusion prompts (`prompt.md`, `prompt_diffusion.md`), and `refs/INDEX.md` generator | §4.4 |
+| `configs/`, `profiles/` | Ready-to-run LLM and MiniMax-H3 Diffusion/Omni YAML configs and measured H20-3e / B300 hardware profiles | §4.3 |
+| `candidates/`, `scripts/` | LLM & Diffusion baseline contracts, archived DeepSeek-V4.1-Flash winner, and vLLM / vLLM-Omni / SGLang / SGLang Diffusion smoke tests | — |
 
 ## Limitations
 
-- **Engines:** vLLM (checked against `20d8574`) and SGLang are supported; TRT-LLM is not yet implemented.
-- **Final verification:** greedy-token + logprob matching gates search candidates; run full eval suites, perplexity, and KV-cache checks before deploying.
+- **Engines:** vLLM (checked against `20d8574`), vLLM-Omni, SGLang, and SGLang Diffusion are supported; TRT-LLM is not yet implemented.
+- **Final verification:** greedy-token + logprob matching gates LLM candidates and deterministic latent/video/audio probes gate Diffusion/Omni candidates (lossless by default, or perceptual bounds under `KILN_ALLOW_LOSSY = True`); run full eval suites, KV-cache checks, or human perceptual reviews before deploying.
 - **Cost model:** `kiln probe` calibrates Level 2 hardware curves; Level 3 end-to-end forward calibration is manual.
 - **Ensembling:** static AST target inspection + `@kiln_patch` composition merges disjoint winners automatically (`kiln merge`), while overlapping targets still require `--allow-overlap` or manual conflict resolution.

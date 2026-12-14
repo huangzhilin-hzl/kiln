@@ -13,12 +13,28 @@ _CORE_NAME_WEIGHTS: tuple[tuple[str, int], ...] = (
     ("engram.py", 116),
     ("sparse_mla.py", 114),
     ("mhc.py", 112),
+    ("pipeline", 110),
+    ("transformer", 108),
+    ("dit.py", 107),
+    ("_dit", 106),
+    ("dit_", 106),
+    ("mmdit", 106),
+    ("vae", 98),
     ("all_reduce_mhc.py", 95),
+    ("adaln", 92),
     ("mhc_boundary.py", 90),
     ("flashinfer_sparse.py", 85),
+    ("offload", 82),
     ("model_state.py", 80),
     ("dspark.py", 75),
+    ("scheduler", 72),
     ("flashmla.py", 70),
+    ("cache_dit", 68),
+    ("teacache", 67),
+    ("subblock", 66),
+    ("rainfusion", 64),
+    ("ulysses", 62),
+    ("ring_attn", 61),
     ("moe", 60),
     ("decode", 50),
     ("step", 45),
@@ -41,6 +57,12 @@ _PRIORITY_METHODS: tuple[str, ...] = (
     "humming_forward",
     "apply",
     "compute_logits",
+    "__call__",
+    "denoise",
+    "decode",
+    "encode",
+    "step",
+    "forward_batch",
     "__init__",
 )
 _METHOD_ORDER = {name: i for i, name in enumerate(_PRIORITY_METHODS)}
@@ -72,11 +94,78 @@ def _model_stems(model_hint: str | None) -> list[str]:
     return stems
 
 
+_VLLM_LLM_ROOTS: tuple[str, ...] = (
+    "vllm/models",
+    "vllm/model_executor/models",
+)
+_SGLANG_LLM_ROOTS: tuple[str, ...] = (
+    "sglang/srt/models",
+    "python/sglang/srt/models",
+)
+_VLLM_OMNI_ROOTS: tuple[str, ...] = (
+    "vllm_omni/diffusion/models",
+    "vllm_omni/diffusion/pipelines",
+    "vllm_omni/model_executor/models",
+    "vllm_omni/models",
+    "vllm_omni/diffusion",
+)
+_SGLANG_DIFFUSION_ROOTS: tuple[str, ...] = (
+    "sglang/multimodal_gen/runtime/models/dits",
+    "sglang/multimodal_gen/runtime/pipelines",
+    "sglang/multimodal_gen/runtime/models/vaes",
+    "sglang/multimodal_gen/runtime/models/encoders",
+    "sglang/multimodal_gen/runtime/models",
+    "sglang/multimodal_gen/models",
+    "python/sglang/multimodal_gen/runtime/models/dits",
+    "python/sglang/multimodal_gen/runtime/pipelines",
+    "python/sglang/multimodal_gen/runtime/models/vaes",
+    "python/sglang/multimodal_gen/runtime/models/encoders",
+    "python/sglang/multimodal_gen/runtime/models",
+    "python/sglang/multimodal_gen/models",
+)
+
+
+def _strip_python_prefix(parts: tuple[str, ...]) -> tuple[str, ...]:
+    return parts[1:] if parts[:1] == ("python",) else parts
+
+
+def _root_engine_family(rel_parts: tuple[str, ...]) -> str | None:
+    parts = _strip_python_prefix(rel_parts)
+    if parts[:1] == ("vllm_omni",):
+        return "vllm_omni"
+    if parts[:2] == ("sglang", "multimodal_gen"):
+        return "sglang_diffusion"
+    if parts[:1] == ("sglang",):
+        return "sglang"
+    if parts[:1] == ("vllm",):
+        return "vllm"
+    return None
+
+
+def _wanted_engine_family(engine_hint: str | None) -> str | None:
+    if not engine_hint:
+        return None
+    if engine_hint.startswith("vllm_omni"):
+        return "vllm_omni"
+    if engine_hint.startswith("sglang_diffusion"):
+        return "sglang_diffusion"
+    if engine_hint.startswith("sglang"):
+        return "sglang"
+    if engine_hint.startswith("vllm"):
+        return "vllm"
+    return None
+
+
 def _engine_model_roots(refs_dir: Path, engine_hint: str | None) -> list[Path]:
-    if engine_hint and engine_hint.startswith("sglang"):
-        rels = ("sglang/srt/models", "vllm/models", "vllm/model_executor/models")
+    fam = _wanted_engine_family(engine_hint)
+    if fam == "vllm_omni":
+        rels = (*_VLLM_OMNI_ROOTS, *_SGLANG_DIFFUSION_ROOTS, *_VLLM_LLM_ROOTS, *_SGLANG_LLM_ROOTS)
+    elif fam == "sglang_diffusion":
+        rels = (*_SGLANG_DIFFUSION_ROOTS, *_VLLM_OMNI_ROOTS, *_SGLANG_LLM_ROOTS, *_VLLM_LLM_ROOTS)
+    elif fam == "sglang":
+        rels = (*_SGLANG_LLM_ROOTS, *_VLLM_LLM_ROOTS, *_SGLANG_DIFFUSION_ROOTS, *_VLLM_OMNI_ROOTS)
     else:
-        rels = ("vllm/models", "vllm/model_executor/models", "sglang/srt/models")
+        rels = (*_VLLM_LLM_ROOTS, *_SGLANG_LLM_ROOTS, *_VLLM_OMNI_ROOTS, *_SGLANG_DIFFUSION_ROOTS)
     return [refs_dir / r for r in rels if (refs_dir / r).is_dir()]
 
 
@@ -88,18 +177,13 @@ def _find_target_root(
     """Return (target_path, is_matched_package) for indexing."""
     stems = _model_stems(model_hint)
     roots = _engine_model_roots(refs_dir, engine_hint)
-    wanted_engine = (
-        "sglang"
-        if (engine_hint and engine_hint.startswith("sglang"))
-        else ("vllm" if (engine_hint and engine_hint.startswith("vllm")) else None)
-    )
+    wanted_family = _wanted_engine_family(engine_hint)
     best_score = -1
     best_path: Path | None = None
 
     for root in roots:
-        engine_bonus = (
-            2000 if (wanted_engine and root.relative_to(refs_dir).parts[:1] == (wanted_engine,)) else 0
-        )
+        root_family = _root_engine_family(root.relative_to(refs_dir).parts)
+        engine_bonus = 2000 if (wanted_family and root_family == wanted_family) else 0
         for entry in sorted(root.iterdir()):
             if entry.name.startswith((".", "_")) or entry.name == "__pycache__":
                 continue
@@ -148,6 +232,7 @@ def _collect_package_files(pkg_dir: Path) -> tuple[list[Path], bool, int]:
     )
 
     candidates: list[tuple[tuple[int, int, int, int], Path]] = []
+    fallback_candidates: list[tuple[tuple[int, int, int, int], Path]] = []
     skipped_deep = 0
     for p in all_py:
         rel_parts = p.relative_to(pkg_dir).parts
@@ -164,18 +249,20 @@ def _collect_package_files(pkg_dir: Path) -> tuple[list[Path], bool, int]:
             continue
         n_lines = text.count("\n") + 1
         core_score = _core_filename_score(p)
-        if n_lines < 60 and core_score < 100:
-            continue
-
         is_deep = "specialized_decode" in rel_parts
-        if is_deep:
-            skipped_deep += 1
         tier = 2 if is_deep else 0
         depth_penalty = len(rel_parts)
-        candidates.append(((-tier, core_score, -depth_penalty, n_lines), p))
+        ranked_item = ((-tier, core_score, -depth_penalty, n_lines), p)
+        fallback_candidates.append(ranked_item)
+        if n_lines < 60 and core_score < 100:
+            continue
+        if is_deep:
+            skipped_deep += 1
+        candidates.append(ranked_item)
 
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return [p for _, p in candidates], has_nvidia, skipped_deep
+    chosen = candidates if candidates else fallback_candidates
+    chosen.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in chosen], has_nvidia, skipped_deep
 
 
 def _resolve_local_layer_imports(
@@ -191,14 +278,33 @@ def _resolve_local_layer_imports(
     frontier: list[Path] = list(seed_files[:6])
 
     def _module_is_relevant(mod: str) -> bool:
-        return (
+        if (
             ".layers." in mod
             or mod.endswith(".layers")
             or "_common" in mod
             or ".kernels.ops." in mod
             or mod.endswith(".kernels.ops")
             or ".speculative." in mod
-        )
+        ):
+            return True
+        if mod.startswith(("vllm_omni.", "sglang.multimodal_gen.")):
+            return any(
+                tok in mod
+                for tok in (
+                    ".attention",
+                    ".distributed",
+                    ".offload",
+                    ".cache",
+                    ".pipelines",
+                    ".stages",
+                    ".dits",
+                    ".vaes",
+                    ".encoders",
+                    ".managers",
+                    ".models.",
+                )
+            )
+        return False
 
     for _hop in range(max(1, int(max_hops))):
         next_frontier: list[Path] = []
@@ -238,6 +344,7 @@ def _resolve_local_layer_imports(
                         "_common" in mod
                         or ".kernels.ops." in mod
                         or ".speculative." in mod
+                        or mod.startswith(("vllm_omni.", "sglang.multimodal_gen."))
                     )
                 min_lines = 15 if is_helper else 80
                 for cand in check_paths:
@@ -332,6 +439,61 @@ def _header_comment(model_hint: str | None, engine_hint: str | None) -> str:
     return f"{GENERATED_PREFIX}; model={header_model} -->"
 
 
+def _collect_diffusion_companion_files(
+    refs_dir: Path,
+    target: Path,
+    model_hint: str | None,
+    engine_hint: str | None,
+    limit: int = 6,
+) -> list[Path]:
+    """Collect stem-matched companion files (e.g. pipeline/VAE/DiT) across diffusion sibling roots."""
+    try:
+        rel_parts = target.relative_to(refs_dir).parts
+    except ValueError:
+        return []
+    target_family = _root_engine_family(rel_parts)
+    if target_family not in ("vllm_omni", "sglang_diffusion"):
+        return []
+    stems = _model_stems(model_hint)
+    if not stems:
+        return []
+
+    found: list[Path] = []
+    seen: set[Path] = {target}
+    for root in _engine_model_roots(refs_dir, engine_hint):
+        if _root_engine_family(root.relative_to(refs_dir).parts) != target_family:
+            continue
+        if root == target or root == target.parent:
+            continue
+        for entry in sorted(root.iterdir()):
+            if entry in seen or entry.name.startswith((".", "_")) or entry.name == "__pycache__":
+                continue
+            entry_norm = _normalize_token(entry.stem if entry.is_file() else entry.name)
+            if not entry_norm:
+                continue
+            matched = any(
+                entry_norm == stem
+                or entry_norm.startswith(stem)
+                or stem.startswith(entry_norm)
+                or stem in entry_norm
+                for stem in stems
+            )
+            if not matched:
+                continue
+            if entry.is_file() and entry.suffix == ".py" and entry.name != "__init__.py":
+                seen.add(entry)
+                found.append(entry)
+            elif entry.is_dir():
+                pkg_files, _, _ = _collect_package_files(entry)
+                for pf in pkg_files:
+                    if pf not in seen:
+                        seen.add(pf)
+                        found.append(pf)
+
+    found.sort(key=lambda p: (_core_filename_score(p), p.stat().st_size), reverse=True)
+    return found[:limit]
+
+
 def build_refs_index(
     refs_dir: str | Path,
     model_hint: str | None = None,
@@ -369,16 +531,30 @@ def build_refs_index(
                         reverse=True,
                     )
                 common_files.extend(c_py[:6])
-        primary_files = [target, *siblings, *common_files]
+        companions = _collect_diffusion_companion_files(refs, target, model_hint, engine_hint)
+        primary_files = [target, *siblings, *common_files, *companions]
     elif matched_pkg and target.is_dir():
         primary_files, nvidia_focused, skipped_deep = _collect_package_files(target)
+        companions = _collect_diffusion_companion_files(refs, target, model_hint, engine_hint)
+        primary_files = [*primary_files, *companions]
     else:
+        search_root = refs
+        if _wanted_engine_family(engine_hint) in ("vllm_omni", "sglang_diffusion"):
+            if target != refs and target.is_dir():
+                search_root = target
         all_py = [
             p
-            for p in sorted(refs.rglob("*.py"))
+            for p in sorted(search_root.rglob("*.py"))
             if not any(part in p.parts for part in ("__pycache__", "tests", "benchmarks", "third_party"))
             and p.name != "__init__.py"
         ]
+        if not all_py and search_root != refs:
+            all_py = [
+                p
+                for p in sorted(refs.rglob("*.py"))
+                if not any(part in p.parts for part in ("__pycache__", "tests", "benchmarks", "third_party"))
+                and p.name != "__init__.py"
+            ]
         all_py.sort(
             key=lambda p: (_core_filename_score(p), p.read_text(encoding="utf-8", errors="ignore").count("\n")),
             reverse=True,
@@ -405,6 +581,9 @@ def build_refs_index(
     model_cfg = refs / "model_cfg" / "config.json"
     if model_cfg.is_file():
         footer.append("- `model_cfg/config.json`: model architecture config (dimensions, layers, MoE/Engram/MLA params)")
+    model_index = refs / "model_cfg" / "model_index.json"
+    if model_index.is_file():
+        footer.append("- `model_cfg/model_index.json`: diffusion pipeline component index (DiT, text encoder, VAE, scheduler)")
     if matched_pkg and skipped_deep > 0:
         spec_rel = (target / "nvidia" / "specialized_decode")
         if spec_rel.is_dir():

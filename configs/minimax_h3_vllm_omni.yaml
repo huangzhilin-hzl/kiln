@@ -1,0 +1,87 @@
+# MiniMax-H3 (33B dense DiT, 50 layers, 56 heads x 96, CFG-distilled, joint video+audio fl2va)
+# on vLLM-Omni (`vllm serve <model> --omni ...`) with 4-GPU Ulysses Sequence Parallelism (USP=4).
+#
+# Notes:
+#   - Splits an 8-GPU node into concurrent 4-GPU `fast` (GPUs 0-3, port 8300, 8-step screening)
+#     and 4-GPU `slow` (GPUs 4-7, port 8301, full-step + Video/Audio VAE + `final_cold_retest`).
+#     On a single 4-GPU node, set `fast.share_engine: slow`, `gpus: [0, 1, 2, 3]`, and shared `port: 8300`.
+#   - `cfg_parallel_size: 1`: MiniMax-H3 is CFG-distilled (no 2x CFG batch to split).
+#   - `quantization: fp8` fits the 33B DiT (~33 GB FP8) + Qwen3-VL text encoder (~16 GB) +
+#     3D Video/Audio VAEs in HBM without CPU/layerwise offload. For smaller-HBM GPUs, enable
+#     `enable_distributed_layerwise_offload: true` (NEVER on unified-memory nodes such as GB10).
+#   - Generate starter traffic or replace with recorded production prompts:
+#       kiln synth-traffic --kind diffusion --out traffic/sample_diffusion.jsonl
+name: minimax-h3-vllm-omni
+engine:
+  kind: vllm_omni_server
+  model: MiniMaxAI/MiniMax-H3
+  env:
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+  extra_args:
+    task_type: fl2va
+    num_gpus: 4
+    usp: 4
+    text_encoder_tp_size: 4
+    vae_patch_parallel_size: 4
+    cfg_parallel_size: 1
+    diffusion_attention_backend: FLASH_ATTN
+    quantization: fp8
+    trust_remote_code: true
+tiers:
+  - name: fast
+    engine_kind: vllm_omni_server
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    gpus: [0, 1, 2, 3]
+    port: 8300
+    max_requests: 4
+    num_inference_steps_override: 8
+    repeats: 3
+    screen_repeats: 1
+    screen_min_speedup: 1.0
+    trace_kernels: true
+    trace_policy: on_improve
+    timeout_s: 1200
+    max_queued_per_agent: 2
+    max_inflight_per_agent: 2
+    supersede_queued: true
+    deduplicate_queued: true
+  - name: slow
+    engine_kind: vllm_omni_server
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    gpus: [4, 5, 6, 7]
+    port: 8301
+    max_requests: 6
+    repeats: 2
+    trace_kernels: false
+    lazy_baseline: true
+    final_cold_retest: true
+    timeout_s: 3600
+    idle_auto_promote_from: fast
+    idle_auto_promote_after_s: 120
+    idle_auto_promote_require_certified: true
+traffic_file: traffic/sample_diffusion.jsonl
+correctness:
+  diffusion_seed: 42
+  num_prompts: 2
+  min_latent_cosine: 0.995
+  max_latent_rmse: 0.05
+  min_ssim: 0.98
+  lossy_min_ssim: 0.92
+  min_audio_snr_db: 20.0
+  max_audio_mel_l1: 0.15
+  allow_lossy_diffusion: false
+micro:
+  m_buckets: [256, 1024, 4096, 16384, 32768, 65536]
+  max_snapshot_mb: 256.0
+hw_profile: profiles/h20_3e_hw_profile.json
+agents:
+  slots:
+    - {provider: agy, model: gemini-4-neon-high, count: 2, role: explorer}
+    - {provider: agy, model: gemini-4-carbon-high, role: synthesizer}
+    - {provider: codex, model: gpt-6.2-sol, count: 2, role: auditor, extra_args: ["-c", "model_reasoning_effort=high"]}
+  budget_hours: 24
+  respawn_on_exit: true
+workdir: runs
+server_url: http://127.0.0.1:18765

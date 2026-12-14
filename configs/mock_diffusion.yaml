@@ -1,0 +1,30 @@
+# Laptop dry-run for Diffusion/Omni tuning: CPU mock engine, no GPU needed.
+# Generate synthetic media traffic first:
+#   kiln synth-traffic --kind diffusion --out traffic/sample_diffusion.jsonl
+name: mock-diffusion
+engine:
+  kind: mock
+  model: MiniMaxAI/MiniMax-H3
+tiers:
+  - name: fast
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    num_inference_steps_override: 4
+    skip_vae_decode: true
+    repeats: 3
+    trace_kernels: true
+  - name: slow
+    workload_kind: diffusion
+    metric: e2e_latency_s
+    repeats: 3
+    final_cold_retest: true
+traffic_file: traffic/sample_diffusion.jsonl
+correctness:
+  diffusion_seed: 42
+  num_prompts: 2
+agents:
+  num_agents: 2
+  command: "claude -p --dangerously-skip-permissions"
+  budget_hours: 1
+workdir: runs
+server_url: http://127.0.0.1:8765

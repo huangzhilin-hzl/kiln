@@ -45,8 +45,6 @@ def cmd_dashboard(a):
     import uvicorn
     from kiln.dashboard.api import create_dashboard_app
     host = a.host or "127.0.0.1"
-    if host not in ("localhost", "127.0.0.1", "::1") and not auth_headers():
-        raise SystemExit("Set KILN_TOKEN before serving the dashboard on a non-loopback address")
     app = create_dashboard_app(
         runs_dir=a.runs_dir,
         configs_dir=a.configs_dir,

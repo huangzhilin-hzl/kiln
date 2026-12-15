@@ -251,3 +251,42 @@ def test_live_server_mount_and_token_auth(tmp_path: Path, monkeypatch: pytest.Mo
         diff_resp = client.get(f"/api/dashboard/runs/live-dash-test/jobs/{jid}/diff", headers=hdr)
         assert diff_resp.status_code == 200
         assert "SPEEDUP = 1.15" in diff_resp.json()["source"]
+
+
+def test_dashboard_cli_allows_public_bind_without_token_and_honors_optional_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from types import SimpleNamespace
+    import uvicorn
+    from kiln.cli import cmd_dashboard
+
+    monkeypatch.delenv("KILN_TOKEN", raising=False)
+    called: dict = {}
+
+    def fake_run(app, host, port, log_level="warning"):
+        called["host"] = host
+        called["port"] = port
+        called["app"] = app
+
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+    args = SimpleNamespace(
+        runs_dir=str(tmp_path),
+        configs_dir=None,
+        profiles_dir=None,
+        server=None,
+        host="0.0.0.0",
+        port=8787,
+    )
+    cmd_dashboard(args)
+    assert called["host"] == "0.0.0.0" and called["port"] == 8787
+
+    # Without KILN_TOKEN, API is open read-only.
+    c_open = TestClient(called["app"])
+    assert c_open.get("/api/dashboard/runs").status_code == 200
+
+    # When KILN_TOKEN is explicitly set, bearer auth is enforced.
+    monkeypatch.setenv("KILN_TOKEN", "optional-secret")
+    c_auth = TestClient(create_dashboard_app(runs_dir=tmp_path, configs_dir=None, profiles_dir=None))
+    assert c_auth.get("/api/dashboard/runs").status_code == 401
+    assert c_auth.get("/api/dashboard/runs", headers={"Authorization": "Bearer optional-secret"}).status_code == 200
+

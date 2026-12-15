@@ -1,0 +1,22 @@
+kiln/dashboard/loader.py
+  h_7339bf36ecd0bc 1035-1043,1049,1108,1338,1484-1490,1523,1647-1668
+kiln/dashboard/static/app.js
+  h_7339bf36ecd0bc 79,1231-1269,2143-2150
+kiln/dashboard/static/index.html
+  h_7339bf36ecd0bc 404-407,409
+kiln/dashboard/static/styles.css
+  h_7339bf36ecd0bc 159,236,314,446,486,564,644-645,647,704,1462,1476-1478,1490-1491,1498
+tests/test_dashboard.py
+  h_7339bf36ecd0bc 344-391
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "d1ce68716535e796084fbb3ed836040d637ed009",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

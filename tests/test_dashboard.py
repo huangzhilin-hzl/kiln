@@ -1,0 +1,253 @@
+"""Tests for the read-only Kiln Observatory dashboard backend, loader, parser, and server mount."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from kiln.bench.traffic import synth_traffic
+from kiln.config import RunConfig
+from kiln.dashboard.api import create_dashboard_app
+from kiln.dashboard.loader import OfflineRunsProvider
+from kiln.dashboard.parser import (
+    compute_archive_and_pareto,
+    parse_kernel_report,
+    reconstruct_job_timestamps,
+)
+from kiln.server.app import create_app
+
+
+SAMPLE_KERNEL_REPORT = """trace: /tmp/traces/fast/rank0.pt.trace.json.gz
+ 11.9%     20.86 ms  x559   [other]  void sglang::nvlink_pull_planes_kernel<true, 2u>()
+ 11.5%     20.32 ms  x559   [moe]  void humming<MmaOpClass>()
+  5.3%      9.27 ms  x559   [attention_mla]  flash_fwd_splitkv_mla_fp8_sparse_kernel
+[Streams & Bubbles] streams=16 span=182.35ms union_busy=141.69ms bubble=22.3% overlap=21.1% comm_contention=0.0%
+[Spec Stages] verify=95.23ms (54.1%, x10594) | draft=80.74ms (45.9%, x8750)
+[Trace Diff vs Baseline] total=175.97ms (delta +0.18ms (0.999x)), union_busy=141.69ms (delta -2.03ms)
+  delta  -24.30 ms  (-1638 launches, faster)  _block32_swapab_kernel
+  delta  -11.60 ms  (-520 launches, eliminated)  _wo_a_small_rows_kernel
+  delta   +9.98 ms  (+559 launches, new)  _wob_specialized
+[Roofline Gap] decode_hbm=1262/4372 GB/s (28.9%, headroom 71.1%) | link_floor=13.0us | flags=LAUNCH_OR_SYNC_BUBBLE,UNDERUTILIZED_HBM
+[Spec Ceiling] F_ceiling=6.05x (F_tau=1.94x [3.09/6.00], F_kernel=2.42x, F_engine=1.29x) -> focus=kernel
+  hint: GPU idle bubbles account for 22.3% of trace span; check host syncs or graph breaks.
+  hint: Decode HBM utilization ~28.9% (71.1% headroom below 4,372 GB/s ceiling).
+"""
+
+
+def test_parse_kernel_report_sections():
+    parsed = parse_kernel_report(SAMPLE_KERNEL_REPORT)
+    assert parsed is not None
+    assert parsed["trace_path"] == "/tmp/traces/fast/rank0.pt.trace.json.gz"
+    assert len(parsed["kernels"]) == 3
+    assert parsed["kernels"][1]["category"] == "moe"
+    assert parsed["kernels"][1]["ms"] == pytest.approx(20.32)
+    assert parsed["streams_bubbles"]["streams"] == 16
+    assert parsed["streams_bubbles"]["bubble_pct"] == pytest.approx(22.3)
+    assert parsed["spec_stages"]["verify_pct"] == pytest.approx(54.1)
+    assert parsed["spec_stages"]["draft_launches"] == 8750
+    assert len(parsed["trace_diff"]["deltas"]) == 3
+    assert parsed["trace_diff"]["deltas"][0]["delta_ms"] == pytest.approx(-24.30)
+    assert parsed["trace_diff"]["deltas"][0]["kind"] == "faster"
+    assert parsed["roofline_gap"]["achieved_hbm_gbps"] == pytest.approx(1262.0)
+    assert parsed["roofline_gap"]["flags"] == ["LAUNCH_OR_SYNC_BUBBLE", "UNDERUTILIZED_HBM"]
+    assert parsed["spec_ceiling"]["f_ceiling"] == pytest.approx(6.05)
+    assert parsed["spec_ceiling"]["tau"] == pytest.approx(3.09)
+    assert parsed["spec_ceiling"]["focus"] == "kernel"
+    assert len(parsed["hints"]) == 2
+
+
+def test_reconstruct_job_timestamps_midnight_rollover():
+    # Anchor job at 00:28:36 UTC+8 (epoch 1797265716.5)
+    anchor_ts = 1797265716.5
+    jobs = [
+        {"id": "214711-bc9c49", "submitted_at": None},
+        {"id": "231220-043802", "submitted_at": None},
+        {"id": "002836-f54b37", "submitted_at": anchor_ts},
+        {"id": "052640-ccf5d3", "submitted_at": None},
+        {"id": "094132-e09112", "submitted_at": None},
+    ]
+    board_anchors = [anchor_ts - 9600, anchor_ts + 33000]
+    reconstruct_job_timestamps(jobs, anchor_epochs=board_anchors, fallback_epoch=anchor_ts + 34000)
+
+    ts = [j["submitted_at"] for j in jobs]
+    assert all(t is not None for t in ts)
+    # Overnight sequence must be strictly increasing across midnight.
+    assert ts[0] < ts[1] < ts[2] < ts[3] < ts[4]
+    span_hours = (ts[-1] - ts[0]) / 3600.0
+    assert 11.5 <= span_hours <= 12.2
+
+
+def test_offline_provider_fixtures_truncation_and_path_traversal(tmp_path: Path):
+    runs_dir = tmp_path / "runs"
+    cands_dir = tmp_path / "candidates"
+    cands_dir.mkdir()
+    (cands_dir / "baseline_forward.py").write_text("def make_forward(model):\n    return None\n")
+
+    # Non-Kiln folder should be skipped.
+    (runs_dir / "online_misc_logs").mkdir(parents=True)
+    (runs_dir / "online_misc_logs" / "metrics.json").write_text('{"qps": 12}')
+
+    # Secret file outside runs_dir to verify path-traversal rejection.
+    outside_secret = tmp_path / "secret.py"
+    outside_secret.write_text("SECRET_TOKEN = 'do-not-read'\n")
+
+    # Synthetic PD run with archive-only + large candidate source + untrusted candidate_path.
+    run_dir = runs_dir / "demo-4p1d-h20"
+    snap_dir = run_dir / "overnight_archive"
+    snap_dir.mkdir(parents=True)
+    (run_dir / "config_live.yaml").write_text(
+        """name: demo-4p1d-h20
+engine:
+  kind: sglang_server
+  model: /models/Demo-PD
+  tensor_parallel_size: 8
+  extra_args:
+    quantization: humming
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 5
+tiers:
+  - name: fast
+    phase: decode
+    metric: decode_tps
+    repeats: 2
+"""
+    )
+    large_src = "from kiln.patches import kiln_patch\n\n@kiln_patch(name='fused_moe', phase='decode', targets=['moe'])\ndef p(m): return m\n" + ("# padding line\n" * 24_000)
+    (snap_dir / "052640-ccf5d3_forward.py").write_text(large_src)
+
+    archive = {
+        "tier": "fast",
+        "total_done": 2,
+        "overall": [
+            {
+                "id": "052640-ccf5d3",
+                "agent": "verifier",
+                "speedup": 1.23,
+                "decode_tps": 2013.5,
+                "prefill_tps": 52619.9,
+                "parent_ids": ["231220-043802", "002836-f54b37"],
+                "tags": ["moe", "mla"],
+                "bucket_speedups": {"decode_mid": 1.23, "prefill_large": 1.05},
+                "note": "mega ensemble",
+            },
+            {
+                "id": "231220-043802",
+                "agent": "agent_1",
+                "speedup": 1.11,
+                "decode_tps": 1820.0,
+                "prefill_tps": 49000.0,
+                "tags": ["moe"],
+                "candidate_path": str(outside_secret),
+                "note": "untrusted path must not be read",
+            },
+        ],
+        "regimes": {"decode_mid": {"label": "M=49..256", "top": []}},
+        "submodules": {"moe": []},
+        "stepping_stones": [],
+    }
+    (snap_dir / "archive_fast.json").write_text(json.dumps(archive))
+    (snap_dir / "board_full.json").write_text(
+        json.dumps([{"ts": 1797265000.0, "agent": "agent_1", "kind": "note", "text": "Testing 052640-ccf5d3"}])
+    )
+
+    app = create_dashboard_app(runs_dir=runs_dir, configs_dir=None, profiles_dir=None, candidates_dir=cands_dir)
+    client = TestClient(app)
+
+    r_runs = client.get("/api/dashboard/runs")
+    assert r_runs.status_code == 200
+    runs = r_runs.json()["runs"]
+    assert [r["id"] for r in runs] == ["demo-4p1d-h20"]
+    assert runs[0]["is_pd_disagg"] is True
+    assert runs[0]["pd_label"] == "4P1D"
+
+    # Untrusted outside candidate_path must NOT be readable.
+    det_untrusted = client.get("/api/dashboard/runs/demo-4p1d-h20/jobs/231220-043802").json()
+    assert det_untrusted["has_source"] is False
+    diff_untrusted = client.get("/api/dashboard/runs/demo-4p1d-h20/jobs/231220-043802/diff").json()
+    assert diff_untrusted["has_source"] is False
+    assert "SECRET_TOKEN" not in diff_untrusted["source"]
+
+    # Large candidate source is truncated by default and full when requested.
+    det_big = client.get("/api/dashboard/runs/demo-4p1d-h20/jobs/052640-ccf5d3").json()
+    assert det_big["has_source"] is True
+    assert det_big["patch_inspection"]["patches"][0]["name"] == "fused_moe"
+
+    diff_trim = client.get("/api/dashboard/runs/demo-4p1d-h20/jobs/052640-ccf5d3/diff").json()
+    assert diff_trim["source_truncated"] is True
+    assert diff_trim["diff_truncated"] is True
+
+    diff_full = client.get("/api/dashboard/runs/demo-4p1d-h20/jobs/052640-ccf5d3/diff", params={"full": "true"}).json()
+    assert diff_full["source_truncated"] is False
+    assert diff_full["diff_truncated"] is False
+
+
+def test_workspace_runs_smoke_speed():
+    runs_dir = Path("runs")
+    if not (runs_dir / "glm53-flash-h20-4p1d-tp8").is_dir():
+        pytest.skip("Workspace historical runs not present")
+    t0 = time.perf_counter()
+    prov = OfflineRunsProvider(runs_dir, "configs", "profiles", "candidates")
+    runs = prov.list_runs()
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.5, f"Expected fast structured scan, got {elapsed:.2f}s"
+    ids = {r["id"] for r in runs}
+    assert "glm53-flash-h20-4p1d-tp8" in ids
+    assert "dsv41-flash-h20-3p2d-v24-dspark" in ids
+    assert "ergo-h20-3e-agentx" in ids
+    assert "qwen4-35b-a3b-h20-3e-sglang-agentx" in ids
+    assert "online_four_services_20261207" not in ids
+    assert "online_lcs_deepseek_v41_flash_2p1d" not in ids
+
+
+def test_live_server_mount_and_token_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    traffic = tmp_path / "t.jsonl"
+    synth_traffic(traffic, n=4, isl=32, osl=8)
+    run = RunConfig(name="live-dash-test", traffic_file=str(traffic), workdir=str(tmp_path))
+
+    monkeypatch.setenv("KILN_TOKEN", "top-secret-token")
+    app = create_app(run, local_tiers={"fast"})
+    with TestClient(app) as client:
+        # Static UI shell loads cleanly.
+        ui_resp = client.get("/ui/")
+        assert ui_resp.status_code == 200
+        assert "Kiln Observatory" in ui_resp.text
+
+        # Data API MUST reject unauthenticated calls when KILN_TOKEN is set.
+        assert client.get("/api/dashboard/runs").status_code == 401
+
+        # Authenticated calls succeed.
+        hdr = {"Authorization": "Bearer top-secret-token"}
+        assert app.state.mgr.tiers["fast"].ready.wait(timeout=5)
+        sub = client.post(
+            "/jobs",
+            headers=hdr,
+            json={"agent": "agent_1", "tier": "fast", "source": "SPEEDUP = 1.15\n", "note": "fast kernel"},
+        )
+        assert sub.status_code == 200
+        jid = sub.json()["id"]
+
+        # Wait for mock evaluation to finish.
+        for _ in range(50):
+            j = client.get(f"/jobs/{jid}", headers=hdr).json()
+            if j["status"] == "done":
+                break
+            time.sleep(0.05)
+
+        runs_resp = client.get("/api/dashboard/runs", headers=hdr)
+        assert runs_resp.status_code == 200
+        assert any(r["id"] == "live-dash-test" and r["is_live"] for r in runs_resp.json()["runs"])
+
+        run_resp = client.get("/api/dashboard/runs/live-dash-test", headers=hdr)
+        assert run_resp.status_code == 200
+        assert len(run_resp.json()["jobs"]) == 1
+
+        det_resp = client.get(f"/api/dashboard/runs/live-dash-test/jobs/{jid}", headers=hdr)
+        assert det_resp.status_code == 200
+        assert det_resp.json()["has_source"] is True
+
+        diff_resp = client.get(f"/api/dashboard/runs/live-dash-test/jobs/{jid}/diff", headers=hdr)
+        assert diff_resp.status_code == 200
+        assert "SPEEDUP = 1.15" in diff_resp.json()["source"]

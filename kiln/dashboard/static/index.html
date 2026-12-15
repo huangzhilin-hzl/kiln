@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kiln Observatory — Continual Compilation Dashboard</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left W&B-Style Runs Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-left">
+          <div class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+              <path d="M12 2.5C13.6 6.1 17 8.4 17 13a5 5 0 0 1-10 0c0-2.1.9-3.9 2.2-5.4.1 1.6 1 2.7 2.2 3.1-.5-2.6.2-5.6.6-8.2Z" fill="url(#flameGrad)" />
+              <defs>
+                <linearGradient id="flameGrad" x1="7" y1="3" x2="17" y2="18" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#FDE047" />
+                  <stop offset="0.55" stop-color="#F59E0B" />
+                  <stop offset="1" stop-color="#EF4444" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">kiln <span class="brand-sub">Observatory</span></div>
+            <div class="brand-meta" id="connectionBadge">
+              <span class="dot"></span><span>Workspace</span>
+            </div>
+          </div>
+        </div>
+        <div class="brand-actions">
+          <button class="icon-btn" id="themeToggleBtn" title="切换深浅主题 (Dark / Light)" aria-label="Toggle theme">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+          </button>
+          <button class="icon-btn" id="refreshBtn" title="刷新数据" aria-label="Refresh">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"></path>
+              <path d="M21 3v5h-5"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-controls">
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input type="text" id="runSearchInput" placeholder="搜索 Run / 模型 / 芯片..." autocomplete="off" />
+        </div>
+        <div class="filter-pills" id="runFilterPills">
+          <button class="pill active" data-filter="all">全部</button>
+          <button class="pill" data-filter="pd">PD 分离</button>
+          <button class="pill" data-filter="llm">LLM</button>
+          <button class="pill" data-filter="has_jobs">有实验数据</button>
+        </div>
+        <div class="compare-bar" id="compareStatusBar">
+          <span class="compare-hint">勾选多个 Run 叠加性能曲线与配置 Diff</span>
+          <button class="link-btn hidden" id="clearCompareBtn">清空对比</button>
+        </div>
+      </div>
+
+      <div class="runs-list" id="runsList">
+        <div class="empty-state-sm">正在扫描实验目录...</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <label class="autopoll-toggle">
+          <input type="checkbox" id="autoPollToggle" />
+          <span>自动刷新 (5s)</span>
+        </label>
+        <span class="readonly-tag">READ-ONLY</span>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main class="main-area">
+      <!-- Top Header & Run Identity -->
+      <header class="top-header">
+        <div class="header-identity">
+          <div class="run-title-row">
+            <h1 id="activeRunTitle">选择一个实验</h1>
+            <div class="header-badges" id="activeRunBadges"></div>
+          </div>
+          <div class="run-subtitle" id="activeRunSubtitle">Continual Agentic Compilation · LLM &amp; PD Disaggregation Observatory</div>
+        </div>
+        <div class="tier-health-strip" id="tierHealthStrip"></div>
+      </header>
+
+      <!-- Top KPI Strip -->
+      <section class="kpi-grid" id="kpiGrid"></section>
+
+      <!-- Navigation Tabs -->
+      <nav class="tab-bar" role="tablist" id="mainTabBar">
+        <button class="tab-btn active" role="tab" data-tab="curves">
+          <span class="tab-icon">📈</span> 性能曲线 <span class="tab-en">Curves</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="process">
+          <span class="tab-icon">🧬</span> 演化谱系与过程 <span class="tab-en">Lineage &amp; Board</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="archive">
+          <span class="tab-icon">🏝️</span> 多岛归档与榜单 <span class="tab-en">Archive &amp; Ranks</span>
+        </button>
+        <button class="tab-btn" role="tab" data-tab="config">
+          <span class="tab-icon">⚙️</span> 实验配置与 PD 拓扑 <span class="tab-en">Config &amp; PD</span>
+        </button>
+      </nav>
+
+      <!-- Tab Panels -->
+      <div class="tab-panels">
+        <!-- TAB 1: PERFORMANCE CURVES -->
+        <section class="tab-panel active" id="panel-curves">
+          <div class="panel-card hero-chart-card">
+            <div class="card-header wrap">
+              <div class="card-title-group">
+                <h2 class="card-title">性能进化曲线 · Trial Scatter &amp; Best-so-Far Envelope</h2>
+                <span class="card-subtitle" id="evolutionSubtitle">点击任意试错点即可展开单 Job 深度归因与代码 Diff · 拖拽图表可局部缩放</span>
+              </div>
+              <div class="chart-toolbar">
+                <select id="curveTierSelect" class="ctrl-select" title="Tier 过滤"></select>
+                <select id="curveMetricSelect" class="ctrl-select" title="Y轴指标">
+                  <option value="speedup">Speedup (×)</option>
+                  <option value="steady_speedup">Steady Speedup (×)</option>
+                  <option value="decode_tps">Decode TPS (tok/s)</option>
+                  <option value="prefill_tps">Prefill TPS (tok/s)</option>
+                  <option value="output_tput">Output Tput (tok/s)</option>
+                  <option value="spec_accept_length">Spec Accept τ (tok)</option>
+                  <option value="t_step_wall_us">Step Wall Time (μs ↓)</option>
+                  <option value="itl_p90_ms">ITL P90 (ms ↓)</option>
+                </select>
+                <div class="seg-control" id="curveXMode">
+                  <button class="seg-btn active" data-x="time">耗时 (h)</button>
+                  <button class="seg-btn" data-x="step">Job 序号</button>
+                </div>
+                <select id="curveColorSelect" class="ctrl-select" title="着色彩度">
+                  <option value="agent">按 Agent 着色</option>
+                  <option value="tier">按 Tier 着色</option>
+                  <option value="status">按状态着色</option>
+                  <option value="run">按 Run 对比</option>
+                </select>
+                <label class="chk-pill"><input type="checkbox" id="chkVariance" checked /><span>方差带</span></label>
+                <label class="chk-pill"><input type="checkbox" id="chkFailedRail" checked /><span>失败轨</span></label>
+                <button class="btn-ghost hidden" id="resetZoomBtn">重置缩放</button>
+              </div>
+            </div>
+            <div class="chart-legend" id="evolutionLegend"></div>
+            <div class="chart-stage hero-stage" id="evolutionChartHost"></div>
+          </div>
+
+          <div class="charts-row-3">
+            <div class="panel-card">
+              <div class="card-header wrap">
+                <div>
+                  <h3 class="card-title">多目标 Pareto 帕累托前沿</h3>
+                  <span class="card-subtitle">防偏科诊断：吞吐 vs Prefill / 投机长度 / 数值误差</span>
+                </div>
+                <div class="inline-selects">
+                  <select id="paretoXSelect" class="ctrl-select sm">
+                    <option value="decode_tps">X: Decode TPS</option>
+                    <option value="speedup">X: Speedup</option>
+                    <option value="output_tput">X: Output Tput</option>
+                  </select>
+                  <select id="paretoYSelect" class="ctrl-select sm">
+                    <option value="prefill_tps">Y: Prefill TPS</option>
+                    <option value="spec_accept_length">Y: Spec τ</option>
+                    <option value="max_logit_abs_diff">Y: Logit Diff ↓</option>
+                    <option value="steady_speedup">Y: Steady Speedup</option>
+                    <option value="itl_p90_ms">Y: ITL P90 ↓</option>
+                  </select>
+                </div>
+              </div>
+              <div class="chart-stage md-stage" id="paretoChartHost"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">M-Regime 分桶与稳态加速比</h3>
+                  <span class="card-subtitle">Top 5 候选在 Decode / Prefill 桶及 Cold/Steady 表现</span>
+                </div>
+              </div>
+              <div class="chart-stage md-stage" id="regimeBucketsChartHost"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Agent 产出效率 &amp; 基线稳定性</h3>
+                  <span class="card-subtitle">各 Agent 通过率、个人极值与 Baseline 漂移监测</span>
+                </div>
+              </div>
+              <div class="split-vertical">
+                <div class="chart-stage sm-stage" id="agentActivityChartHost"></div>
+                <div class="divider-label">Baseline TPS 稳定性与 Engine Boot 重启点</div>
+                <div class="chart-stage xs-stage" id="baselineStabilityChartHost"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: PROCESS, LINEAGE & BOARD -->
+        <section class="tab-panel" id="panel-process">
+          <div class="panel-card">
+            <div class="card-header wrap">
+              <div>
+                <h2 class="card-title">候选演化谱系与 Ensemble 合流图 · Lineage DAG</h2>
+                <span class="card-subtitle">滚轮缩放 · 拖拽平移 · 悬停高亮祖先/后代路径 · 点击节点下钻查看 Patch 与 Diff</span>
+              </div>
+              <div class="chart-toolbar">
+                <div class="seg-control" id="dagModeToggle">
+                  <button class="seg-btn active" data-mode="critical">冠军与关键路径</button>
+                  <button class="seg-btn" data-mode="all">全部节点</button>
+                </div>
+                <button class="btn-ghost" id="dagFitBtn">自适应视图</button>
+              </div>
+            </div>
+            <div class="dag-stage" id="lineageDagHost"></div>
+          </div>
+
+          <div class="process-grid-2">
+            <div class="panel-card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">执行时间线泳道 · Execution Swimlanes</h3>
+                  <span class="card-subtitle">按 Agent / Tier 展示排队等待、CUDA 预编译与评测节奏</span>
+                </div>
+                <div class="seg-control" id="swimlaneGroupToggle">
+                  <button class="seg-btn active" data-group="agent">按 Agent</button>
+                  <button class="seg-btn" data-group="tier">按 Tier</button>
+                </div>
+              </div>
+              <div class="chart-stage md-stage" id="swimlanesHost"></div>
+              <div id="microSection" class="micro-section hidden"></div>
+            </div>
+
+            <div class="panel-card board-card">
+              <div class="card-header wrap">
+                <div>
+                  <h3 class="card-title">多 Agent 共享协作板 · Shared Board</h3>
+                  <span class="card-subtitle" id="boardMeta">消息中的 Job ID 自动转为可点击跳转芯片</span>
+                </div>
+                <div class="chart-toolbar">
+                  <select id="boardAgentFilter" class="ctrl-select sm">
+                    <option value="">全部 Agent</option>
+                  </select>
+                  <input type="text" id="boardSearchInput" class="ctrl-input sm" placeholder="搜索消息 / Patch / Job ID..." />
+                </div>
+              </div>
+              <div class="board-feed" id="boardFeed"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: ARCHIVE & LEADERBOARD -->
+        <section class="tab-panel" id="panel-archive">
+          <div class="panel-card">
+            <div class="card-header wrap">
+              <div>
+                <h2 class="card-title">MAP-Elites 多岛归档 · Regimes × Submodules 热力矩阵</h2>
+                <span class="card-subtitle">一眼定位不同 Batch 区间与算子子模块的优化高地及空白区 · 点击色块下钻冠军候选</span>
+              </div>
+              <div class="chart-toolbar">
+                <select id="archiveTierSelect" class="ctrl-select sm"></select>
+                <input type="text" id="archiveTagSearch" class="ctrl-input sm" placeholder="过滤 Submodule Tag (如 moe, mla, kda)..." />
+              </div>
+            </div>
+            <div class="regime-champions-row" id="regimeChampionsRow"></div>
+            <div class="heatmap-wrap" id="archiveHeatmapHost"></div>
+            <div class="suggestions-grid" id="archiveSuggestionsHost"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header wrap">
+              <div>
+                <h2 class="card-title">实验结果排行榜 · Interactive Leaderboard</h2>
+                <span class="card-subtitle" id="leaderboardCount">点击列标题排序 · 点击任意行打开详情抽屉</span>
+              </div>
+              <div class="chart-toolbar">
+                <select id="lbTierFilter" class="ctrl-select sm"></select>
+                <select id="lbStatusFilter" class="ctrl-select sm">
+                  <option value="done">仅 Done</option>
+                  <option value="all">全部状态</option>
+                  <option value="failed">失败/错误</option>
+                </select>
+                <select id="lbAgentFilter" class="ctrl-select sm"><option value="">全部 Agent</option></select>
+                <input type="text" id="lbSearchInput" class="ctrl-input sm" placeholder="过滤 Note / Tag / ID..." />
+                <label class="chk-pill"><input type="checkbox" id="lbParetoOnly" /><span>仅 Pareto</span></label>
+                <label class="chk-pill"><input type="checkbox" id="lbCertifiedOnly" /><span>仅认证</span></label>
+                <label class="chk-pill"><input type="checkbox" id="lbEnsembleOnly" /><span>仅 Ensemble</span></label>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table" id="leaderboardTable">
+                <thead>
+                  <tr>
+                    <th data-sort="rank">#</th>
+                    <th data-sort="id">Job ID</th>
+                    <th data-sort="status">状态</th>
+                    <th data-sort="tier">Tier</th>
+                    <th data-sort="agent">Agent</th>
+                    <th data-sort="speedup" class="num sorted-desc">Speedup</th>
+                    <th data-sort="steady_speedup" class="num">Steady</th>
+                    <th data-sort="decode_tps" class="num">Decode TPS</th>
+                    <th data-sort="prefill_tps" class="num">Prefill TPS</th>
+                    <th data-sort="spec_accept_length" class="num">Spec τ</th>
+                    <th data-sort="variance_pct" class="num">Var %</th>
+                    <th data-sort="max_logit_abs_diff" class="num">Logit Δ</th>
+                    <th>Tags &amp; 备注</th>
+                  </tr>
+                </thead>
+                <tbody id="leaderboardBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: CONFIG & PD TOPOLOGY -->
+        <section class="tab-panel" id="panel-config">
+          <div class="config-top-grid">
+            <div class="panel-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">集群与 PD 分离部署拓扑 · Topology Architecture</h2>
+                  <span class="card-subtitle" id="topologySubtitle">Router · Prefill Pool · KV Fabric · Decode Pool · Tier 评测漏斗</span>
+                </div>
+              </div>
+              <div id="topologyDiagramHost"></div>
+            </div>
+
+            <div class="panel-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">硬件 Roofline 标定画像 · Hardware Profile</h2>
+                  <span class="card-subtitle" id="hardwareSubtitle">HBM 带宽、NVLink 互联与 GEMM TFLOPS-M 曲线</span>
+                </div>
+              </div>
+              <div id="hardwareProfileHost"></div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="card-header wrap">
+              <div>
+                <h2 class="card-title">实验参数明细 &amp; 跨 Run 配置 Diff · Config Comparison</h2>
+                <span class="card-subtitle" id="configDiffSubtitle">在左侧勾选多个 Run 即可自动并排对比配置差异</span>
+              </div>
+              <div class="chart-toolbar">
+                <input type="text" id="configSearchInput" class="ctrl-input sm" placeholder="搜索配置键 (如 spec, pd, tp, hicache)..." />
+                <label class="chk-pill"><input type="checkbox" id="configDiffOnlyChk" /><span>仅显示差异项 (Diff Only)</span></label>
+              </div>
+            </div>
+            <div class="table-scroll" id="configDiffHost"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Slide-Over Job Inspector Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="inspector-drawer" id="inspectorDrawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-title-block">
+        <div class="drawer-id-row">
+          <span class="mono drawer-job-id" id="drawerJobId">—</span>
+          <span id="drawerBadges" class="inline-badges"></span>
+        </div>
+        <div class="drawer-meta" id="drawerMeta"></div>
+      </div>
+      <button class="icon-btn" id="drawerCloseBtn" title="关闭 (Esc)" aria-label="Close drawer">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M18 6 6 18M6 6l12 12"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="drawer-tabs" id="drawerTabs">
+      <button class="dtab-btn active" data-dtab="overview">指标与谱系</button>
+      <button class="dtab-btn" data-dtab="profiler">Roofline &amp; Profiler</button>
+      <button class="dtab-btn" data-dtab="patches">@kiln_patch</button>
+      <button class="dtab-btn" data-dtab="diff">代码与 Diff</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Floating Chart Tooltip -->
+  <div class="chart-tooltip hidden" id="chartTooltip"></div>
+
+  <!-- Bearer Token Modal (when connected to KILN_TOKEN-protected server) -->
+  <div class="modal-backdrop hidden" id="authModal">
+    <div class="modal-card">
+      <h3>需要鉴权令牌 (KILN_TOKEN)</h3>
+      <p>当前 Kiln 服务端已启用 Bearer Token 保护，请输入 <code>KILN_TOKEN</code> 以只读方式加载数据（仅保存在本次浏览器会话中）。</p>
+      <input type="password" id="authTokenInput" class="ctrl-input full" placeholder="输入 KILN_TOKEN..." />
+      <div class="modal-error hidden" id="authModalError"></div>
+      <div class="modal-actions">
+        <button class="btn-primary" id="authSubmitBtn">验证并加载</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

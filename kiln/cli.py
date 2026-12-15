@@ -41,6 +41,23 @@ def cmd_serve(a):
     uvicorn.run(create_app(run, local_tiers=local_tiers), host=host, port=int(port), log_level="warning")
 
 
+def cmd_dashboard(a):
+    import uvicorn
+    from kiln.dashboard.api import create_dashboard_app
+    host = a.host or "127.0.0.1"
+    if host not in ("localhost", "127.0.0.1", "::1") and not auth_headers():
+        raise SystemExit("Set KILN_TOKEN before serving the dashboard on a non-loopback address")
+    app = create_dashboard_app(
+        runs_dir=a.runs_dir,
+        configs_dir=a.configs_dir,
+        profiles_dir=a.profiles_dir,
+        server_url=a.server,
+    )
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    print(f"Kiln Observatory running at http://{display_host}:{int(a.port)}/ui/", flush=True)
+    uvicorn.run(app, host=host, port=int(a.port), log_level="warning")
+
+
 def cmd_worker(a):
     from kiln.config import RunConfig
     from kiln.server.jobs import run_remote_worker
@@ -1053,6 +1070,15 @@ def main(argv=None):
     s.add_argument("--tiers", help="comma-separated local tiers to run here (e.g. 'fast' on node 0)")
     s.add_argument("--host", help="override bind host (e.g. 0.0.0.0 for multi-node)")
     s.set_defaults(f=cmd_serve)
+
+    s = sp.add_parser("dashboard", aliases=["ui"], help="launch read-only Kiln Observatory web dashboard")
+    s.add_argument("--runs-dir", default="runs", help="directory containing kiln runs (default: runs)")
+    s.add_argument("--configs-dir", default="configs", help="directory containing YAML configs (default: configs)")
+    s.add_argument("--profiles-dir", default="profiles", help="directory containing hardware profiles (default: profiles)")
+    s.add_argument("--server", help="optional live kiln server URL to poll alongside offline runs")
+    s.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    s.add_argument("--port", type=int, default=8787, help="bind port (default: 8787)")
+    s.set_defaults(f=cmd_dashboard)
 
     s = sp.add_parser("worker", help="run a persistent tier worker on a second GPU node")
     s.add_argument("-c", "--config", required=True)

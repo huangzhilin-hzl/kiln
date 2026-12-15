@@ -379,4 +379,6 @@ def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
         return {"ok": True}
 
     app.state.mgr, app.state.board, app.state.micro = mgr, board, micro
+    from kiln.dashboard.api import mount_dashboard
+    mount_dashboard(app, mgr=mgr, board=board, micro=micro, run=run)
     return app

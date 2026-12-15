@@ -1,0 +1,773 @@
+"""Pure parsing, timestamp reconstruction, topology extraction, and archive/Pareto helpers."""
+from __future__ import annotations
+
+import math
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from kiln.config import DIFFUSION_ENGINE_KINDS, LOWER_IS_BETTER_METRICS
+
+JID_HMS_RE = re.compile(r"^(\d{2})(\d{2})(\d{2})-[0-9a-f]{4,}$")
+KERNEL_ROW_RE = re.compile(
+    r"^\s*([\d.]+)%\s+([\d.]+)\s*ms\s+x(\d+)\s+\[([^\]]+)\]\s+(.+?)\s*$"
+)
+TRACE_DIFF_ROW_RE = re.compile(
+    r"^\s*delta\s+([+-]?[\d.]+)\s*ms\s+\(([+-]?\d+)\s+launches,\s*([^)]+)\)\s+(.+?)\s*$"
+)
+PD_LABEL_RE = re.compile(r"(?:^|[^a-z0-9])(\d+)p(\d+)d(?:[^a-z0-9]|$)", re.IGNORECASE)
+
+LLM_REGIME_LABELS: dict[str, str] = {
+    "decode_small": "M<=48",
+    "decode_mid": "M=49..256",
+    "decode_verify_65_128": "M=65..128",
+    "prefill_large": "M>512",
+}
+
+PARETO_OBJECTIVES: tuple[tuple[str, bool], ...] = (
+    ("speedup", False),
+    ("active_decode_tps", False),
+    ("output_tput", False),
+    ("decode_tps", False),
+    ("prefill_tps", False),
+    ("interactivity_p90", False),
+    ("itl_p50_ms", True),
+    ("itl_p90_ms", True),
+    ("ttft_p50_ms", True),
+    ("e2e_latency_s", True),
+    ("denoise_step_ms", True),
+    ("fps", False),
+    ("rtf", True),
+    ("ssim", False),
+)
+
+
+def _safe_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_kernel_report(report: str | None) -> dict[str, Any] | None:
+    """Parse structured metrics and kernel breakdowns from `Job.kernel_report` text."""
+    if not report or not isinstance(report, str):
+        return None
+
+    trace_path: str | None = None
+    kernels: list[dict[str, Any]] = []
+    streams_bubbles: dict[str, Any] | None = None
+    spec_stages: dict[str, Any] | None = None
+    trace_diff_header: str | None = None
+    trace_diff_deltas: list[dict[str, Any]] = []
+    roofline_gap: dict[str, Any] | None = None
+    spec_ceiling: dict[str, Any] | None = None
+    hints: list[str] = []
+
+    for raw_line in report.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("trace:"):
+            trace_path = line.split(":", 1)[1].strip()
+            continue
+
+        m_k = KERNEL_ROW_RE.match(raw_line)
+        if m_k:
+            kernels.append({
+                "pct": float(m_k.group(1)),
+                "ms": float(m_k.group(2)),
+                "launches": int(m_k.group(3)),
+                "category": m_k.group(4).strip(),
+                "name": m_k.group(5).strip(),
+            })
+            continue
+
+        m_d = TRACE_DIFF_ROW_RE.match(raw_line)
+        if m_d:
+            trace_diff_deltas.append({
+                "delta_ms": float(m_d.group(1)),
+                "delta_launches": int(m_d.group(2)),
+                "kind": m_d.group(3).strip(),
+                "name": m_d.group(4).strip(),
+            })
+            continue
+
+        if line.startswith("[Streams & Bubbles]"):
+            body = line[len("[Streams & Bubbles]"):].strip()
+            sb: dict[str, Any] = {}
+            for key, pat in (
+                ("streams", r"streams=(\d+)"),
+                ("span_ms", r"span=([\d.]+)ms"),
+                ("union_busy_ms", r"union_busy=([\d.]+)ms"),
+                ("bubble_pct", r"bubble=([\d.]+)%"),
+                ("overlap_pct", r"overlap=([\d.]+)%"),
+                ("comm_contention_pct", r"comm_contention=([\d.]+)%"),
+            ):
+                m = re.search(pat, body)
+                if m:
+                    sb[key] = int(m.group(1)) if key == "streams" else float(m.group(1))
+            if sb:
+                streams_bubbles = sb
+            continue
+
+        if line.startswith("[Spec Stages]"):
+            body = line[len("[Spec Stages]"):].strip()
+            ss: dict[str, Any] = {}
+            for stage in ("verify", "draft", "other"):
+                m = re.search(
+                    rf"{stage}=([\d.]+)ms\s*\(([\d.]+)%(?:,\s*x(\d+))?\)",
+                    body,
+                )
+                if m:
+                    ss[f"{stage}_ms"] = float(m.group(1))
+                    ss[f"{stage}_pct"] = float(m.group(2))
+                    if m.group(3):
+                        ss[f"{stage}_launches"] = int(m.group(3))
+            if ss:
+                spec_stages = ss
+            continue
+
+        if line.startswith("[Trace Diff vs Baseline]"):
+            trace_diff_header = line[len("[Trace Diff vs Baseline]"):].strip()
+            continue
+
+        if line.startswith("[Roofline Gap]"):
+            body = line[len("[Roofline Gap]"):].strip()
+            rg: dict[str, Any] = {"flags": []}
+            m_hbm = re.search(
+                r"decode_hbm=([\d.]+)/([\d.]+)\s*GB/s\s*\(([\d.]+)%(?:,\s*headroom\s*([\d.]+)%)?\)",
+                body,
+            )
+            if m_hbm:
+                rg["achieved_hbm_gbps"] = float(m_hbm.group(1))
+                rg["peak_hbm_gbps"] = float(m_hbm.group(2))
+                rg["hbm_pct"] = float(m_hbm.group(3))
+                if m_hbm.group(4):
+                    rg["headroom_pct"] = float(m_hbm.group(4))
+            m_link = re.search(r"link_floor=([\d.]+)us", body)
+            if m_link:
+                rg["link_floor_us"] = float(m_link.group(1))
+            m_flags = re.search(r"flags=([^\s|]+)", body)
+            if m_flags:
+                rg["flags"] = [f.strip() for f in m_flags.group(1).split(",") if f.strip()]
+            roofline_gap = rg
+            continue
+
+        if line.startswith("[Spec Ceiling]"):
+            body = line[len("[Spec Ceiling]"):].strip()
+            sc: dict[str, Any] = {}
+            for key, pat in (
+                ("f_ceiling", r"F_ceiling=([\d.]+)x"),
+                ("f_tau", r"F_tau=([\d.]+)x"),
+                ("f_kernel", r"F_kernel=([\d.]+)x"),
+                ("f_engine", r"F_engine=([\d.]+)x"),
+            ):
+                m = re.search(pat, body)
+                if m:
+                    sc[key] = float(m.group(1))
+            m_tau = re.search(r"\[([\d.]+)/([\d.]+)\]", body)
+            if m_tau:
+                sc["tau"] = float(m_tau.group(1))
+                sc["tau_best"] = float(m_tau.group(2))
+            m_focus = re.search(r"focus=([A-Za-z0-9_-]+)", body)
+            if m_focus:
+                sc["focus"] = m_focus.group(1)
+            if sc:
+                spec_ceiling = sc
+            continue
+
+        if line.startswith("hint:"):
+            hints.append(line[len("hint:"):].strip())
+
+    # Aggregate category percentages for stacked breakdown bars.
+    by_category: dict[str, dict[str, float]] = {}
+    for k in kernels:
+        cat = k["category"]
+        entry = by_category.setdefault(cat, {"pct": 0.0, "ms": 0.0, "launches": 0})
+        entry["pct"] = round(entry["pct"] + k["pct"], 2)
+        entry["ms"] = round(entry["ms"] + k["ms"], 3)
+        entry["launches"] += k["launches"]
+
+    return {
+        "trace_path": trace_path,
+        "kernels": kernels,
+        "by_category": by_category,
+        "streams_bubbles": streams_bubbles,
+        "spec_stages": spec_stages,
+        "trace_diff": (
+            {"header": trace_diff_header, "deltas": trace_diff_deltas}
+            if (trace_diff_header or trace_diff_deltas)
+            else None
+        ),
+        "roofline_gap": roofline_gap,
+        "spec_ceiling": spec_ceiling,
+        "hints": hints,
+    }
+
+
+def _jid_to_hms_seconds(jid: str) -> int | None:
+    m = JID_HMS_RE.match(str(jid or ""))
+    if not m:
+        return None
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if hh >= 24 or mm >= 60 or ss >= 60:
+        return None
+    return hh * 3600 + mm * 60 + ss
+
+
+def reconstruct_job_timestamps(
+    jobs: list[dict[str, Any]],
+    anchor_epochs: list[float] | None = None,
+    fallback_epoch: float | None = None,
+) -> None:
+    """Infer monotonic `submitted_at` timestamps for archive-only jobs from `HHMMSS-<hex>` IDs."""
+    if not jobs:
+        return
+
+    offsets: list[int] = []
+    known_times: list[float] = []
+    for j in jobs:
+        ts = _safe_float(j.get("submitted_at"))
+        fin = _safe_float(j.get("finished_at"))
+        if ts and ts > 0:
+            known_times.append(ts)
+            hms = _jid_to_hms_seconds(j.get("id", ""))
+            if hms is not None:
+                # submitted_at = day*86400 + hms - utc_offset -> (submitted_at - hms) % 86400 == (-utc_offset) % 86400
+                mod = (ts - hms) % 86400
+                # Map mod into [-43200, 43200] rounded to 15 minutes.
+                if mod > 43200:
+                    mod -= 86400
+                offsets.append(int(round(mod / 900.0)) * 900)
+        elif fin and fin > 0:
+            known_times.append(fin)
+
+    for ae in (anchor_epochs or ()):
+        f = _safe_float(ae)
+        if f and f > 0:
+            known_times.append(f)
+
+    if offsets:
+        offsets.sort()
+        shift_s = offsets[len(offsets) // 2]
+    else:
+        # Default to local server timezone shift (submitted_at_utc = local_midnight_utc + hms)
+        # Note: time.timezone is positive west of UTC, negative east of UTC (e.g. -28800 for UTC+8).
+        shift_s = int(time.timezone) if abs(time.timezone) <= 50400 else -28800
+
+    if known_times:
+        t_min = min(known_times)
+        t_max = max(known_times)
+    else:
+        fb = _safe_float(fallback_epoch) or time.time()
+        t_min = fb - 43200.0
+        t_max = fb
+
+    # Base day index (in UTC days) around the run's start time.
+    base_day = int((t_min - shift_s) // 86400)
+    mid_ref = 0.5 * (t_min + t_max)
+
+    # Check if job IDs span midnight without explicit known_times (only fallback).
+    if not known_times:
+        hms_vals = [h for j in jobs if (h := _jid_to_hms_seconds(j.get("id", ""))) is not None]
+        has_late = any(h >= 18 * 3600 for h in hms_vals)
+        has_early = any(h <= 12 * 3600 for h in hms_vals)
+        if has_late and has_early:
+            # Anchor early hours on fallback day, late hours on previous day.
+            end_day = int((t_max - shift_s) // 86400)
+            for j in jobs:
+                if _safe_float(j.get("submitted_at")):
+                    continue
+                hms = _jid_to_hms_seconds(j.get("id", ""))
+                if hms is None:
+                    j["submitted_at"] = t_max
+                    j["timestamp_inferred"] = True
+                    continue
+                day = end_day - 1 if hms >= 15 * 3600 else end_day
+                j["submitted_at"] = float(day * 86400 + hms + shift_s)
+                j["timestamp_inferred"] = True
+            return
+
+    for j in jobs:
+        if _safe_float(j.get("submitted_at")):
+            continue
+        hms = _jid_to_hms_seconds(j.get("id", ""))
+        if hms is None:
+            j["submitted_at"] = _safe_float(j.get("finished_at")) or t_max
+            j["timestamp_inferred"] = True
+            continue
+        # Evaluate candidate epochs across adjacent days to preserve overnight continuity.
+        best_cand: float | None = None
+        best_score: float = float("inf")
+        for day_delta in (-1, 0, 1, 2):
+            cand = float((base_day + day_delta) * 86400 + hms + shift_s)
+            if t_min - 7200.0 <= cand <= t_max + 7200.0:
+                dist = 0.0
+            elif cand < t_min - 7200.0:
+                dist = (t_min - 7200.0) - cand
+            else:
+                dist = cand - (t_max + 7200.0)
+            tie = abs(cand - mid_ref) * 1e-6
+            score = dist + tie
+            if score < best_score:
+                best_score = score
+                best_cand = cand
+        j["submitted_at"] = best_cand if best_cand is not None else t_max
+        j["timestamp_inferred"] = True
+
+
+def _infer_chip_name(run_name: str, cfg: dict[str, Any] | None, hw: dict[str, Any] | None) -> str | None:
+    if isinstance(hw, dict):
+        topo = hw.get("topology")
+        if isinstance(topo, dict) and topo.get("device_name"):
+            return str(topo["device_name"])
+    hay = f"{run_name} {(cfg or {}).get('name', '')}".lower()
+    if "b300" in hay:
+        return "NVIDIA B300"
+    if "b200" in hay:
+        return "NVIDIA B200"
+    if "h20-3e" in hay or "h20_3e" in hay or "h20" in hay:
+        return "NVIDIA H20-3e"
+    if "h200" in hay:
+        return "NVIDIA H200"
+    if "h100" in hay:
+        return "NVIDIA H100"
+    if "mock" in hay:
+        return "CPU Mock"
+    return None
+
+
+def extract_topology_summary(
+    run_name: str,
+    cfg: dict[str, Any] | None,
+    jobs: list[dict[str, Any]],
+    status: dict[str, Any] | None = None,
+    hw: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract normalized LLM / PD disaggregation topology, tiers, and engine parameters."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    engine = cfg.get("engine") if isinstance(cfg.get("engine"), dict) else {}
+    extra_args = engine.get("extra_args") if isinstance(engine.get("extra_args"), dict) else {}
+    raw_tiers = cfg.get("tiers") if isinstance(cfg.get("tiers"), list) else []
+
+    engine_kind = str(engine.get("kind") or "")
+    tier_kinds = [str(t.get("engine_kind") or engine_kind) for t in raw_tiers if isinstance(t, dict)]
+
+    # Determine workload kind (LLM vs Diffusion).
+    is_diffusion = engine_kind in DIFFUSION_ENGINE_KINDS or any(
+        k in DIFFUSION_ENGINE_KINDS for k in tier_kinds
+    )
+    if not is_diffusion and jobs:
+        has_diff_metric = any(
+            j.get("e2e_latency_s") is not None or j.get("ssim") is not None
+            for j in jobs
+        )
+        has_llm_metric = any(
+            j.get("decode_tps") is not None or j.get("prefill_tps") is not None
+            for j in jobs
+        )
+        if has_diff_metric and not has_llm_metric:
+            is_diffusion = True
+    if not is_diffusion and any(tok in run_name.lower() for tok in ("minimax-h3", "diffusion", "vllm-omni")):
+        is_diffusion = True
+
+    model_path = str(engine.get("model") or "")
+    model_short = Path(model_path).name if model_path else run_name
+
+    # Quantization / Attention / MoE backends.
+    quantization = extra_args.get("quantization") or extra_args.get("load_format")
+    if not quantization and "fp8" in (model_path + " " + run_name).lower():
+        quantization = "fp8"
+    kv_cache_dtype = extra_args.get("kv_cache_dtype")
+    attention_backend = (
+        extra_args.get("attention_backend")
+        or extra_args.get("dsa_decode_backend")
+        or extra_args.get("diffusion_attention_backend")
+    )
+    moe_backend = (
+        extra_args.get("moe_runner_backend")
+        or extra_args.get("moe_a2a_backend")
+    )
+
+    # Speculative decoding summary (vLLM or SGLang).
+    spec_info: dict[str, Any] | None = None
+    if isinstance(extra_args.get("speculative_config"), dict):
+        sc = extra_args["speculative_config"]
+        spec_info = {
+            "method": sc.get("method") or sc.get("speculative_algorithm"),
+            "num_steps": sc.get("num_speculative_tokens") or sc.get("num_steps"),
+            "num_draft_tokens": sc.get("num_draft_tokens") or sc.get("num_speculative_tokens"),
+            "topk": sc.get("eagle_topk") or sc.get("topk"),
+            "draft_model": Path(str(sc["model"])).name if sc.get("model") else None,
+        }
+    elif extra_args.get("speculative_algorithm"):
+        draft_p = extra_args.get("speculative_draft_model_path")
+        spec_info = {
+            "method": extra_args.get("speculative_algorithm"),
+            "num_steps": extra_args.get("speculative_num_steps"),
+            "num_draft_tokens": extra_args.get("speculative_num_draft_tokens"),
+            "topk": extra_args.get("speculative_eagle_topk"),
+            "draft_model": Path(str(draft_p)).name if draft_p else None,
+        }
+    elif "dspark" in run_name.lower():
+        spec_info = {"method": "DSpark", "num_steps": None, "num_draft_tokens": None, "topk": None, "draft_model": None}
+
+    # Build normalized tier list.
+    status_tiers = {
+        str(t.get("tier")): t
+        for t in ((status or {}).get("tiers") or ())
+        if isinstance(t, dict) and t.get("tier")
+    }
+    tiers_summary: list[dict[str, Any]] = []
+    pd_block: dict[str, Any] | None = None
+    prefill_tier_cfg: dict[str, Any] | None = None
+    decode_tier_cfg: dict[str, Any] | None = None
+
+    for t in raw_tiers:
+        if not isinstance(t, dict):
+            continue
+        tname = str(t.get("name") or "fast")
+        phase = str(t.get("phase") or "both")
+        tkind = str(t.get("engine_kind") or engine_kind or "unknown")
+        if t.get("pd") and isinstance(t["pd"], dict):
+            pd_block = t["pd"]
+        if phase == "prefill" or "prefill" in tname:
+            prefill_tier_cfg = t
+        if phase == "decode" or "decode" in tname:
+            decode_tier_cfg = t
+        ax = t.get("agentx") if isinstance(t.get("agentx"), dict) else None
+        st = status_tiers.get(tname, {})
+        tiers_summary.append({
+            "name": tname,
+            "phase": phase,
+            "metric": t.get("metric") or st.get("metric") or ("e2e_latency_s" if is_diffusion else "decode_tps"),
+            "engine_kind": tkind,
+            "share_engine": t.get("share_engine"),
+            "gpus": list(t.get("gpus") or ()),
+            "port": t.get("port"),
+            "max_requests": t.get("max_requests"),
+            "repeats": t.get("repeats"),
+            "screen_repeats": t.get("screen_repeats"),
+            "screen_min_speedup": t.get("screen_min_speedup"),
+            "trace_kernels": bool(t.get("trace_kernels", False)),
+            "timeout_s": t.get("timeout_s"),
+            "has_agentx": ax is not None,
+            "agentx_concurrency": ax.get("concurrency") if ax else None,
+            "agentx_duration_s": ax.get("benchmark_duration_s") if ax else None,
+            "engine_overrides": t.get("engine_overrides") if isinstance(t.get("engine_overrides"), dict) else {},
+            "ready": st.get("ready"),
+            "mode": st.get("mode"),
+            "baseline_decode_tps": st.get("baseline_decode_tps"),
+            "queue_depth": st.get("queue_depth"),
+            "boot_id": st.get("boot_id"),
+            "crashes": st.get("crashes"),
+        })
+
+    # If config had no tiers, derive from status or jobs.
+    if not tiers_summary:
+        seen_tiers = list(status_tiers.keys())
+        for j in jobs:
+            tn = str(j.get("tier") or "fast")
+            if tn not in seen_tiers:
+                seen_tiers.append(tn)
+        for tn in seen_tiers:
+            st = status_tiers.get(tn, {})
+            tiers_summary.append({
+                "name": tn,
+                "phase": st.get("phase") or ("prefill" if "prefill" in tn else ("decode" if "decode" in tn else "both")),
+                "metric": st.get("metric") or ("e2e_latency_s" if is_diffusion else "decode_tps"),
+                "engine_kind": engine_kind or "sglang_server",
+                "share_engine": None,
+                "gpus": [],
+                "port": None,
+                "max_requests": None,
+                "repeats": None,
+                "screen_repeats": None,
+                "screen_min_speedup": None,
+                "trace_kernels": None,
+                "timeout_s": None,
+                "has_agentx": tn == "slow",
+                "agentx_concurrency": None,
+                "agentx_duration_s": None,
+                "engine_overrides": {},
+                "ready": st.get("ready"),
+                "mode": st.get("mode"),
+                "baseline_decode_tps": st.get("baseline_decode_tps"),
+                "queue_depth": st.get("queue_depth"),
+                "boot_id": st.get("boot_id"),
+                "crashes": st.get("crashes"),
+            })
+
+    # Detect PD Disaggregation details from config `pd`, jobs `extra.pd_topology`, or name pattern (`4P1D`, `3P2D`).
+    job_pd_topo: dict[str, Any] | None = None
+    for j in jobs:
+        ex = j.get("extra") if isinstance(j.get("extra"), dict) else {}
+        if isinstance(ex.get("pd_topology"), dict):
+            job_pd_topo = ex["pd_topology"]
+            break
+
+    m_pd_name = PD_LABEL_RE.search(f"{run_name} {cfg.get('name', '')}")
+    is_pd_disagg = bool(
+        pd_block
+        or job_pd_topo
+        or any(t["engine_kind"] == "sglang_pd_server" for t in tiers_summary)
+        or (prefill_tier_cfg is not None and decode_tier_cfg is not None)
+        or m_pd_name is not None
+    )
+
+    pd_details: dict[str, Any] | None = None
+    if is_pd_disagg:
+        tp_base = _safe_int(engine.get("tensor_parallel_size")) or 8
+        p_nodes = (
+            len(pd_block.get("prefill") or ())
+            if isinstance(pd_block, dict) and pd_block.get("prefill")
+            else (
+                int(m_pd_name.group(1))
+                if m_pd_name
+                else (_safe_int((job_pd_topo or {}).get("prefill_instances")) or 1)
+            )
+        )
+        d_nodes = (
+            len(pd_block.get("decode") or ())
+            if isinstance(pd_block, dict) and pd_block.get("decode")
+            else (
+                int(m_pd_name.group(2))
+                if m_pd_name
+                else (_safe_int((job_pd_topo or {}).get("decode_instances")) or 1)
+            )
+        )
+        p_ov = (prefill_tier_cfg or {}).get("engine_overrides") or {}
+        d_ov = (decode_tier_cfg or {}).get("engine_overrides") or {}
+        if isinstance(pd_block, dict):
+            if pd_block.get("prefill") and isinstance(pd_block["prefill"][0], dict):
+                p_ov = {**p_ov, **(pd_block["prefill"][0].get("engine_overrides") or {})}
+            if pd_block.get("decode") and isinstance(pd_block["decode"][0], dict):
+                d_ov = {**d_ov, **(pd_block["decode"][0].get("engine_overrides") or {})}
+
+        p_tp = _safe_int(p_ov.get("tp_size")) or tp_base
+        p_cp = _safe_int(p_ov.get("attn_cp_size")) or (p_tp if p_ov.get("enable_prefill_cp") else 1)
+        d_tp = _safe_int(d_ov.get("tp_size")) or tp_base
+        d_dp = _safe_int(d_ov.get("attn_dp_size")) or _safe_int(d_ov.get("dp_size")) or 1
+        d_ep = _safe_int(d_ov.get("ep_size")) or _safe_int(extra_args.get("ep_size")) or 1
+
+        # Compute total cluster GPUs across PD nodes.
+        p_gpus_per = (
+            _safe_int((pd_block.get("prefill") or [{}])[0].get("num_gpus"))
+            if isinstance(pd_block, dict) and pd_block.get("prefill")
+            else None
+        ) or p_tp
+        d_gpus_per = (
+            _safe_int((pd_block.get("decode") or [{}])[0].get("num_gpus"))
+            if isinstance(pd_block, dict) and pd_block.get("decode")
+            else None
+        ) or d_tp
+
+        transfer_backend = (
+            (pd_block or {}).get("transfer_backend")
+            or (job_pd_topo or {}).get("transfer_backend")
+            or "mooncake"
+        )
+        router_policy = (pd_block or {}).get("router_policy") or "round_robin"
+        eval_label = f"{p_nodes}P{d_nodes}D"
+        target_label = f"{int(m_pd_name.group(1))}P{int(m_pd_name.group(2))}D" if m_pd_name else eval_label
+        pd_details = {
+            "label": target_label if target_label != eval_label else eval_label,
+            "eval_label": eval_label,
+            "target_label": target_label,
+            "transfer_backend": transfer_backend,
+            "ib_device": (pd_block or {}).get("ib_device"),
+            "router_policy": router_policy,
+            "router_url": (pd_block or {}).get("router_url") or (job_pd_topo or {}).get("router_url"),
+            "prefill_nodes": p_nodes,
+            "decode_nodes": d_nodes,
+            "prefill_gpus_per_node": p_gpus_per,
+            "decode_gpus_per_node": d_gpus_per,
+            "prefill_total_gpus": p_nodes * p_gpus_per,
+            "decode_total_gpus": d_nodes * d_gpus_per,
+            "total_gpus": p_nodes * p_gpus_per + d_nodes * d_gpus_per,
+            "eval_pd_topology": job_pd_topo,
+            "prefill_tp": p_tp,
+            "prefill_cp": p_cp,
+            "decode_tp": d_tp,
+            "decode_dp": d_dp,
+            "decode_ep": d_ep,
+            "chunked_prefill_size": p_ov.get("chunked_prefill_size") or extra_args.get("chunked_prefill_size"),
+            "cuda_graph_max_bs": d_ov.get("cuda_graph_max_bs_decode") or d_ov.get("cuda_graph_max_bs") or extra_args.get("max_cudagraph_capture_size"),
+            "hicache_enabled": bool(p_ov.get("enable_hierarchical_cache") or p_ov.get("hicache_ratio") or p_ov.get("radix_eviction_policy")),
+            "kv_sharding": bool(p_ov.get("enable_kv_cache_sharding")),
+            "dp_lm_head": bool(d_ov.get("enable_dp_lm_head")),
+            "max_running_prefill": p_ov.get("max_running_requests"),
+            "max_running_decode": d_ov.get("max_running_requests"),
+        }
+
+    return {
+        "workload_kind": "diffusion" if is_diffusion else "llm",
+        "engine_kind": engine_kind or (tiers_summary[0]["engine_kind"] if tiers_summary else "unknown"),
+        "model": model_path,
+        "model_short": model_short,
+        "chip": _infer_chip_name(run_name, cfg, hw),
+        "tensor_parallel_size": _safe_int(engine.get("tensor_parallel_size")),
+        "max_model_len": _safe_int(engine.get("max_model_len")),
+        "quantization": quantization,
+        "kv_cache_dtype": kv_cache_dtype,
+        "attention_backend": attention_backend,
+        "moe_backend": moe_backend,
+        "speculative": spec_info,
+        "is_pd_disagg": is_pd_disagg,
+        "pd": pd_details,
+        "tiers": tiers_summary,
+        "correctness": cfg.get("correctness") if isinstance(cfg.get("correctness"), dict) else {},
+        "agents": cfg.get("agents") if isinstance(cfg.get("agents"), dict) else {},
+        "lower_is_better_metrics": sorted(LOWER_IS_BETTER_METRICS),
+    }
+
+
+def _job_metric_value(job: dict[str, Any], key: str) -> float | None:
+    if key in LLM_REGIME_LABELS:
+        bs = job.get("bucket_speedups")
+        if isinstance(bs, dict):
+            return _safe_float(bs.get(key))
+        return None
+    v = _safe_float(job.get(key))
+    if v is not None:
+        return v
+    ex = job.get("extra") if isinstance(job.get("extra"), dict) else {}
+    return _safe_float(ex.get(key))
+
+
+def compute_pareto_frontier_ids(done_jobs: list[dict[str, Any]]) -> list[str]:
+    """Return non-dominated job IDs across available throughput/latency objectives."""
+    if not done_jobs:
+        return []
+    vecs: dict[str, dict[str, float]] = {}
+    for j in done_jobs:
+        v: dict[str, float] = {}
+        for key, _asc in PARETO_OBJECTIVES:
+            val = _job_metric_value(j, key)
+            if val is not None:
+                v[key] = val
+        vecs[j["id"]] = v
+
+    frontier: list[str] = []
+    for cand in done_jobs:
+        cid = cand["id"]
+        vc = vecs[cid]
+        if not vc:
+            continue
+        dominated = False
+        for other in done_jobs:
+            oid = other["id"]
+            if oid == cid:
+                continue
+            vo = vecs[oid]
+            shared = [k for k in vc if k in vo]
+            if not shared:
+                continue
+            all_ge = True
+            strictly_better = False
+            for key, asc in PARETO_OBJECTIVES:
+                if key not in vc or key not in vo:
+                    continue
+                c_val, o_val = vc[key], vo[key]
+                if asc:
+                    if o_val > c_val + 1e-12:
+                        all_ge = False
+                        break
+                    if o_val < c_val - 1e-12:
+                        strictly_better = True
+                else:
+                    if o_val < c_val - 1e-12:
+                        all_ge = False
+                        break
+                    if o_val > c_val + 1e-12:
+                        strictly_better = True
+            if all_ge and strictly_better:
+                dominated = True
+                break
+        if not dominated:
+            frontier.append(cid)
+    return frontier
+
+
+def compute_archive_and_pareto(
+    jobs: list[dict[str, Any]],
+    tier: str | None = None,
+    k: int = 3,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build multi-island archive & Pareto frontier IDs directly from normalized job dicts."""
+    done = [
+        j for j in jobs
+        if j.get("status") == "done" and (tier is None or j.get("tier") == tier)
+    ]
+
+    def _top_by(pool: list[dict[str, Any]], metric_key: str) -> list[dict[str, Any]]:
+        scored: list[tuple[float, float, dict[str, Any]]] = []
+        for j in pool:
+            val = _job_metric_value(j, metric_key)
+            if val is not None:
+                ts = _safe_float(j.get("submitted_at")) or 0.0
+                scored.append((val, ts, j))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored[:k]]
+
+    overall = _top_by(done, "speedup")
+    island_leaders: dict[str, list[str]] = {}
+    by_id = {j["id"]: j for j in done}
+    if overall:
+        island_leaders.setdefault(overall[0]["id"], []).append("overall")
+
+    regimes: dict[str, dict[str, Any]] = {}
+    for rkey, rlabel in LLM_REGIME_LABELS.items():
+        top_r = _top_by(done, rkey)
+        if top_r:
+            island_leaders.setdefault(top_r[0]["id"], []).append(f"regime:{rkey}")
+        regimes[rkey] = {"label": rlabel, "top": top_r}
+
+    all_tags = sorted({t for j in done for t in (j.get("tags") or ()) if isinstance(t, str)})
+    submodules: dict[str, list[dict[str, Any]]] = {}
+    for tag in all_tags:
+        pool = [j for j in done if tag in (j.get("tags") or ())]
+        top_t = _top_by(pool, "speedup")
+        if top_t:
+            island_leaders.setdefault(top_t[0]["id"], []).append(f"submodule:{tag}")
+        submodules[tag] = top_t
+
+    stepping_stones: list[dict[str, Any]] = []
+    for jid, islands in island_leaders.items():
+        row = dict(by_id[jid])
+        row["islands"] = islands
+        stepping_stones.append(row)
+    stepping_stones.sort(
+        key=lambda r: (len(r["islands"]), _safe_float(r.get("speedup")) or 0.0),
+        reverse=True,
+    )
+
+    archive = {
+        "tier": tier or "all",
+        "total_done": len(done),
+        "overall": overall,
+        "regimes": regimes,
+        "submodules": submodules,
+        "stepping_stones": stepping_stones[:24],
+        "merge_suggestions": [],
+        "pd_pair_suggestions": [],
+    }
+    pareto_ids = compute_pareto_frontier_ids(done)
+    return archive, pareto_ids

@@ -18,6 +18,7 @@ import yaml
 from kiln.patches import inspect_candidate_source
 
 from .job_records import AgentSources, read_agent_jobs
+from .lineage_recovery import read_recovered_parents, recovery_stamp, verified_source
 from .parser import (
     JID_HMS_RE,
     build_job_comparison,
@@ -44,6 +45,11 @@ SHALLOW_PHASE_RE = re.compile(r"""^KILN_PHASE\s*=\s*["']([^"']+)["']""", re.MULT
 MAX_FULL_AST_BYTES = 450_000
 DEFAULT_MAX_SOURCE_BYTES = 250_000
 DEFAULT_MAX_DIFF_LINES = 1_600
+_RECOVERY_FIELDS = ("lineage_recovered", "recovery_type", "parent_ids_known", "speedup_rounded", "status_at_capture")
+_DAG_FIELDS = (
+    "id", "agent", "tier", "status", "parent_ids", "speedup", "decode_tps", "is_ensemble", "certified",
+    "submitted_at", "started_at", "finished_at", *_RECOVERY_FIELDS,
+)
 
 
 def _sf(val: Any) -> float | None:
@@ -838,9 +844,10 @@ class OfflineRunsProvider(BaseDashboardProvider):
     def _load_run_bundle(self, run_dir: Path) -> dict[str, Any] | None:
         run_id = run_dir.name
         mtime = self._compute_run_mtime(run_dir)
+        stamp = recovery_stamp(run_dir)
         with self._lock:
             cached = self._cache.get(run_id)
-            if cached is not None and cached[0] == mtime:
+            if cached is not None and cached[0] == mtime and cached[1]["recovery_stamp"] == stamp:
                 return cached[1]
 
         snap_dirs = self._snapshot_dirs(run_dir)
@@ -1082,7 +1089,17 @@ class OfflineRunsProvider(BaseDashboardProvider):
 
         agent_profiles = extract_agent_profiles(cfg, norm_jobs)
 
+        # Keep the parent index out of all measured-job collections and aggregates.
+        run_tiers = sorted(set(tiers_present) | {t["name"] for t in topology["tiers"]})
+        recovered = read_recovered_parents(run_dir, norm_jobs, run_tiers) if stamp else {}
+        lineage_jobs = {
+            jid: {**normalize_job(record), **{k: record[k] for k in _RECOVERY_FIELDS}}
+            for jid, record in recovered.items()
+        }
         bundle = {
+            "recovery_stamp": stamp,
+            "recovered_records": recovered,
+            "lineage_jobs": lineage_jobs,
             "tier_baselines": extract_tier_baselines(
                 status=status, jobs=norm_jobs, raw_jobs=raw_jobs,
                 baseline_result=_read_json_safe(run_dir / "baseline_result.json"),
@@ -1157,6 +1174,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "agent_profiles": b["agent_profiles"],
             "hardware": b["hardware"],
             "jobs": b["jobs"],
+            "lineage_jobs": [{k: j[k] for k in _DAG_FIELDS} for j in b["lineage_jobs"].values()],
             "archives": b["archives"],
             "pareto_ids": b["pareto_ids"],
             "micro": b["micro"],
@@ -1204,6 +1222,8 @@ class OfflineRunsProvider(BaseDashboardProvider):
             raw_jobs = dict(bundle["raw_jobs"])
             jobs = dict(bundle["jobs_by_id"])
             for jid, record in read_agent_jobs(directory).items():
+                if jid in bundle["lineage_jobs"] and bundle["lineage_jobs"][jid]["status"] != "done":
+                    continue
                 original = jobs.get(jid)
                 if original:
                     if any(original[key] != record[key] for key in ("status", "tier", "agent")):
@@ -1216,19 +1236,26 @@ class OfflineRunsProvider(BaseDashboardProvider):
             }
         return {**bundle, **bundle["detail_records"]}
 
-    def _with_agent_sources(self, b: dict, job_id: str, base_id: str | None = None) -> dict:
-        jobs, records = b["jobs_by_id"], b["raw_jobs"]
+    def _with_lineage(self, b: dict, directory: Path, job_id: str, base_id: str | None = None) -> dict:
+        jobs = {**b["jobs_by_id"], **b["lineage_jobs"]}
+        records = {**b["raw_jobs"], **b["recovered_records"]}
         sources = dict(b["source_map"])
         matches = {}
         # Verify only the selected file and its possible diff bases, on demand.
         for jid in dict.fromkeys((job_id, base_id, *jobs.get(job_id, {}).get("parent_ids", []))):
             if jid not in records or jid in sources:
                 continue
-            path = b["agent_sources"].find(jid, records[jid].get("source_sha256"))
+            if jid in b["recovered_records"]:
+                path = verified_source(directory, records[jid])
+            else:
+                path = b["agent_sources"].find(jid, records[jid].get("source_sha256"))
             if path is not None:
                 sources[jid] = path
                 matches[jid] = "sha256" if records[jid].get("source_sha256") else "job_id"
-        return {**b, "source_map": sources, "source_matches": matches}
+        return {
+            **b, "jobs_by_id": jobs, "source_map": sources,
+            "raw_jobs": records, "source_matches": matches,
+        }
 
     def get_job_detail(self, run_id: str, job_id: str) -> dict[str, Any] | None:
         d = self.runs_dir / run_id
@@ -1237,11 +1264,19 @@ class OfflineRunsProvider(BaseDashboardProvider):
         b = self._load_run_bundle(d)
         if b is None:
             return None
-        b = self._with_agent_sources(self._detail_bundle(b, d), job_id)
+        measured = self._detail_bundle(b, d)
+        b = self._with_lineage(measured, d, job_id)
         if job_id not in b["jobs_by_id"]:
             return None
         norm = b["jobs_by_id"][job_id]
         raw = b["raw_jobs"][job_id]
+        if norm.get("lineage_recovered"):
+            norm = {
+                **norm,
+                "has_source": job_id in b["source_map"],
+                "recovery_evidence": raw["recovery_evidence"],
+                "invalidation_evidence": raw["invalidation_evidence"],
+            }
         kr = raw.get("kernel_report")
         parsed_kr = parse_kernel_report(kr)
         lineage = compute_lineage(b["jobs_by_id"], job_id)
@@ -1287,7 +1322,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "has_source": src_path is not None,
             "source_bytes": source_bytes,
             "diff_bases": diff_bases,
-        }, b)
+        }, b if norm.get("lineage_recovered") else measured)
 
     def get_job_diff(
         self, run_id: str, job_id: str, *, base_id: str | None = None, full: bool = False
@@ -1298,7 +1333,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
         b = self._load_run_bundle(d)
         if b is None:
             return None
-        b = self._with_agent_sources(self._detail_bundle(b, d), job_id, base_id)
+        b = self._with_lineage(self._detail_bundle(b, d), d, job_id, base_id)
         if job_id not in b["jobs_by_id"]:
             return None
         norm = b["jobs_by_id"][job_id]

@@ -13,19 +13,13 @@ import {
   renderRegimeBucketsChart,
   renderSwimlanesChart,
 } from "./charts.js";
+import { createArchiveMatrix } from "./archive.js";
 import { renderLineageDag } from "./dag.js";
 import { renderHardwareProfile, renderTopologyDiagram } from "./topology.js";
 
 const API_BASE = "../api/dashboard";
 const TOKEN_KEY = "kiln_dashboard_token";
 const THEME_KEY = "kiln_dashboard_theme";
-
-const PRIORITY_TAGS = [
-  "moe", "mla", "kda", "humming", "fp8", "mxfp4", "pdl", "splitkv",
-  "nextn", "dspark", "all_gather", "reduce_scatter", "all_to_all", "nvls",
-  "attention", "lm_head", "verify", "decode", "prefill", "cuda", "triton",
-  "autotune", "swapab", "fused", "overlap", "comm", "multistream",
-];
 
 const state = {
   runs: [],
@@ -63,9 +57,6 @@ const state = {
   boardSearch: "",
   // Archive & Leaderboard tab
   archiveTier: "fast",
-  archiveTagSearch: "",
-  hmScaleMode: "col", // "col" | "global"
-  hmShowAllTags: false,
   lbTier: "all",
   lbStatus: "done",
   lbAgent: "",
@@ -223,7 +214,6 @@ async function selectRun(runId, { forceReload = false, preserveFilters = false }
     state.dagExpandedNodes.clear();
     state.dagTransform = null;
     state.dagRunId = null;
-    state.hmShowAllTags = false;
   }
   updateHash();
   renderSidebar();
@@ -240,13 +230,14 @@ async function selectRun(runId, { forceReload = false, preserveFilters = false }
   // Sync tier selectors & metric defaults
   populateTierSelect($("curveTierSelect"), tiers, true);
   populateTierSelect($("lbTierFilter"), tiers, true);
-  populateTierSelect($("archiveTierSelect"), tiers, false);
+  const archiveTiers = [...new Set([...tiers, ...Object.keys(bundle.archives || {}).filter(t => t !== "all")])];
+  populateTierSelect($("archiveTierSelect"), archiveTiers, false);
 
   state.curveTier = preserveFilters && (prevCurveTier === "all" || tiers.includes(prevCurveTier)) ? prevCurveTier : "all";
   state.lbTier = preserveFilters && (prevLbTier === "all" || tiers.includes(prevLbTier)) ? prevLbTier : "all";
-  state.archiveTier = preserveFilters && tiers.includes(prevArchTier)
+  state.archiveTier = preserveFilters && archiveTiers.includes(prevArchTier)
     ? prevArchTier
-    : (tiers.includes("fast") ? "fast" : (tiers[0] || "all"));
+    : (bundle.archives?.fast ? "fast" : archiveTiers.find(t => bundle.archives?.[t]) || archiveTiers[0] || "all");
   $("curveTierSelect").value = state.curveTier;
   $("lbTierFilter").value = state.lbTier;
   $("archiveTierSelect").value = state.archiveTier;
@@ -847,193 +838,17 @@ function renderBoardPanel(runId) {
 }
 
 // ------------------------------------------------------------ Tab 3: Archive Heatmap & Leaderboard
-function heatColorDiverging(speedup, colMin, colMax, globalMax, mode = "col") {
-  if (!speedup || speedup <= 0) return "transparent";
-  if (speedup < 0.998) {
-    const loss = Math.min(1, (1.0 - speedup) / 0.12);
-    return `rgba(244, 63, 94, ${(0.14 + loss * 0.34).toFixed(2)})`;
-  }
-  if (Math.abs(speedup - 1.0) <= 0.002) {
-    return "rgba(148, 163, 184, 0.14)";
-  }
-  const hi = mode === "col" ? Math.max(1.04, colMax || 1.08) : Math.max(1.08, globalMax || 1.2);
-  const lo = mode === "col" ? Math.min(hi - 0.01, Math.max(1.0, colMin || 1.0)) : 1.0;
-  const ratio = Math.min(1, Math.max(0, (speedup - lo) / Math.max(0.01, hi - lo)));
-  // Perceptual emerald -> teal -> cyan ramp (column champion gets crisp gold outline via .col-leader)
-  if (ratio > 0.78) return `rgba(6, 182, 212, ${(0.24 + ratio * 0.28).toFixed(2)})`;
-  return `rgba(16, 185, 129, ${(0.12 + ratio * 0.36).toFixed(2)})`;
-}
+const archiveMatrix = createArchiveMatrix($("archiveHeatmapHost"), openJobDrawer);
 
 function renderArchiveTab(bundle) {
-  const archives = bundle.archives || {};
-  const tier = state.archiveTier;
-  const arch = archives[tier] || Object.values(archives)[0] || null;
   const runId = bundle.summary.id;
-
-  // Regime Champion Cards
-  const cardsHost = $("regimeChampionsRow");
-  const hmHost = $("archiveHeatmapHost");
+  const arch = bundle.archives?.[state.archiveTier];
   const sugHost = $("archiveSuggestionsHost");
+  archiveMatrix.render(arch, runId, state.archiveTier);
 
   if (!arch) {
-    cardsHost.innerHTML = "";
-    hmHost.innerHTML = `<div class="empty-state-sm">该 Tier 暂无归档数据。</div>`;
     sugHost.innerHTML = "";
   } else {
-    const regimes = arch.regimes || {};
-    const overallTop = (arch.overall || [])[0];
-    const cards = [
-      { key: "overall", title: "Overall Champion", sub: `Total Done: ${arch.total_done || 0}`, job: overallTop, score: overallTop?.speedup },
-      ...Object.entries(regimes).map(([rk, rv]) => {
-        const top = (rv.top || [])[0];
-        const bs = top?.bucket_speedups?.[rk];
-        return { key: rk, title: `${rk}`, sub: rv.label || rk, job: bs != null ? top : null, score: bs ?? null };
-      }),
-    ];
-
-    cardsHost.innerHTML = cards.map((c) => `
-      <div class="island-card" ${c.job ? `data-open-job="${escHtml(c.job.id)}"` : ""}>
-        <div class="island-label">${escHtml(c.title)} · <span class="mono">${escHtml(c.sub)}</span></div>
-        <div class="island-val mono">${c.score != null ? `${Number(c.score).toFixed(3)}×` : "—"}</div>
-        <div class="island-meta mono">${c.job ? `${escHtml(c.job.id)} · ${escHtml(c.job.agent)}` : "未采集该分桶"}</div>
-      </div>
-    `).join("");
-
-    // Submodule × Regime Heatmap Matrix (reads full-pool `tag_regime_matrix`, never truncated to top-3)
-    const subs = arch.submodules || {};
-    const matrix = arch.tag_regime_matrix || null;
-    const regimeKeys = Object.keys(regimes);
-    const qTag = state.archiveTagSearch.trim().toLowerCase();
-    const tagSourceKeys = matrix ? Object.keys(matrix) : Object.keys(subs);
-    const allTagKeys = tagSourceKeys.filter((t) => !qTag || t.toLowerCase().includes(qTag));
-
-    // Sort priority canonical LLM/PD tags first, then by best speedup
-    allTagKeys.sort((a, b) => {
-      const pa = PRIORITY_TAGS.indexOf(a);
-      const pb = PRIORITY_TAGS.indexOf(b);
-      if (pa !== -1 && pb !== -1) return pa - pb;
-      if (pa !== -1) return -1;
-      if (pb !== -1) return 1;
-      const sa = matrix ? (matrix[a]?.overall?.speedup || 0) : (subs[a]?.[0]?.speedup || 0);
-      const sb = matrix ? (matrix[b]?.overall?.speedup || 0) : (subs[b]?.[0]?.speedup || 0);
-      return sb - sa;
-    });
-    const defaultCap = 22;
-    const shownTags = state.hmShowAllTags ? allTagKeys : allTagKeys.slice(0, defaultCap);
-
-    if (shownTags.length) {
-      const colKeys = ["__overall__", ...regimeKeys];
-      const colTitles = ["Overall", ...regimeKeys.map((rk) => `${rk} (${regimes[rk].label || ""})`)];
-
-      // Pre-extract structured cell data for column-wise & global normalization
-      const rowData = shownTags.map((tag) => {
-        const rowMeta = matrix?.[tag] || null;
-        const pool = subs[tag] || [];
-        const bestOverall = rowMeta ? rowMeta.overall : pool[0];
-        const elig = rowMeta?.eligible_jobs ?? pool.length;
-        const cells = {
-          __overall__: bestOverall?.speedup != null
-            ? { id: bestOverall.id, val: Number(bestOverall.speedup), agent: bestOverall.agent || "", measured: elig }
-            : null,
-        };
-        regimeKeys.forEach((rk) => {
-          let cell = null;
-          if (rowMeta && rowMeta.regimes && rk in rowMeta.regimes) {
-            const entry = rowMeta.regimes[rk];
-            if (entry && entry.speedup != null) {
-              cell = { id: entry.id, val: Number(entry.speedup), agent: entry.agent || "", measured: entry.measured_jobs || 1 };
-            }
-          } else {
-            let bestV = null;
-            let bestId = null;
-            let bestAgent = "";
-            let measured = 0;
-            for (const j of pool) {
-              const bv = j.bucket_speedups?.[rk];
-              if (bv != null) {
-                measured++;
-                if (bestV === null || bv > bestV) {
-                  bestV = Number(bv);
-                  bestId = j.id;
-                  bestAgent = j.agent || "";
-                }
-              }
-            }
-            if (bestId && bestV != null) cell = { id: bestId, val: bestV, agent: bestAgent, measured };
-          }
-          cells[rk] = cell;
-        });
-        return { tag, elig, cells };
-      });
-
-      const colStats = {};
-      let globalMax = 1.08;
-      colKeys.forEach((ck) => {
-        const vals = rowData.map((r) => r.cells[ck]?.val).filter((v) => v != null && Number.isFinite(v));
-        const posVals = vals.filter((v) => v >= 1.0);
-        const cMin = posVals.length ? Math.min(...posVals) : 1.0;
-        const cMax = vals.length ? Math.max(...vals) : 1.08;
-        colStats[ck] = { min: cMin, max: cMax };
-        if (cMax > globalMax) globalMax = cMax;
-      });
-
-      const scaleMode = state.hmScaleMode;
-      const expandBtnHtml = allTagKeys.length > defaultCap
-        ? `<div class="hm-expand-row"><button class="btn-ghost" id="hmExpandTagsBtn">${state.hmShowAllTags ? `收起（仅显示前 ${defaultCap} 个 Tag）` : `展开全部 ${allTagKeys.length} 个 Tag`}</button></div>`
-        : "";
-
-      hmHost.innerHTML = `
-        <div class="hm-legend-bar">
-          <div class="hm-legend-scale">
-            <span class="mono">&lt;1.0× 退化</span>
-            <span class="hm-legend-grad"></span>
-            <span class="mono">高提速</span>
-            <span style="margin-left:6px;color:var(--accent-amber-text, var(--accent-amber));font-weight:600">★ 列冠军</span>
-          </div>
-          <span class="mono" style="color:var(--text-muted)">${scaleMode === "col" ? "色阶：按各列 [min, max] 独立归一化" : `色阶：全局统一 [1.00×, ${globalMax.toFixed(2)}×]`} · 悬停高亮同 Job ID 单元格</span>
-        </div>
-        <table class="heatmap-table">
-          <thead>
-            <tr><th>Submodule / Tag (${shownTags.length}/${allTagKeys.length})</th>${colTitles.map((c) => `<th>${escHtml(c)}</th>`).join("")}</tr>
-          </thead>
-          <tbody>
-            ${rowData.map((r) => {
-              const tds = colKeys.map((ck) => {
-                const cell = r.cells[ck];
-                if (!cell) return `<td class="hm-cell empty">—</td>`;
-                const st = colStats[ck];
-                const isLeader = st.max > 1.0 && cell.val >= st.max - 1e-4;
-                const bg = heatColorDiverging(cell.val, st.min, st.max, globalMax, scaleMode);
-                const colLbl = ck === "__overall__" ? "Overall" : ck;
-                return `<td class="hm-cell ${isLeader ? "col-leader" : ""}" data-open-job="${escHtml(cell.id)}" data-job-id="${escHtml(cell.id)}" style="background:${bg}" title="包含 ${escHtml(r.tag)} 的最高加速候选：${escHtml(cell.id)} (${escHtml(cell.agent)}) · ${colLbl}=${cell.val.toFixed(3)}× (${cell.measured} measured)">${cell.val.toFixed(3)}×${isLeader ? " ★" : ""}</td>`;
-              });
-              return `<tr><td class="hm-tag-cell">${escHtml(r.tag)} <span style="color:var(--text-muted);font-weight:400;font-size:10px">(${r.elig})</span></td>${tds.join("")}</tr>`;
-            }).join("")}
-          </tbody>
-        </table>
-        ${expandBtnHtml}
-      `;
-
-      // Highlight all cells won by the exact same Job ID on hover
-      const hmCells = [...hmHost.querySelectorAll(".hm-cell[data-job-id]")];
-      hmCells.forEach((cellEl) => {
-        const jid = cellEl.getAttribute("data-job-id");
-        cellEl.addEventListener("mouseenter", () => {
-          hmCells.forEach((other) => other.classList.toggle("same-winner", other.getAttribute("data-job-id") === jid));
-        });
-        cellEl.addEventListener("mouseleave", () => {
-          hmCells.forEach((other) => other.classList.remove("same-winner"));
-        });
-      });
-
-      hmHost.querySelector("#hmExpandTagsBtn")?.addEventListener("click", () => {
-        state.hmShowAllTags = !state.hmShowAllTags;
-        renderArchiveTab(bundle);
-      });
-    } else {
-      hmHost.innerHTML = `<div class="empty-state-sm">未找到匹配的 Submodule Tag。</div>`;
-    }
-
     // Merge & PD Pair suggestions + Stepping Stones
     const mergeSugs = arch.merge_suggestions || [];
     const pdSugs = arch.pd_pair_suggestions || [];
@@ -1082,13 +897,10 @@ function renderArchiveTab(bundle) {
     }
     sugHost.innerHTML = sugCards.join("");
 
-    [cardsHost, hmHost, sugHost].forEach((container) => {
-      container.querySelectorAll("[data-open-job]").forEach((el) => {
-        el.addEventListener("click", () => openJobDrawer(runId, el.getAttribute("data-open-job")));
-      });
+    sugHost.querySelectorAll("[data-open-job]").forEach(el => {
+      el.addEventListener("click", () => openJobDrawer(runId, el.dataset.openJob));
     });
   }
-
   renderLeaderboardTable(bundle);
 }
 
@@ -2106,15 +1918,6 @@ function bindEvents() {
 
   // Archive & Leaderboard controls
   $("archiveTierSelect").addEventListener("change", (ev) => { state.archiveTier = ev.target.value; renderActiveTab(); });
-  $("hmScaleToggle").querySelectorAll(".seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      $("hmScaleToggle").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.hmScaleMode = btn.getAttribute("data-scale");
-      renderActiveTab();
-    });
-  });
-  $("archiveTagSearch").addEventListener("input", (ev) => { state.archiveTagSearch = ev.target.value; renderActiveTab(); });
   $("lbTierFilter").addEventListener("change", (ev) => { state.lbTier = ev.target.value; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });
   $("lbStatusFilter").addEventListener("change", (ev) => { state.lbStatus = ev.target.value; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });
   $("lbAgentFilter").addEventListener("change", (ev) => { state.lbAgent = ev.target.value; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });

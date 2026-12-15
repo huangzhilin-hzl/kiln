@@ -304,23 +304,38 @@
 
         <!-- TAB 3: ARCHIVE & LEADERBOARD -->
         <section class="tab-panel" id="panel-archive">
-          <div class="panel-card">
-            <div class="card-header wrap">
-              <div>
-                <h2 class="card-title">MAP-Elites 多岛归档 · Regimes × Submodules 热力矩阵</h2>
-                <span class="card-subtitle">包含该 Tag 的候选在各分桶下的最高加速比（非单模块独立贡献）· 悬停联动同一候选 · 点击下钻</span>
-              </div>
+          <div class="panel-card archive-card">
+            <div class="card-header wrap archive-header">
+              <h2 class="card-title" id="archiveTitle" title="MAP-Elites · 每格取带有该标签的候选在对应分桶中的最高加速比">
+                <svg class="archive-mark" viewBox="0 0 18 18" width="18" height="18" fill="currentColor" aria-hidden="true">
+                  <path opacity=".3" d="M0 0h5v5H0zM0 6.5h5v5H0zM6.5 0h5v5h-5z"/>
+                  <path opacity=".65" d="M13 0h5v5h-5zM6.5 6.5h5v5h-5zM0 13h5v5H0z"/>
+                  <path d="M13 6.5h5v5h-5zM6.5 13h5v5h-5zM13 13h5v5h-5z"/>
+                </svg>
+                子模块加速比矩阵
+                <span id="archiveSummary"></span>
+              </h2>
               <div class="chart-toolbar">
-                <select id="archiveTierSelect" class="ctrl-select sm"></select>
-                <div class="seg-control" id="hmScaleToggle" title="切换色阶归一化模式">
-                  <button class="seg-btn active" data-scale="col">按列归一化</button>
-                  <button class="seg-btn" data-scale="global">全局色阶</button>
+                <select id="archiveTierSelect" class="ctrl-select" aria-label="归档 Tier"></select>
+                <div class="seg-control" id="hmScaleToggle" role="group" aria-label="加速比色阶">
+                  <button class="seg-btn active" data-scale="col" aria-pressed="true" title="按各列相对 1× 的最大变化幅度缩放数据条">按列缩放</button>
+                  <button class="seg-btn" data-scale="global" aria-pressed="false" title="所有列使用相同的比例尺，可横向比较">统一比例</button>
                 </div>
-                <input type="text" id="archiveTagSearch" class="ctrl-input sm" placeholder="过滤 Submodule Tag (如 moe, mla, kda)..." />
+                <label class="search-box">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <circle cx="10.5" cy="10.5" r="7"></circle><path d="m16 16 5 5"></path>
+                  </svg>
+                  <input type="search" id="archiveTagSearch" placeholder="搜索子模块标签" aria-label="搜索子模块标签" autocomplete="off" />
+                </label>
               </div>
             </div>
-            <div class="regime-champions-row" id="regimeChampionsRow"></div>
-            <div class="heatmap-wrap" id="archiveHeatmapHost"></div>
+            <div class="heatmap-wrap" id="archiveHeatmapHost" role="region" aria-labelledby="archiveTitle"></div>
+            <div class="hm-footer">
+              <span id="hmStatus" role="status"></span>
+              <div class="hm-legend" aria-label="加速比色阶">
+                减速 <span class="hm-ramp loss"></span> 1.00× <span class="hm-ramp gain"></span> 提速
+              </div>
+            </div>
             <div class="suggestions-grid" id="archiveSuggestionsHost"></div>
           </div>
 

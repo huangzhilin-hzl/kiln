@@ -1336,16 +1336,33 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
 
 .suggestions-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(min(365px, 100%), 1fr));
+  align-items: start;
+  gap: 16px 24px;
 }
-
-.suggestion-card {
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
+.suggestion-card h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
 }
+.suggestion-card h3 span { margin-left: 4px; color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.suggestion-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 5px 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+.suggestion-row > span { white-space: nowrap; }
+.suggestion-tags { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.suggestion-row strong { color: var(--text-primary); }
+.suggestion-card .job-chip { background: none; border: 0; padding: 1px 0; color: var(--hm-gain); }
+.suggestion-card .job-chip:hover { text-decoration: underline; transform: none; }
 
 /* Tables */
 .table-scroll { overflow-x: auto; max-height: 520px; overflow-y: auto; }

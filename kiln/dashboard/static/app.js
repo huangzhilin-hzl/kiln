@@ -846,61 +846,28 @@ function renderArchiveTab(bundle) {
   const sugHost = $("archiveSuggestionsHost");
   archiveMatrix.render(arch, runId, state.archiveTier);
 
-  if (!arch) {
-    sugHost.innerHTML = "";
-  } else {
-    // Merge & PD Pair suggestions + Stepping Stones
-    const mergeSugs = arch.merge_suggestions || [];
-    const pdSugs = arch.pd_pair_suggestions || [];
-    const stones = (arch.stepping_stones || []).slice(0, 6);
-    const sugCards = [];
+  const jobLink = id => `<button class="job-chip" data-open-job="${escHtml(id)}">${escHtml(id)}</button>`;
+  const panel = (name, rows, renderRow) => !rows?.length ? "" : `
+    <section class="suggestion-card">
+      <h3>${name} <span>${rows.length}</span></h3>
+      ${rows.map(row => `<div class="suggestion-row">${renderRow(row)}</div>`).join("")}
+    </section>`;
 
-    if (mergeSugs.length) {
-      sugCards.push(`
-        <div class="suggestion-card">
-          <div style="font-weight:700;font-size:12px;margin-bottom:6px;color:var(--accent-amber)">🧩 正交合并建议 (Orthogonal Merge Suggestions)</div>
-          ${mergeSugs.map((m) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--border);font-size:11.5px;">
-              <div>${(m.job_ids || []).map((id) => `<button class="job-chip" data-open-job="${escHtml(id)}">${escHtml(id)}</button>`).join(" + ")}</div>
-              <span class="mono" style="color:var(--accent-emerald);font-weight:700">est ${Number(m.est_combined_speedup || 1).toFixed(3)}×</span>
-            </div>
-          `).join("")}
-        </div>
-      `);
-    }
-    if (pdSugs.length) {
-      sugCards.push(`
-        <div class="suggestion-card">
-          <div style="font-weight:700;font-size:12px;margin-bottom:6px;color:var(--accent-cyan)">⚡ PD 异构配对建议 (Prefill + Decode Pairs)</div>
-          ${pdSugs.map((p) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid var(--border);font-size:11.5px;">
-              <span>P: <button class="job-chip" data-open-job="${escHtml(p.prefill_job_id)}">${escHtml(p.prefill_job_id)}</button> (${p.prefill_speedup}×)</span>
-              <span>D: <button class="job-chip" data-open-job="${escHtml(p.decode_job_id)}">${escHtml(p.decode_job_id)}</button> (${p.decode_speedup}×)</span>
-            </div>
-          `).join("")}
-        </div>
-      `);
-    }
-    if (stones.length) {
-      sugCards.push(`
-        <div class="suggestion-card">
-          <div style="font-weight:700;font-size:12px;margin-bottom:6px;color:var(--accent-emerald)">🪨 核心跳板候选 (Stepping Stones)</div>
-          ${stones.map((st) => `
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);font-size:11.5px;">
-              <button class="job-chip" data-open-job="${escHtml(st.id)}">${escHtml(st.id)}</button>
-              <span style="color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${escHtml((st.islands || []).slice(0, 3).join(", "))}</span>
-              <strong class="mono" style="color:var(--accent-amber)">${st.speedup != null ? `${Number(st.speedup).toFixed(3)}×` : "—"}</strong>
-            </div>
-          `).join("")}
-        </div>
-      `);
-    }
-    sugHost.innerHTML = sugCards.join("");
-
-    sugHost.querySelectorAll("[data-open-job]").forEach(el => {
-      el.addEventListener("click", () => openJobDrawer(runId, el.dataset.openJob));
-    });
-  }
+  sugHost.innerHTML = [
+    panel("正交合并建议", arch?.merge_suggestions, m => `
+      <div>${(m.job_ids || []).map(jobLink).join(" + ")}</div>
+      <span>预估 <strong class="mono">${fmtMetric("speedup", m.est_combined_speedup)}</strong></span>`),
+    panel("Prefill 与 Decode 配对建议", arch?.pd_pair_suggestions, p => `
+      <span>P ${jobLink(p.prefill_job_id)} ${fmtMetric("speedup", p.prefill_speedup)}</span>
+      <span>D ${jobLink(p.decode_job_id)} ${fmtMetric("speedup", p.decode_speedup)}</span>`),
+    panel("核心跳板候选", arch?.stepping_stones?.slice(0, 6), st => `
+      ${jobLink(st.id)}
+      <span class="suggestion-tags">${escHtml((st.islands || []).slice(0, 3).join(", "))}</span>
+      <strong class="mono">${fmtMetric("speedup", st.speedup)}</strong>`),
+  ].join("");
+  sugHost.querySelectorAll("[data-open-job]").forEach(el => {
+    el.addEventListener("click", () => openJobDrawer(runId, el.dataset.openJob));
+  });
   renderLeaderboardTable(bundle);
 }
 

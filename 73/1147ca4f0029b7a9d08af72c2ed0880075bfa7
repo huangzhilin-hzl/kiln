@@ -1,0 +1,43 @@
+tests/test_dashboard_evidence.py
+  s_d109560fe53d6f::t_d54be1c4e12213 1-82
+kiln/dashboard/parser.py
+  s_d109560fe53d6f::t_a2c65ac1e3cf69 1653-1658,1676-1708,1710-1711,1713-1719,1724-1730,1732-1759,1762-1781
+  s_d109560fe53d6f::t_e163e75ba6f21d 1614,1787-1788,1798-1799,1864,1873,2126
+  s_d109560fe53d6f::t_b9131dc927a701 1829-1830
+  s_d109560fe53d6f::t_d4f3548aeef4df 1648,1667
+  s_d109560fe53d6f::t_1c40b71942dd7b 1649-1652,1673,1709,1731,1760-1761
+  s_d109560fe53d6f::t_1122a41c97aaae 1659-1666,1668-1672,1674-1675,1712,1720-1723,1862
+  s_d109560fe53d6f::t_ee40ea846515fb 1783
+kiln/dashboard/static/overview.js
+  s_317d7487182989::t_0c433790e6283a 232
+  s_d109560fe53d6f::t_268751a1ede101 90,92,94,130
+  s_d109560fe53d6f::t_53815ee27c74ad 91,95,98-114,120,127,129,136,274-278
+  s_d109560fe53d6f::t_2b64203c947975 83-89,93,96-97,115-119,121-126,128,131-135,137-147,218,220,226,231,249,251,253
+  s_d109560fe53d6f::t_db8c514d753511 252,279-280
+kiln/dashboard/loader.py
+  s_d109560fe53d6f::t_880fefbebf4bfe 380
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "731147ca4f0029b7a9d08af72c2ed0880075bfa7",
+  "prompts": {},
+  "sessions": {
+    "s_317d7487182989": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27873-8a35-7302-a375-14a007a57a6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    },
+    "s_d109560fe53d6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2786a-63ab-7781-825b-c4416b297b60",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

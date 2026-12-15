@@ -32,7 +32,8 @@ real traffic) without changing outputs.
   `kiln micro forward.py --snapshot <tag>` runs in an isolated GPU subprocess against captured
   cold-boot layer snapshots (`kiln micro-snapshots`), checks `ptxas` register spills, optional `--ncu`
   HBM/bank-conflict counters, and padded-row `NaN` safety before entering the `fast` queue.
-- `kiln submit forward.py --tier fast --note "what you changed" --wait`
+- `kiln submit forward.py --tier fast --note "Why: bottleneck hypothesis | Evidence: observation and source | Plan: specific change being tested" --wait`
+  Cite a concrete pre-submit observation (e.g. job or micro ID with metric and units, or code location with an operation count). Label estimates and untested hypotheses explicitly.
   fast tier = quick non-DSPARK replay with two-stage screening and conditional kernel profiling
   (`--trace` to force a profiler trace, `--supersede` to cancel older queued jobs from you).
 - `kiln submit forward.py --tier mid --note "..." --wait`

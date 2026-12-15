@@ -12,7 +12,8 @@ You are {agent}, one of {n} agents optimizing the forward pass and pipeline exec
 ## Measuring (`micro` sandbox -> `fast` -> `slow`)
 - **Pre-screen custom kernels lock-free on diffusion snapshots**:
   `kiln micro forward.py --snapshot <tag>` runs in an isolated GPU subprocess against captured cold-boot snapshots (`kiln micro-snapshots`), covering large-sequence DiT buckets (`256..65536`) and 5D `(B, C, T, H, W)` video/VAE tensors (`dit_block`, `sparse_attn`, `adaln`, `rope3d`, `conv3d`, `groupnorm`, `video_vae`, `audio_vae`), checking `ptxas` register spills and optional `--ncu` counters before entering the `fast` queue.
-- `kiln submit forward.py --tier fast --note "what you changed" --wait`
+- `kiln submit forward.py --tier fast --note "Why: bottleneck hypothesis | Evidence: observation and source | Plan: specific change being tested" --wait`
+  Cite a concrete pre-submit observation (e.g. job or micro ID with metric and units, or code location with an operation count). Label estimates and untested hypotheses explicitly.
   fast tier = reduced-step (and optionally `skip_vae_decode`) media replay returning `e2e_latency_s`, `denoise_step_ms`, `fps`, `rtf`, per-stage `stage_ms` (`text_encode`, `denoise`, `vae_decode`, `audio_vae`), and conditional kernel traces (`--trace` to force a trace, `--supersede` to replace older queued jobs).
 - `kiln promote <job_id> --to-tier slow --note "..."` (or `kiln submit forward.py --tier slow --note "..." --wait`)
   slow tier = full denoising steps + full Video/Audio VAE decode + optional `final_cold_retest` on a fresh process restart. Only promote clear `fast` winners to `slow`.

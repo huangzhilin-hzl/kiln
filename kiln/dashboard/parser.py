@@ -205,6 +205,44 @@ def parse_kernel_report(report: str | None) -> dict[str, Any] | None:
         entry["ms"] = round(entry["ms"] + k["ms"], 3)
         entry["launches"] += k["launches"]
 
+    trace_diff_summary: dict[str, Any] | None = None
+    if trace_diff_header:
+        tds: dict[str, Any] = {}
+        m_tot = re.search(
+            r"total=([\d.]+)ms\s*\(delta\s*([+-]?[\d.]+)ms(?:\s*\(([\d.]+)x\))?\)",
+            trace_diff_header,
+        )
+        if m_tot:
+            after_ms = float(m_tot.group(1))
+            delta_ms = float(m_tot.group(2))
+            tds["total_after_ms"] = after_ms
+            tds["total_delta_ms"] = delta_ms
+            tds["total_before_ms"] = round(after_ms - delta_ms, 3)
+            if m_tot.group(3):
+                tds["total_ratio"] = float(m_tot.group(3))
+        m_ub = re.search(
+            r"union_busy=([\d.]+)ms\s*\(delta\s*([+-]?[\d.]+)ms\)",
+            trace_diff_header,
+        )
+        if m_ub:
+            after_ub = float(m_ub.group(1))
+            delta_ub = float(m_ub.group(2))
+            tds["union_busy_after_ms"] = after_ub
+            tds["union_busy_delta_ms"] = delta_ub
+            tds["union_busy_before_ms"] = round(after_ub - delta_ub, 3)
+        m_ln = re.search(r"launches=(\d+)\s*\(delta\s*([+-]?\d+)\)", trace_diff_header)
+        if m_ln:
+            after_ln = int(m_ln.group(1))
+            delta_ln = int(m_ln.group(2))
+            tds["launches_after"] = after_ln
+            tds["launches_delta"] = delta_ln
+            tds["launches_before"] = after_ln - delta_ln
+        m_bd = re.search(r"bubble_delta=([+-]?[\d.]+)%", trace_diff_header)
+        if m_bd:
+            tds["bubble_delta_pct"] = float(m_bd.group(1))
+        if tds:
+            trace_diff_summary = tds
+
     return {
         "trace_path": trace_path,
         "kernels": kernels,
@@ -212,7 +250,11 @@ def parse_kernel_report(report: str | None) -> dict[str, Any] | None:
         "streams_bubbles": streams_bubbles,
         "spec_stages": spec_stages,
         "trace_diff": (
-            {"header": trace_diff_header, "deltas": trace_diff_deltas}
+            {
+                "header": trace_diff_header,
+                "summary": trace_diff_summary,
+                "deltas": trace_diff_deltas,
+            }
             if (trace_diff_header or trace_diff_deltas)
             else None
         ),
@@ -980,3 +1022,463 @@ def extract_agent_profiles(
             }
 
     return profiles
+
+
+# ------------------------------------------------------------------ Baseline Extraction, Comparison & Proposal Parsing
+
+BASELINE_NOTE_RE = re.compile(
+    r"\b(?:baseline(?:\s+re-?measure)?|no-?op\s+control|stock\s+control|keepalive\s+baseline|unchanged.*control)\b",
+    re.IGNORECASE,
+)
+
+
+def _median_float(values: list[float]) -> float | None:
+    clean = sorted(v for v in values if v is not None and math.isfinite(v))
+    if not clean:
+        return None
+    mid = len(clean) // 2
+    if len(clean) % 2 == 1:
+        return clean[mid]
+    return 0.5 * (clean[mid - 1] + clean[mid])
+
+
+_LLM_COMPARISON_METRICS = {
+    "decode_tps": ("Decode TPS (平均)", "tok/s", True),
+    "steady_decode_tps": ("Steady Decode (稳态)", "tok/s", True),
+    "prefill_tps": ("Prefill TPS", "tok/s", True),
+    "active_decode_tps": ("Active Decode TPS", "tok/s", True),
+    "output_tput": ("Output Throughput", "tok/s", True),
+    "spec_accept_length": ("Spec Accept Len τ", "tok", True),
+    "t_step_wall_us": ("Step Wall Time", "μs", False),
+    "itl_p50_ms": ("ITL P50", "ms", False),
+    "itl_p90_ms": ("ITL P90", "ms", False),
+    "ttft_p50_ms": ("TTFT P50", "ms", False),
+    "ttft_s": ("TTFT", "s", False),
+    "interactivity_p90": ("Interactivity P90", "tok/s", True),
+}
+_DIFFUSION_COMPARISON_METRICS = {
+    "e2e_latency_s": ("E2E Latency", "s", False),
+    "denoise_step_ms": ("Denoise Step", "ms", False),
+    "throughput_rps": ("Throughput", "req/s", True),
+    "fps": ("Video FPS", "fps", True),
+    "rtf": ("Real-Time Factor", "×", False),
+    "ssim": ("Video SSIM", "", True),
+    "psnr_db": ("PSNR", "dB", True),
+    "latent_cosine": ("Latent Cosine", "", True),
+}
+
+
+def _positive_metric(value: Any) -> float | None:
+    number = _safe_float(value)
+    return number if number is not None and number > 0 else None
+
+
+def _metric_map(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _score_field(metric: str) -> str:
+    # TierWorker stores AgentX throughput in decode_tps and scores TTFT as 1/seconds.
+    return {"agentx_total_tput_per_gpu": "decode_tps", "ttft": "ttft_s"}.get(metric, metric)
+
+
+def _baseline_value(metric: str, score: Any) -> float | None:
+    value = _positive_metric(score)
+    return 1 / value if value and metric == "ttft" else value
+
+
+def extract_tier_baselines(
+    *,
+    status: dict[str, Any] | None,
+    jobs: list[dict[str, Any]],
+    raw_jobs: dict[str, dict[str, Any]],
+    baseline_result: dict[str, Any] | None = None,
+    baseline_summary: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect reference measurements without treating probe results as baselines."""
+    tiers: dict[str, dict[str, Any]] = {}
+
+    def _slot(name: str) -> dict[str, Any]:
+        return tiers.setdefault(name, {
+            "tier": name, "baseline_job_id": None, "metrics": {}, "sources": {},
+        })
+
+    def _put(slot: dict, key: str, value: Any, source: str, *, overwrite: bool = False) -> None:
+        number = _positive_metric(value)
+        if number and (overwrite or key not in slot["metrics"]):
+            slot["metrics"][key] = number
+            slot["sources"][key] = source
+
+    keys = (*_LLM_COMPARISON_METRICS, *_DIFFUSION_COMPARISON_METRICS, "spec_accept_rate")
+    for bkey, block in _metric_map(baseline_summary).items():
+        if not isinstance(block, dict) or not bkey.endswith("_baseline"):
+            continue
+        slot = _slot(bkey.removesuffix("_baseline") or "fast")
+        slot["baseline_job_id"] = block.get("reference_baseline_job_id")
+        if block.get("metric"):
+            slot["metric"] = block["metric"]
+        ax = _metric_map(block.get("agentx_result"))
+        for key in keys:
+            _put(slot, key, block.get(f"baseline_{key}") or block.get(key) or ax.get(key), "baseline_file")
+        _put(slot, "decode_tps", block.get("total_tput_per_gpu") or ax.get("total_tput_per_gpu"), "baseline_file")
+
+    # A baseline probe is itself a candidate and can be faster or slower than the reference.
+    if isinstance(baseline_result, dict):
+        slot = _slot(str(baseline_result.get("tier") or "fast"))
+        if baseline_result.get("baseline_job_id"):
+            slot["baseline_job_id"] = baseline_result["baseline_job_id"]
+        for key in keys:
+            _put(slot, key, baseline_result.get(f"baseline_{key}"), "baseline_file", overwrite=True)
+
+    for tier in ((status or {}).get("tiers") or ()):
+        if not isinstance(tier, dict):
+            continue
+        slot = _slot(str(tier.get("tier") or tier.get("name") or "fast"))
+        if tier.get("metric"):
+            if slot.get("metric") and slot["metric"] != tier["metric"]:
+                slot.update(metrics={}, sources={}, baseline_job_id=None)
+            slot["metric"] = tier["metric"]
+        # The server's legacy status field holds the *score*, even for non-decode tiers.
+        metric = slot.get("metric") or "decode_tps"
+        base = _baseline_value(metric, tier.get("baseline_decode_tps"))
+        _put(slot, _score_field(metric), base, "tier_status", overwrite=True)
+        for key in keys:
+            if key != "decode_tps":
+                _put(slot, key, tier.get(f"baseline_{key}"), "tier_status", overwrite=True)
+
+    # Different boots of the same tier can have different references. Only reuse
+    # consistent observations, allowing for rounding in leaderboard snapshots.
+    observations: dict[tuple[str, str, str], list[float]] = {}
+    for job in jobs:
+        name = str(job.get("tier") or "fast")
+        slot = _slot(name)
+        if job.get("status", "done") != "done":
+            continue
+        raw = raw_jobs.get(job.get("id")) or job
+        extra = _metric_map(raw.get("extra"))
+        metric = extra.get("score_metric") or slot.get("metric") or "decode_tps"
+        if slot.get("metric") and metric != slot["metric"]:
+            continue
+        if extra.get("score_metric"):
+            slot.setdefault("metric", metric)
+        base = _baseline_value(metric, job.get("baseline_tps"))
+        if base:
+            observations.setdefault((name, _score_field(metric), "tier_jobs"), []).append(base)
+        buckets = _metric_map(job.get("bucket_speedups"))
+        for key, ratio, source in (
+            ("steady_decode_tps", job.get("steady_speedup"), "derived"),
+            ("prefill_tps", buckets.get("prefill_large"), "bucket_ratio"),
+        ):
+            after = _positive_metric(job.get(key))
+            speedup = _positive_metric(ratio)
+            if after and speedup:
+                observations.setdefault((name, key, source), []).append(after / speedup)
+        gate = _metric_map(extra.get("spec_acceptance_gate"))
+        tau = _positive_metric(gate.get("baseline_accept_length"))
+        if tau:
+            observations.setdefault((name, "spec_accept_length", "spec_gate"), []).append(tau)
+
+    for (name, key, source), values in observations.items():
+        if math.isclose(min(values), max(values), rel_tol=0.0001):
+            _put(tiers[name], key, _median_float(values), source)
+    return tiers
+
+
+def _make_cmp_row(
+    *,
+    key: str,
+    label: str,
+    unit: str,
+    before: float | None,
+    after: float | None,
+    higher_is_better: bool = True,
+    ratio_override: float | None = None,
+    source: str = "tier_baseline",
+    primary: bool = False,
+    subnote: str | None = None,
+) -> dict[str, Any]:
+    before = _positive_metric(before)
+    after = _positive_metric(after)
+    delta = after - before if before and after else None
+    ratio = _positive_metric(ratio_override)
+    if before and after:
+        ratio = after / before if higher_is_better else before / after
+    # Speedup always increases with improvement. The signed percentage instead
+    # tracks the raw measurement, so a reduction in latency is negative.
+    pct_change = ((ratio if higher_is_better else 1 / ratio) - 1) * 100 if ratio else None
+    improved = ratio > 1 if pct_change is not None and abs(pct_change) >= 0.05 else None
+
+    return {
+        "key": key,
+        "label": label,
+        "unit": unit,
+        "before": round(before, 4) if before is not None else None,
+        "after": round(after, 4) if after is not None else None,
+        "delta": round(delta, 4) if delta is not None else None,
+        "pct_change": round(pct_change, 2) if pct_change is not None else None,
+        "ratio": round(ratio, 4) if ratio is not None else None,
+        "higher_is_better": higher_is_better,
+        "improved": improved,
+        "source": source if before is not None else "none",
+        "primary": primary,
+        "subnote": subnote,
+    }
+
+
+def build_job_comparison(
+    job: dict[str, Any],
+    *,
+    tier_baseline: dict[str, Any] | None = None,
+    parent_jobs: list[dict[str, Any]] | None = None,
+    parsed_kernel_report: dict[str, Any] | None = None,
+    workload_kind: str = "llm",
+) -> dict[str, Any]:
+    """Compare a result with the score reference and compatible direct parents."""
+    tier = tier_baseline or {}
+    if job.get("tier") and tier.get("tier") and job["tier"] != tier["tier"]:
+        tier = {}
+    ex = _metric_map(job.get("extra"))
+    gate = _metric_map(ex.get("spec_acceptance_gate"))
+    bs = _metric_map(job.get("bucket_speedups") or ex.get("bucket_speedups"))
+    bt = _metric_map(job.get("bucket_tps") or ex.get("bucket_tps"))
+    default_metric = tier.get("metric") or ("e2e_latency_s" if workload_kind == "diffusion" else "decode_tps")
+    metric = ex.get("score_metric") or default_metric
+    primary = _score_field(metric)
+    media = workload_kind == "diffusion" or metric in _DIFFUSION_COMPARISON_METRICS
+    specs = _DIFFUSION_COMPARISON_METRICS if media else _LLM_COMPARISON_METRICS
+    status = str(job.get("status") or "done")
+    completed = status == "done"
+
+    def _measurement(record: dict, key: str) -> float | None:
+        extra = _metric_map(record.get("extra"))
+        return _positive_metric(record.get(key) if record.get(key) is not None else extra.get(key))
+
+    # A prior run or an engine restart may have used another baseline on the same tier.
+    # Prefer this job's reference and reject conflicting tier data, including secondary metrics.
+    base = _baseline_value(metric, job.get("baseline_tps"))
+    sp = _positive_metric(job.get("speedup")) if completed else None
+    measured = _measurement(job, primary)
+    tier_base = _positive_metric((tier.get("metrics") or {}).get(primary))
+    expected = base
+    if not expected and measured and sp and primary in specs:
+        expected = measured / sp if specs[primary][2] else measured * sp
+    if (tier.get("metric") and tier["metric"] != metric) or (
+        expected and tier_base and not math.isclose(expected, tier_base, rel_tol=0.0005)
+    ):
+        tier = {}
+    tb_metrics = tier.get("metrics") or {}
+    tb_sources = tier.get("sources") or {}
+
+    # Only invert ratios that describe this exact metric. A decode speedup, for
+    # instance, cannot be used to infer prefill throughput or latency.
+    ratios = {
+        "steady_decode_tps": _measurement(job, "steady_speedup"),
+        "spec_accept_length": _measurement(job, "spec_accept_ratio") or _positive_metric(gate.get("ratio")),
+    }
+    pref = _measurement(job, "prefill_tps")
+    bucket_pref = _positive_metric(bt.get("prefill_large"))
+    if not bucket_pref or (pref and math.isclose(pref, bucket_pref, rel_tol=0.0001)):
+        ratios["prefill_tps"] = _positive_metric(bs.get("prefill_large"))
+    if sp:
+        ratios[primary] = sp
+    references = {"spec_accept_length": _positive_metric(gate.get("baseline_accept_length"))}
+    if base:
+        references[primary] = base
+
+    rows: list[dict[str, Any]] = []
+    used_sources: list[str] = []
+    for key in sorted(specs, key=lambda key: key != primary):
+        label, unit, higher = specs[key]
+        if key == "decode_tps" and metric == "agentx_total_tput_per_gpu":
+            label = "每 GPU 总吞吐"
+        after = _measurement(job, key)
+        ratio = ratios.get(key) if completed else None
+        if after is None and not ratio:
+            continue
+        if key == "ttft_s" and key != primary and _measurement(job, "ttft_p50_ms"):
+            continue
+        if key in ("active_decode_tps", "output_tput") and after is not None:
+            duplicates = ("decode_tps", "steady_decode_tps") if key == "output_tput" else ("decode_tps",)
+            if any(abs(after - value) <= 0.5 for k in duplicates if (value := _measurement(job, k))):
+                continue
+
+        before = references.get(key) if completed else None
+        source = "job" if before else "none"
+        if completed and before is None:
+            before = _positive_metric(tb_metrics.get(key))
+            if before:
+                source = tb_sources.get(key, "tier_baseline")
+            if after and ratio:
+                derived = after / ratio if higher else after * ratio
+                if not before or source in ("derived", "bucket_ratio") or not math.isclose(before, derived, rel_tol=0.0005):
+                    before = derived
+                    source = "bucket_ratio" if key == "prefill_tps" and not (key == primary and sp) else "derived"
+
+        notes = []
+        if key == "steady_decode_tps":
+            cold = _measurement(job, "cold_repeat_tps")
+            gap = _safe_float(job.get("warmup_gap_pct"))
+            if cold is not None:
+                notes.append(f"冷启动 R1: {cold:,.1f}")
+            if gap is not None:
+                notes.append(f"Warmup gap {gap:.1f}%")
+        if key == "spec_accept_length":
+            rate = _safe_float(job.get("spec_accept_rate"))
+            if rate is not None:
+                notes.append(f"Accept Rate {rate * 100:.2f}%")
+            if gate.get("ok") is not None:
+                notes.append("Gate PASS" if gate["ok"] else "Gate FAIL")
+
+        if source != "none" and source not in used_sources:
+            used_sources.append(source)
+        rows.append(_make_cmp_row(
+            key=key, label=label, unit=unit, before=before, after=after, higher_is_better=higher,
+            ratio_override=ratio, source=source, primary=key == primary, subnote=" · ".join(notes) or None,
+        ))
+
+    # M-Regime Bucket Before/After rows
+    buckets: list[dict[str, Any]] = []
+    for bkey, raw_sp in bs.items() if completed else ():
+        bsp = _safe_float(raw_sp)
+        if bsp is None or bsp <= 0:
+            continue
+        after_tps = _positive_metric(bt.get(bkey)) if not media else None
+        if after_tps is None and not media:
+            if bkey == "prefill_large":
+                after_tps = _safe_float(job.get("prefill_tps"))
+            elif bkey.startswith("decode_") and len([k for k in bs if k.startswith("decode_")]) == 1:
+                after_tps = _safe_float(job.get("decode_tps"))
+        before_tps = (after_tps / bsp) if (after_tps is not None and after_tps > 0) else None
+        buckets.append({
+            "key": str(bkey),
+            "label": LLM_REGIME_LABELS.get(str(bkey), str(bkey)),
+            "before_tps": round(before_tps, 2) if before_tps is not None else None,
+            "after_tps": round(after_tps, 2) if after_tps is not None else None,
+            "speedup": round(bsp, 4),
+            "pct_change": round(((1 / bsp if media else bsp) - 1.0) * 100.0, 2),
+            "source": "bucket_ratio" if before_tps is not None else "none",
+        })
+
+    # Kernel Trace Before/After summary
+    trace_cmp: dict[str, Any] | None = None
+    td = (parsed_kernel_report or {}).get("trace_diff") if isinstance(parsed_kernel_report, dict) else None
+    if isinstance(td, dict) and (td.get("summary") or td.get("deltas")):
+        sm = td.get("summary") or {}
+        deltas = td.get("deltas") or []
+        sorted_deltas = sorted(deltas, key=lambda d: abs(float(d.get("delta_ms") or 0.0)), reverse=True)
+        trace_cmp = {
+            "header": td.get("header"),
+            "total_before_ms": sm.get("total_before_ms"),
+            "total_after_ms": sm.get("total_after_ms"),
+            "total_delta_ms": sm.get("total_delta_ms"),
+            "union_busy_before_ms": sm.get("union_busy_before_ms"),
+            "union_busy_after_ms": sm.get("union_busy_after_ms"),
+            "union_busy_delta_ms": sm.get("union_busy_delta_ms"),
+            "launches_before": sm.get("launches_before"),
+            "launches_after": sm.get("launches_after"),
+            "launches_delta": sm.get("launches_delta"),
+            "bubble_delta_pct": sm.get("bubble_delta_pct"),
+            "top_deltas": sorted_deltas[:4],
+        }
+
+    # Use the same units and primary metric for the parent and baseline views.
+    vs_parents: list[dict[str, Any]] = []
+    seen_pids: set[str] = set()
+    for pjob in (parent_jobs or ()) if completed else ():
+        pid = str(pjob.get("id") or "")
+        if not pid or pid == job.get("id") or pid in seen_pids or pjob.get("status") != "done":
+            continue
+        if pjob.get("tier") != job.get("tier"):
+            continue
+        parent_metric = _metric_map(pjob.get("extra")).get("score_metric") or default_metric
+        if parent_metric != metric:
+            continue
+        seen_pids.add(pid)
+        prows = []
+        for row in rows:
+            key = row["key"]
+            before = _measurement(pjob, key)
+            after = _measurement(job, key)
+            if before and after:
+                prows.append(_make_cmp_row(
+                    key=key, label=row["label"], unit=row["unit"], before=before, after=after,
+                    higher_is_better=row["higher_is_better"], source="parent", primary=row["primary"],
+                ))
+        if prows:
+            vs_parents.append({
+                "parent_id": pid,
+                "parent_agent": pjob.get("agent"),
+                "parent_speedup": _positive_metric(pjob.get("speedup")),
+                "parent_note": str(pjob.get("note") or "")[:120],
+                "parent_engine_boot_id": pjob.get("engine_boot_id"),
+                "rows": prows,
+            })
+
+    primary_row = next((r for r in rows if r["primary"]), None)
+    sp_val = primary_row["ratio"] if primary_row else None
+    st_val = ratios["steady_decode_tps"] if completed else None
+    note_s = str(job.get("note") or "")
+    is_base_ctrl = bool(
+        (BASELINE_NOTE_RE.match(note_s) or job.get("agent") in ("baseline", "infra") and BASELINE_NOTE_RE.search(note_s))
+        and not job.get("is_ensemble") and not job.get("tags")
+    )
+
+    if status in ("crashed", "incorrect", "invalid", "invalidated"):
+        v_kind = "failed"
+        v_label = f"评测未通过 ({status})"
+    elif status in ("queued", "running"):
+        v_kind = "pending"
+        v_label = "评测进行中"
+    elif status == "cancelled":
+        v_kind = "unavailable"
+        v_label = "评测已取消"
+    elif is_base_ctrl:
+        v_kind = "baseline"
+        v_label = "基线 / 对照评测"
+    elif sp_val is None:
+        v_kind = "unavailable"
+        v_label = "暂无可比数据"
+    elif sp_val >= 1.003:
+        v_kind = "improved"
+        v_label = "性能提升"
+    elif sp_val <= 0.997:
+        v_kind = "regressed"
+        v_label = "性能回退"
+    else:
+        v_kind = "neutral"
+        v_label = "基本持平"
+
+    src_labels = {
+        "job": "单次评测记录基线",
+        "tier_status": f"Tier {job.get('tier', 'fast')} 服务基准",
+        "baseline_file": "Run 基准文件 (baseline)",
+        "tier_jobs": f"Tier {job.get('tier', 'fast')} 同批次基线",
+        "spec_gate": "Spec Gate 基线 τ",
+        "bucket_ratio": "同次评测分桶加速比换算",
+        "derived": "由本条 Speedup 换算",
+    }
+    prov_parts = [src_labels[s] for s in used_sources if s in src_labels]
+
+    return {
+        "verdict": {
+            "kind": v_kind,
+            "label": v_label,
+            "speedup": round(sp_val, 4) if sp_val is not None else None,
+            "pct_change": primary_row["pct_change"] if primary_row else None,
+            "steady_speedup": round(st_val, 4) if st_val is not None else None,
+            "steady_pct_change": round((st_val - 1.0) * 100.0, 2) if st_val is not None else None,
+            "primary_label": primary_row["label"] if primary_row else "Primary",
+            "primary_unit": primary_row["unit"] if primary_row else "",
+            "primary_before": primary_row["before"] if primary_row else None,
+            "primary_after": primary_row["after"] if primary_row else None,
+            "primary_delta": primary_row["delta"] if primary_row else None,
+            "baseline_source_note": " · ".join(prov_parts) if prov_parts else None,
+        },
+        "vs_baseline": {
+            "baseline_job_id": tier.get("baseline_job_id"),
+            "rows": rows,
+            "buckets": buckets,
+            "trace": trace_cmp,
+        },
+        "vs_parents": vs_parents,
+    }

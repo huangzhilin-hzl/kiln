@@ -1,0 +1,23 @@
+kiln/dashboard/parser.py
+  s_d109560fe53d6f::t_2aba67b4ff5885 1076-1079,1113,1120,1138-1139,1158,1167,1176-1177,1240-1243,1253,1393
+  s_d109560fe53d6f::t_90c910ab2a7142 1032,1036,1040,1045-1075,1080-1112,1114-1119,1121-1137,1140-1157,1159-1166,1168-1175,1178-1239,1244-1252,1254-1392,1394-1478
+  s_d109560fe53d6f::t_a07926366cc849 208-245,253-257,1025-1031,1033-1035,1037-1039,1041-1044,1479-1484
+tests/test_dashboard_comparison.py
+  s_d109560fe53d6f::t_5503e74cd027be 1-99
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "eca47a0a79ba27a95c8f3946be5271d01585f75a",
+  "prompts": {},
+  "sessions": {
+    "s_d109560fe53d6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2786a-63ab-7781-825b-c4416b297b60",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

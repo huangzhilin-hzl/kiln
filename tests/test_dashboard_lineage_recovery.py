@@ -92,7 +92,7 @@ def test_invalidation_overrides_the_saved_result_in_graph_and_drawer(dashboard, 
     record.parent.mkdir(parents=True)
     record.write_text(json.dumps({
         "id": PARENT, "agent": "agent_4", "tier": "fast", "status": "done",
-        "parent_ids": [], "speedup": 1.25, "extra": {"steady_decode_tps": 1750},
+        "title": "Align MoE", "parent_ids": [], "speedup": 1.25, "extra": {"steady_decode_tps": 1750},
     }, indent=2))
     log = run / invalidation["path"]
     log.parent.mkdir()
@@ -104,6 +104,7 @@ def test_invalidation_overrides_the_saved_result_in_graph_and_drawer(dashboard, 
     graph_job, = client.get(RUN).json()["lineage_jobs"]
     detail = client.get(f"{RUN}/jobs/{PARENT}").json()
     for job in (graph_job, detail["job"]):
+        assert job["title"] == "Align MoE"
         assert job["status_at_capture"] == "done" and job["status"] == "invalidated"
         assert job["speedup"] == 1.25 and job["recovery_type"] == "job_snapshot"
     assert detail["job"]["invalidation_evidence"] == invalidation
@@ -111,6 +112,7 @@ def test_invalidation_overrides_the_saved_result_in_graph_and_drawer(dashboard, 
     assert detail["job"]["extra"]["steady_decode_tps"] == 1750
     child = client.get(f"{RUN}/jobs/{CHILD}").json()
     assert child["lineage"]["ancestors"][0]["status"] == "invalidated"
+    assert child["lineage"]["ancestors"][0]["title"] == "Align MoE"
     assert child["diff_bases"][0]["label"] == f"Parent {PARENT}"
     assert detail["comparison"]["verdict"]["speedup"] is None
     assert child["comparison"]["vs_parents"] == []

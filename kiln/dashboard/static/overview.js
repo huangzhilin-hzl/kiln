@@ -1,5 +1,6 @@
 // Job inspector. Keep the agent's intent separate from the measured outcome.
 import { escHtml, fmtMetric } from "./charts.js";
+import { indexJobs, jobCaption, jobChip, jobLabel, jobReferences } from "./job-labels.js";
 
 const metricNames = {
   decode_tps: "Decode 吞吐", steady_decode_tps: "稳态 Decode", prefill_tps: "Prefill 吞吐",
@@ -73,11 +74,11 @@ function fold(label, content) {
   return content ? `<details class="review-fold"><summary>${escHtml(label)}</summary>${content}</details>` : "";
 }
 
-function prose(text, fallback) {
+function prose(text, fallback, render = escHtml) {
   if (!text) return `<p class="review-muted">${escHtml(fallback)}</p>`;
-  if (text.length <= 320) return `<p class="review-text">${escHtml(text)}</p>`;
-  return `<p class="review-text">${escHtml(text.slice(0, 300))}…</p>
-    <details class="review-long"><summary>完整内容</summary><p class="review-text">${escHtml(text)}</p></details>`;
+  if (text.length <= 320) return `<p class="review-text">${render(text)}</p>`;
+  return `<p class="review-text">${render(text.slice(0, 300))}…</p>
+    <details class="review-long"><summary>完整内容</summary><p class="review-text">${render(text)}</p></details>`;
 }
 
 function localTime(ts) {
@@ -112,21 +113,21 @@ function timingExcerpt(item) {
     .replace(/(\d)(?:us|µs|μs)\b/g, "$1 µs").replace(/(\d)→(\d)/g, "$1 → $2");
 }
 
-function rationale(proposal, job) {
+function rationale(proposal, job, jobs, references) {
   const prior = proposal.prior_reference;
   const items = proposal.evidence || [];
   const rows = [];
   if (prior && (prior.excerpt || prior.speedup || proposal.parent_context)) {
     const text = prior.excerpt ? timingExcerpt(prior) : [prior.speedup && `加速比 ${prior.speedup.toFixed(4)}×`, proposal.parent_context].filter(Boolean).join(" · ");
     rows.push(evidenceRow("父任务参考", prior,
-      `<button class="link-btn mono" data-open-job="${escHtml(prior.id)}">${escHtml(prior.id)} ↗</button> ${escHtml(text)}`, "看板原文"));
+      `${jobChip(jobs.get(prior.id) || prior)} ${escHtml(text.replace(prior.id, ""))}`, "看板原文"));
   }
   const names = { note: "提交依据", excerpt: "备注摘录", micro: "微基准", discussion: "相关讨论", check: "离线检查" };
   for (const item of items) {
     const board = ["discussion", "check"].includes(item.kind);
     const summary = item.estimate || (item.kind === "check" ? checkSummary(item.text) : item.text);
     const short = summary.length > 180 ? summary.slice(0, 178) + "…" : summary;
-    rows.push(evidenceRow(item.estimate ? "代码推算" : names[item.kind], item, escHtml(short),
+    rows.push(evidenceRow(item.estimate ? "代码推算" : names[item.kind], item, item.kind === "micro" ? escHtml(short) : references.html(short),
       board ? "关联看板" : item.kind === "micro" ? "微基准记录" : "提交记录"));
   }
   let caveat = "";
@@ -192,11 +193,11 @@ function recoverySummary(job) {
   </section>`;
 }
 
-function provenance(detail, runId) {
+function provenance(detail, runId, jobs) {
   const { job: j, lineage } = detail;
   const links = (title, items) => items?.length ? `<div class="review-links">${title}
     ${items.map(x => x.missing ? `<span>${escHtml(x.id)}（未收录）</span>` :
-      `<button class="job-chip" data-open-job="${escHtml(x.id)}">${escHtml(x.id)} ${x.status === "invalidated" ? "已失效" : x.speedup != null ? fmtMetric("speedup", x.speedup) : ""}</button>`
+      jobChip(jobs.get(x.id) || x, x.status === "invalidated" ? "已失效" : x.speedup != null ? fmtMetric("speedup", x.speedup) : "")
     ).join("")}</div>` : "";
   const meta = [
     runId, j.submitted_at && j.started_at && `排队 ${(j.started_at - j.submitted_at).toFixed(1)} s`,
@@ -212,22 +213,26 @@ function provenance(detail, runId) {
     <p class="review-muted">${escHtml(meta.join(" · "))}</p>`);
 }
 
-export function renderDrawerOverview(body, detail, runId, openJob) {
+export function renderDrawerOverview(body, detail, runId, openJob, bundle) {
   const { job, proposal = { plan: job.note }, comparison } = detail;
+  const jobs = indexJobs(bundle, detail);
+  const references = jobReferences(jobs, bundle?.micro);
   if (!comparison) {
     // The static files may have updated before a running dashboard server reloads.
     body.innerHTML = `<article class="job-review">
-      <section><h3>优化方案</h3>${prose(job.note, "本次提交没有方案说明。")}</section>
+      <section><h3>优化方案</h3>${prose(job.note, "本次提交没有方案说明。", references.html)}</section>
       <section><h3>评测结果</h3>
         <p class="review-text">加速比 ${fmtMetric("speedup", job.speedup)} · Decode ${fmtMetric("decode_tps", job.decode_tps)} tok/s · Prefill ${fmtMetric("prefill_tps", job.prefill_tps)} tok/s</p>
         <p class="review-muted">当前服务仍在运行旧版后端，重启 Dashboard 后可查看动机和完整对比。</p>
       </section>
-      ${provenance(detail, runId)}
+      ${provenance(detail, runId, jobs)}
     </article>`;
     body.querySelectorAll("[data-open-job]").forEach(btn => btn.addEventListener("click", () => openJob(btn.dataset.openJob)));
     return;
   }
   const parents = comparison.vs_parents;
+  const parentJob = p => jobs.get(p.parent_id) || { id: p.parent_id };
+  const singleParent = parents.length === 1 ? parentJob(parents[0]) : null;
   const plan = proposal.plan || detail.patch_inspection?.patches?.map(p => p.name).join(" · ");
   const evidence = [
     proposal.context && !proposal.evidence && ["提交前的相关讨论", proposal.context],
@@ -244,34 +249,34 @@ export function renderDrawerOverview(body, detail, runId, openJob) {
     ${recoverySummary(job)}
     ${!job.lineage_recovered || proposal.motivation || proposal.evidence?.length || proposal.prior_reference ? `<section>
       <h3>优化动机 ${reason && evidence ? `<button class="link-btn" data-show-records>${reason} ↗</button>` : ""}</h3>
-      ${proposal.motivation ? prose(proposal.motivation) : ""}
-      ${rationale(proposal, job)}
+      ${proposal.motivation ? prose(proposal.motivation, "", references.html) : ""}
+      ${rationale(proposal, job, jobs, references)}
     </section>` : ""}
     ${!job.lineage_recovered || plan ? `<section>
       <h3>优化方案</h3>
-      ${prose(plan, "本次提交没有方案说明。")}
+      ${prose(plan, "本次提交没有方案说明。", references.html)}
     </section>` : ""}
     <section>
       <div class="review-heading">
         <h3>优化前后对比</h3>
         ${showParents ? `<div class="seg-control" role="group" aria-label="对比参照">
           <button type="button" class="seg-btn active" data-ref="base" aria-pressed="true">评测基线</button>
-          <button type="button" class="seg-btn" data-ref="parent" aria-pressed="false">父任务${parents.length === 1 ? ` ${escHtml(parents[0].parent_id)}` : ""}</button>
+          <button type="button" class="seg-btn" data-ref="parent" aria-pressed="false" title="${singleParent ? escHtml(jobCaption(singleParent)) : "与父任务对比"}">父任务${singleParent ? ` · ${escHtml(jobLabel(singleParent))}` : ""}</button>
         </div>` : `<span class="review-muted">${escHtml(job.tier)} 评测基线</span>`}
         ${parents.length > 1 ? `<select hidden class="ctrl-select sm" aria-label="选择父任务">
-          ${parents.map((p, i) => `<option value="${i}">${escHtml(p.parent_id)} · ${escHtml(p.parent_agent)}</option>`).join("")}
+          ${parents.map((p, i) => `<option value="${i}">${escHtml(jobCaption(parentJob(p)))} · ${escHtml(p.parent_agent)}</option>`).join("")}
         </select>` : ""}
       </div>
       ${proposal.native_return ? '<p class="review-muted audit-note">旁路校验同时运行原实现和候选实现，返回原实现的结果。下表包含校验开销，不能用来估计直接替换后的吞吐。</p>' : ""}
       <div data-comparison aria-live="polite">${comparisonHtml(detail)}</div>
       ${validation ? `<div class="basis"><h4>提交后验证</h4>
-        ${evidenceRow("计时对照", validation, escHtml(timingExcerpt(validation)), "看板原文")}
+        ${evidenceRow("计时对照", validation, escHtml(timingExcerpt(validation).replace(job.id, "")), "看板原文")}
       </div>` : ""}
       ${failureDetails(job)}
     </section>
     ${fold("提交备注与相关讨论", evidence)}
     ${diagnostics(detail)}
-    ${provenance(detail, runId)}
+    ${provenance(detail, runId, jobs)}
   </article>`;
   const select = body.querySelector(".review-heading select");
   const toggle = useParent => {

@@ -28,6 +28,7 @@ from .parser import (
     extract_tier_baselines,
     extract_topology_summary,
     parse_kernel_report,
+    proposal_metadata,
     reconstruct_job_timestamps,
 )
 
@@ -46,8 +47,9 @@ MAX_FULL_AST_BYTES = 450_000
 DEFAULT_MAX_SOURCE_BYTES = 250_000
 DEFAULT_MAX_DIFF_LINES = 1_600
 _RECOVERY_FIELDS = ("lineage_recovered", "recovery_type", "parent_ids_known", "speedup_rounded", "status_at_capture")
+_PROPOSAL_FIELDS = ("title", "subject", "base_version", "experiment_type")
 _DAG_FIELDS = (
-    "id", "agent", "tier", "status", "parent_ids", "speedup", "decode_tps", "is_ensemble", "certified",
+    "id", *_PROPOSAL_FIELDS, "agent", "tier", "status", "parent_ids", "speedup", "decode_tps", "is_ensemble", "certified",
     "submitted_at", "started_at", "finished_at", *_RECOVERY_FIELDS,
 )
 
@@ -266,6 +268,16 @@ def _merge_job_records(existing: dict[str, Any], incoming: dict[str, Any]) -> di
     return out
 
 
+def _with_metadata(rows: Any) -> list[dict[str, Any]]:
+    """Enrich legacy records without recomputing their metrics."""
+    if not isinstance(rows, list):
+        return []
+    return [
+        row if row.get("missing") else {**row, **proposal_metadata(row)}
+        for row in rows if isinstance(row, dict)
+    ]
+
+
 def normalize_job(raw: dict[str, Any], *, has_source: bool = False) -> dict[str, Any]:
     """Flatten nested `extra` metrics into a consistent lightweight job summary dict."""
     ex = raw.get("extra") if isinstance(raw.get("extra"), dict) else {}
@@ -307,6 +319,7 @@ def normalize_job(raw: dict[str, Any], *, has_source: bool = False) -> dict[str,
         "parent_ids": parent_ids,
         "is_ensemble": len(parent_ids) > 1,
         "tags": [str(t) for t in (raw.get("tags") or ()) if t],
+        **proposal_metadata(raw),
         "note": str(raw.get("note") or ""),
         "error": raw.get("error"),
         "submitted_at": _sf(raw.get("submitted_at")),
@@ -416,6 +429,7 @@ def compute_lineage(jobs_by_id: dict[str, dict[str, Any]], jid: str) -> dict[str
             continue
         ancestors.append({
             "id": pjob["id"],
+            **{k: pjob[k] for k in _PROPOSAL_FIELDS},
             "agent": pjob["agent"],
             "tier": pjob["tier"],
             "status": pjob["status"],
@@ -434,6 +448,7 @@ def compute_lineage(jobs_by_id: dict[str, dict[str, Any]], jid: str) -> dict[str
     children = [
         {
             "id": other["id"],
+            **{k: other[k] for k in _PROPOSAL_FIELDS},
             "agent": other["agent"],
             "tier": other["tier"],
             "status": other["status"],
@@ -1119,7 +1134,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "source_map": source_map,
             "archives": archives,
             "pareto_ids": pareto_ids,
-            "micro": micro_runs,
+            "micro": _with_metadata(micro_runs),
             "board": board_messages,
         }
         with self._lock:
@@ -1449,7 +1464,7 @@ class LiveJobManagerProvider(BaseDashboardProvider):
             "raw_jobs": raw_jobs,
             "archives": archives,
             "pareto_ids": pareto_ids,
-            "micro": micro_runs,
+            "micro": _with_metadata(micro_runs),
             "board": board_msgs,
         }
 
@@ -1618,6 +1633,8 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
         if isinstance(dash, dict) and isinstance(dash.get("summary"), dict):
             out = dict(dash)
             out["summary"] = {**dash["summary"], "is_live": True}
+            for key in ("jobs", "lineage_jobs", "micro"):
+                out[key] = _with_metadata(dash.get(key))
             return out
 
         st = self._get("/status")
@@ -1659,7 +1676,7 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             "jobs": norm_jobs,
             "archives": archives,
             "pareto_ids": pareto_ids,
-            "micro": micro if isinstance(micro, list) else [],
+            "micro": _with_metadata(micro),
             "board_count": len(board) if isinstance(board, list) else 0,
         }
 
@@ -1686,6 +1703,16 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             return None
         dash = self._get(f"/api/dashboard/runs/{run_id}/jobs/{job_id}")
         if isinstance(dash, dict) and dash.get("proposal") and dash.get("comparison"):
+            job = dash.get("job")
+            if isinstance(job, dict):
+                meta = proposal_metadata(job)
+                dash["job"] = {**job, **meta}
+                if not job.get("title") and meta["title"]:
+                    dash["proposal"] = {**dash["proposal"], "headline": meta["title"]}
+            lineage = dash.get("lineage")
+            if isinstance(lineage, dict):
+                for key in ("ancestors", "children"):
+                    lineage[key] = _with_metadata(lineage.get(key))
             return dash
         raw = self._get(f"/jobs/{job_id}")
         if not isinstance(raw, dict):
@@ -1714,8 +1741,8 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             "parsed_kernel_report": parse_kernel_report(kr),
             "lineage": {
                 "depth": lin.get("depth", 0),
-                "ancestors": lin.get("ancestors", []),
-                "children": lin.get("children", []),
+                "ancestors": _with_metadata(lin.get("ancestors")),
+                "children": _with_metadata(lin.get("children")),
             },
             "patch_inspection": _INSPECTOR_CACHE.inspect(f"remote:{run_id}:{job_id}", src) if src else None,
             "has_source": src is not None,

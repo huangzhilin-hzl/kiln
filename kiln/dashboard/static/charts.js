@@ -1,5 +1,8 @@
 // Bespoke high-DPI interactive SVG charts for Kiln Observatory
 
+import { escHtml, jobCaption, jobLabel, jobMeta } from "./job-labels.js";
+export { escHtml };
+
 export const PALETTE = [
   "#f59e0b", // ember gold
   "#06b6d4", // electric cyan
@@ -36,12 +39,18 @@ export const LOWER_IS_BETTER = new Set([
   "rtf",
 ]);
 
-export function escHtml(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+// SVG text has no native ellipsis. Measure with the same font used in the chart.
+let labelContext;
+export function fitSvgLabel(text, maxWidth, font) {
+  labelContext ??= document.createElement("canvas").getContext("2d");
+  labelContext.font = font;
+  if (labelContext.measureText(text).width <= maxWidth) return text;
+  let prefix = "";
+  for (const ch of text) {
+    if (labelContext.measureText(prefix + ch + "…").width > maxWidth) break;
+    prefix += ch;
+  }
+  return prefix.trimEnd() + "…";
 }
 
 export function fmtMetric(key, val) {
@@ -142,6 +151,16 @@ export function hideTooltip(tipEl) {
   tipEl?.classList.add("hidden");
 }
 
+function tooltipJobLabel(job) {
+  const label = jobLabel(job);
+  const meta = jobMeta(job);
+  return `<div class="tt-job"><strong>${escHtml(label)}</strong>${
+    meta ? `<small>${escHtml(meta)}</small>` : ""
+  }${
+    label !== job.id ? `<small class="mono tt-k">${escHtml(job.id)}</small>` : ""
+  }</div>`;
+}
+
 function jobTooltipHtml(job, runLabel, metricKey, agentProfiles = null) {
   const sp = job.speedup != null ? `${Number(job.speedup).toFixed(4)}×` : "—";
   const prof = agentProfiles?.[job.agent] || null;
@@ -157,7 +176,7 @@ function jobTooltipHtml(job, runLabel, metricKey, agentProfiles = null) {
     : "";
   return `
     <div class="tt-head">
-      <strong class="mono">${escHtml(job.id)}</strong>
+      ${tooltipJobLabel(job)}
       <span class="status-badge status-${escHtml(job.status)}">${escHtml(job.status)}</span>
     </div>
     ${badges.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">${badges.join("")}</div>` : ""}
@@ -774,7 +793,10 @@ export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelec
 
   const width = Math.max(host.clientWidth || 380, 260);
   const height = Math.max(host.clientHeight || 280, 220);
-  const pad = { top: 24, right: 14, bottom: 26, left: 46 };
+  const legendCols = Math.min(top.length, Math.max(1, Math.floor(width / 170)));
+  const legendW = width / legendCols;
+  const legendFont = "500 11px system-ui, sans-serif";
+  const pad = { top: 18 * Math.ceil(top.length / legendCols) + 10, right: 14, bottom: 26, left: 46 };
   const plotW = Math.max(80, width - pad.left - pad.right);
   const plotH = Math.max(80, height - pad.top - pad.bottom);
 
@@ -793,11 +815,16 @@ export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelec
   });
   parts.push(`<line class="baseline-line" x1="${pad.left}" y1="${baseY}" x2="${pad.left + plotW}" y2="${baseY}" />`);
 
-  // Mini legend at top for the 5 champions
+  // Wrap the legend into rows so each experiment keeps a readable label.
   top.forEach((j, i) => {
-    const lx = pad.left + i * Math.min(72, plotW / Math.max(1, top.length));
-    parts.push(`<rect x="${lx}" y="4" width="8" height="8" rx="2" fill="${PALETTE[i % PALETTE.length]}" />`);
-    parts.push(`<text class="axis-text" x="${lx + 11}" y="11" style="font-size:9.5px">${escHtml(j.id.slice(0, 6))}</text>`);
+    const lx = (i % legendCols) * legendW + 2;
+    const ly = Math.floor(i / legendCols) * 18 + 4;
+    const label = fitSvgLabel(jobLabel(j), legendW - 24, legendFont);
+    parts.push(`<g transform="translate(${lx},${ly})">
+      <title>${escHtml(jobCaption(j))}</title>
+      <rect width="8" height="8" rx="2" fill="${PALETTE[i % PALETTE.length]}" />
+      <text x="13" y="8" fill="var(--text-secondary)" style="font:${legendFont}">${escHtml(label)}</text>
+    </g>`);
   });
 
   const groupW = plotW / Math.max(1, candidateKeys.length);
@@ -830,7 +857,7 @@ export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelec
     el.addEventListener("mouseenter", (ev) => {
       onHoverJob?.(j.id);
       positionTooltip(tooltipEl, ev, `
-        <div class="tt-head"><strong class="mono">${escHtml(j.id)}</strong><span class="badge amber">${escHtml(lbl)}: ${val}×</span></div>
+        <div class="tt-head">${tooltipJobLabel(j)}<span class="badge amber">${escHtml(lbl)}: ${val}×</span></div>
         <div class="tt-grid">
           <span class="tt-k">Agent</span><span class="tt-v">${escHtml(j.agent)}</span>
           <span class="tt-k">Overall Speedup</span><span class="tt-v">${fmtMetric("speedup", j.speedup)}</span>

@@ -269,10 +269,12 @@ def test_kiln_patch_composite_merge_conflicts_and_synthesizer_slot(tmp_path: Pat
 
         merged_file = tmp_path / "merged_forward.py"
         capsys.readouterr()
-        cli_mod.main(["merge", id_a, id_b, "-o", str(merged_file), "--submit", "--tier", "fast", "--wait"])
+        cli_mod.main(["merge", id_a, id_b, "-o", str(merged_file), "--submit", "--tier", "fast",
+                      "--title", "Combine GEMV and RoPE", "--wait"])
         out_json = json.loads(capsys.readouterr().out)
         assert merged_file.is_file()
         sub_job = out_json["submitted"]
+        assert sub_job["title"] == "Combine GEMV and RoPE"
         assert sub_job["status"] == "done"
         assert sub_job["speedup"] > 1.15
         assert set(sub_job["parent_ids"]) == {id_a, id_b}

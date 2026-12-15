@@ -129,6 +129,17 @@ class Job:
     latent_cosine: float | None = None
     ssim: float | None = None
     psnr_db: float | None = None
+    title: str = ""
+    base_version: str = ""
+    experiment_type: str = ""
+
+    def reference(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "base_version": self.base_version,
+            "experiment_type": self.experiment_type,
+        }
 
 
 REMOTE_LEASE_S = 90.0
@@ -1881,6 +1892,9 @@ class JobManager:
         tags: list[str] | None = None,
         force_trace: bool = False,
         supersede: bool = False,
+        title: str = "",
+        base_version: str = "",
+        experiment_type: str = "",
     ) -> Job:
         if tier not in self.tiers:
             raise KeyError(f"unknown tier {tier}; have {list(self.tiers)}")
@@ -1975,6 +1989,8 @@ class JobManager:
                 init_extra["source_warnings"] = src_warnings
             job = Job(
                 id=jid, agent=agent, tier=tier, note=note,
+                title=" ".join(title.split()),
+                base_version=base_version, experiment_type=experiment_type,
                 candidate_path=str(path), source_sha256=src_sha,
                 parent_id=resolved_parent_id,
                 parent_ids=merged_parents,
@@ -1993,7 +2009,7 @@ class JobManager:
             job = self.jobs[jid]
             source = Path(job.candidate_path).read_text()
             return {
-                "id": job.id,
+                **job.reference(),
                 "tier": job.tier,
                 "agent": job.agent,
                 "source_sha256": job.source_sha256,
@@ -2016,7 +2032,7 @@ class JobManager:
                 worker.cancel_prebuild(job.id)
                 worker._save(job)
             self.lock.notify_all()
-            return {"id": job.id, "status": job.status}
+            return {**job.reference(), "status": job.status}
 
     def _taint_running_job_locked(self, other: Job, reason: str) -> None:
         self._tainted_running_reasons[other.id] = reason
@@ -2142,7 +2158,7 @@ class JobManager:
                     and existing.get("scope", "") == clean_scope
                 ):
                     return {
-                        "id": job.id,
+                        **job.reference(),
                         "certificate": existing,
                         "certificates": list(job.certificates),
                     }
@@ -2169,7 +2185,7 @@ class JobManager:
                         src_warnings = list(inspect_candidate_source(cpath.read_text(encoding="utf-8")).get("warnings") or ())
                     except OSError:
                         src_warnings = []
-            resp = {"id": job.id, "certificate": cert, "certificates": list(job.certificates)}
+            resp = {**job.reference(), "certificate": cert, "certificates": list(job.certificates)}
             if src_warnings:
                 resp["warnings"] = src_warnings
             return resp
@@ -2388,7 +2404,7 @@ class JobManager:
                 job.lease_expires_at = time.time() + REMOTE_LEASE_S
                 worker._save(job)
                 return {
-                    "id": job.id, "agent": job.agent, "note": job.note,
+                    **job.reference(), "agent": job.agent, "note": job.note,
                     "attempt_id": job.attempt_id,
                     "force_trace": job.force_trace,
                     "screen_threshold": self._screen_threshold_locked(tier),
@@ -2499,7 +2515,8 @@ class JobManager:
         return promoted
 
     def promote_job(
-        self, jid: str, target_tier: str = "slow", agent: str | None = None, note: str = ""
+        self, jid: str, target_tier: str = "slow", agent: str | None = None, note: str = "",
+        *, title: str = "", base_version: str = "", experiment_type: str = "",
     ) -> Job:
         with self.lock:
             orig = self.jobs[jid]
@@ -2509,7 +2526,12 @@ class JobManager:
             who = agent or orig.agent
             desc = note.strip() or f"Promote {orig.tier} job {orig.id}: {orig.note}".strip()
             tags = list(orig.tags)
-        return self.submit(who, target_tier, source, desc, parent_id=orig.id, parent_ids=[orig.id], tags=tags)
+        return self.submit(
+            who, target_tier, source, desc, parent_id=orig.id, parent_ids=[orig.id], tags=tags,
+            title=title.strip() or orig.title,
+            base_version=base_version or orig.base_version,
+            experiment_type=experiment_type or orig.experiment_type,
+        )
 
     _LEADERBOARD_SORTS = {
         "speedup",
@@ -2691,7 +2713,7 @@ class JobManager:
     def _leaderboard_row(cls, j: Job) -> dict:
         metrics = cls._job_metrics(j)
         return {
-            "id": j.id,
+            **j.reference(),
             "agent": j.agent,
             "variance_pct": round(j.variance_pct or 0, 2),
             "parent_id": j.parent_id,
@@ -2721,7 +2743,7 @@ class JobManager:
             out: list[dict] = []
             for j in rows[: max(1, limit)]:
                 out.append({
-                    "id": j.id,
+                    **j.reference(),
                     "tier": j.tier,
                     "agent": j.agent,
                     "status": j.status,
@@ -3330,6 +3352,9 @@ def run_remote_worker(
                     id=jid,
                     agent=claimed["agent"],
                     tier=t_name,
+                    title=claimed.get("title", ""),
+                    base_version=claimed.get("base_version", ""),
+                    experiment_type=claimed.get("experiment_type", ""),
                     note=claimed.get("note", ""),
                     candidate_path=str(cand_path),
                     force_trace=bool(claimed.get("force_trace", False)),

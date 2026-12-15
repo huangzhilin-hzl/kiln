@@ -14,8 +14,9 @@ import {
   renderSwimlanesChart,
 } from "./charts.js";
 import { renderDrawerOverview } from "./overview.js";
+import { experimentType, indexJobs, jobCaption, jobChip, jobLabel, jobReferences } from "./job-labels.js";
 import { createArchiveMatrix } from "./archive.js";
-import { renderLineageDag } from "./dag.js";
+import { dagLegendHtml, renderLineageDag } from "./dag.js";
 import { renderHardwareProfile, renderTopologyDiagram } from "./topology.js";
 
 const API_BASE = "../api/dashboard";
@@ -53,6 +54,7 @@ const state = {
   dagExpandedNodes: new Set(),
   dagTransform: null,
   dagRunId: null,
+  dagRenderKey: null,
   dagHandle: null,
   swimlaneGroup: "agent",
   boardAgent: "",
@@ -494,9 +496,9 @@ function renderHeaderAndKpis(bundle) {
   const terminalCnt = s.terminal_jobs != null ? s.terminal_jobs : jobs.filter((j) => !["queued", "running", "cancelled"].includes(j.status)).length;
   const passPct = s.loaded_pass_pct != null ? s.loaded_pass_pct : (terminalCnt > 0 ? Number(((s.done_jobs / terminalCnt) * 100).toFixed(0)) : 0);
 
-  const recChip = (recJob, labelPrefix = "") => {
+  const recChip = (recJob) => {
     if (!recJob || !bestJob || recJob.id === bestJob.id) return "";
-    return `<button class="job-chip" data-open-job="${escHtml(recJob.id)}" title="极值来源 Job ${escHtml(recJob.id)}">${labelPrefix}${escHtml(recJob.id.slice(0, 6))}</button>`;
+    return jobChip(recJob);
   };
 
   $("kpiGrid").innerHTML = `
@@ -504,7 +506,7 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Champion Speedup</span><span>${gainPct ? `+${gainPct}%` : ""}</span></div>
       <div class="kpi-value">${bestJob?.speedup != null ? `${bestJob.speedup.toFixed(3)}×` : "—"}</div>
       <div class="kpi-sub">
-        ${bestJob ? `<button class="job-chip" data-open-job="${escHtml(bestJob.id)}">${escHtml(bestJob.id)}</button><span>${escHtml(bestJob.agent)} · ${escHtml(bestJob.tier)}</span>` : "暂无已完成候选"}
+        ${bestJob ? `${jobChip(bestJob)}<span>${escHtml(bestJob.agent)} · ${escHtml(bestJob.tier)}</span>` : "暂无已完成候选"}
       </div>
     </div>
 
@@ -512,7 +514,7 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Peak Decode / Output</span><span>tok/s</span></div>
       <div class="kpi-value">${fmtMetric("decode_tps", s.best_decode_tps)}</div>
       <div class="kpi-sub">
-        ${recChip(bestDecodeJob, "Peak ")}
+        ${recChip(bestDecodeJob)}
         ${baseTps ? `<span>Base: <strong class="mono">${fmtMetric("baseline_tps", baseTps)}</strong></span>` : ""}
         ${bestJob?.steady_speedup ? `<span>Champ Steady: <strong class="mono">${bestJob.steady_speedup.toFixed(3)}×</strong></span>` : ""}
       </div>
@@ -522,7 +524,7 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Peak Prefill &amp; Latency</span><span>${bestItl ? "ITL P90" : "Prefill"}</span></div>
       <div class="kpi-value">${fmtMetric("prefill_tps", s.best_prefill_tps)}</div>
       <div class="kpi-sub">
-        ${recChip(bestPrefillJob, "P ")}
+        ${recChip(bestPrefillJob)}
         ${bestItl ? `<span>ITL P90: <strong class="mono">${bestItl.itl_p90_ms.toFixed(1)}ms</strong></span>` : ""}
         ${bestTtft ? `<span>TTFT: <strong class="mono">${bestTtft.ttft_s.toFixed(2)}s</strong></span>` : ""}
         ${!bestItl && !bestTtft ? `<span>Prefill Throughput (tok/s)</span>` : ""}
@@ -533,7 +535,7 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Speculative Efficiency</span><span>${escHtml(topo.speculative?.method || "MTP / Spec")}</span></div>
       <div class="kpi-value">${bestSpecJob ? `τ = ${bestSpecJob.spec_accept_length.toFixed(2)}` : "—"}</div>
       <div class="kpi-sub">
-        ${recChip(bestSpecJob, "τ ")}
+        ${recChip(bestSpecJob)}
         ${bestSpecJob?.spec_accept_rate != null ? `<span>Rate: <strong class="mono">${(bestSpecJob.spec_accept_rate * 100).toFixed(1)}%</strong></span>` : "<span>未检测到投机采样指标</span>"}
         ${bestSpecJob?.t_step_wall_us ? `<span>Step: <strong class="mono">${(bestSpecJob.t_step_wall_us / 1000).toFixed(1)}ms</strong></span>` : ""}
       </div>
@@ -703,20 +705,33 @@ function renderCurvesTab(bundle) {
 }
 
 // ------------------------------------------------------------ Tab 2: Process, Lineage & Board
-function renderProcessTab(bundle) {
+function renderProcessDag(bundle) {
   const runId = bundle.summary.id;
+  const jobs = bundle.jobs || [];
   const lineageJobs = bundle.lineage_jobs || [];
-  const picker = $("dagRecoverySelect");
-  picker.hidden = !lineageJobs.length;
-  $("dagRecoveryLegend").hidden = picker.hidden;
-  $("dagGestureHint").hidden = !picker.hidden;
   if (state.dagFocusId && !lineageJobs.some(j => j.id === state.dagFocusId)) {
     state.dagFocusId = null;
     updateHash();
   }
+  // Polls return fresh objects. Reuse the SVG and its active gestures when only
+  // unrelated metrics, board messages or the surrounding layout changed.
+  const selectedJobId = state.drawerOpen && state.drawerRunId === runId ? state.drawerJobId : state.dagFocusId;
+  const dagFields = j => [
+    j.id, j.parent_ids, j.title, j.subject, j.base_version, j.experiment_type,
+    j.agent, j.tier, j.status, j.speedup, j.is_ensemble,
+    j.certified, j.recovery_type, j.parent_ids_known, j.speedup_rounded,
+  ];
+  const key = JSON.stringify([
+    state.dagMode, state.dagFocusId, selectedJobId, [...state.dagExpandedNodes],
+    jobs.map(dagFields), lineageJobs.map(dagFields),
+  ]);
+  if (state.dagHandle && state.dagRunId === runId && state.dagRenderKey === key) return;
+
+  const picker = $("dagRecoverySelect");
+  picker.hidden = !lineageJobs.length;
   if (lineageJobs.length) {
     const options = [...lineageJobs].sort((a, b) => a.id.localeCompare(b.id)).map(j =>
-      new Option(`${j.id} · ${j.agent}${j.status === "done" ? "" : " · " + j.status}`, j.id));
+      new Option(`${jobCaption(j)} · ${j.agent}${j.status === "done" ? "" : " · " + j.status}`, j.id));
     picker.replaceChildren(new Option(`定位已恢复节点（${lineageJobs.length}）`, ""), ...options);
     picker.value = state.dagFocusId || "";
   }
@@ -729,22 +744,26 @@ function renderProcessTab(bundle) {
   state.dagHandle = renderLineageDag({
     host: $("lineageDagHost"),
     runId,
-    jobs: bundle.jobs || [],
+    jobs,
     lineageJobs,
     focusJobId: state.dagFocusId,
     mode: state.dagMode,
     expandedNodes: state.dagExpandedNodes,
     initialTransform: preserveTransform,
-    selectedJobId: state.drawerOpen && state.drawerRunId === runId ? state.drawerJobId : state.dagFocusId,
+    selectedJobId,
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
     onToggleExpand: (nodeId) => {
       state.dagTransform = state.dagHandle?.getTransform?.() || null;
       state.dagExpandedNodes.add(nodeId);
-      renderProcessTab(bundle);
+      renderActiveTab();
     },
   });
   if (state.dagFocusId && !preserveTransform) state.dagHandle.focusJob(state.dagFocusId);
+  state.dagRenderKey = key;
+}
 
+function renderProcessTab(bundle) {
+  renderProcessDag(bundle);
   renderSwimlanesChart({
     host: $("swimlanesHost"),
     tooltipEl,
@@ -763,11 +782,11 @@ function renderProcessTab(bundle) {
       <div class="divider-label" style="margin:10px 0 6px">Lock-Free Micro Kernel Pre-Screening (${micro.length})</div>
       <div class="table-scroll" style="max-height:170px">
         <table class="data-table">
-          <thead><tr><th>Micro ID</th><th>Agent</th><th>Status</th><th class="num">Geomean</th><th class="num">Regs</th><th>Spills</th><th>Ready</th></tr></thead>
+          <thead><tr><th>微基准主题 / ID</th><th>基础版本</th><th>实验类型</th><th>Agent</th><th>Status</th><th class="num">Geomean</th><th class="num">Regs</th><th>Spills</th><th>Ready</th></tr></thead>
           <tbody>
             ${micro.slice(0, 20).map((m) => `
               <tr>
-                <td class="mono">${escHtml(m.id)}</td>
+                ${experimentCells(m)}
                 <td>${escHtml(m.agent)}</td>
                 <td><span class="status-badge status-${escHtml(m.status)}">${escHtml(m.status)}</span></td>
                 <td class="num mono">${m.geomean_speedup != null ? `${Number(m.geomean_speedup).toFixed(3)}×` : "—"}</td>
@@ -785,26 +804,6 @@ function renderProcessTab(bundle) {
   }
 
   renderBoardPanel(bundle.summary.id);
-}
-
-function linkifyJobIds(text, bundle) {
-  const jobs = bundle.jobs || [];
-  const fullSet = new Set(jobs.map((j) => j.id));
-  const prefixMap = new Map();
-  jobs.forEach((j) => {
-    const p = j.id.slice(0, 6);
-    if (/^\d{6}$/.test(p) && !prefixMap.has(p)) prefixMap.set(p, j.id);
-  });
-
-  const escaped = escHtml(text);
-  // Linkify full HHMMSS-xxxxxx first, then standalone 6-digit job prefixes that match a real job in this run.
-  return escaped.replace(/\b(\d{6}-[0-9a-f]{6})\b|\b(\d{6})\b/g, (match, fullId, prefix6) => {
-    const target = fullId
-      ? (fullSet.has(fullId) ? fullId : null)
-      : (prefixMap.get(prefix6) || null);
-    if (!target) return match;
-    return `<button class="job-chip" data-open-job="${escHtml(target)}" title="查看 Job ${escHtml(target)}">${match}</button>`;
-  });
 }
 
 function renderBoardPanel(runId) {
@@ -829,13 +828,14 @@ function renderBoardPanel(runId) {
   sel.value = prevVal;
 
   const q = state.boardSearch.trim().toLowerCase();
+  const references = jobReferences(indexJobs(bundle), bundle?.micro);
   const msgs = (board.messages || []).filter((m) => {
     if (state.boardAgent && m.agent !== state.boardAgent) return false;
-    if (q && !String(m.text || "").toLowerCase().includes(q) && !String(m.agent || "").toLowerCase().includes(q)) return false;
-    return true;
+    return !q || `${m.text} ${m.agent}`.toLowerCase().includes(q)
+      || references.matches(m.text, q);
   });
 
-  $("boardMeta").textContent = `显示 ${Math.min(msgs.length, 200)} / ${board.total} 条协作消息 · Job ID 可直接点击跳转`;
+  $("boardMeta").textContent = `显示 ${Math.min(msgs.length, 200)} / ${board.total} 条协作消息 · 点击实验主题查看详情`;
 
   if (!msgs.length) {
     feed.innerHTML = `<div class="empty-state-sm">暂无匹配的协作板消息。</div>`;
@@ -852,7 +852,7 @@ function renderBoardPanel(runId) {
           <span class="board-agent mono" style="color:${col}">@${escHtml(m.agent || "agent")}</span>
           <span class="board-ts">${dt}</span>
         </div>
-        <div class="board-text">${linkifyJobIds(m.text || "", bundle)}</div>
+        <div class="board-text">${references.html(m.text)}</div>
       </div>
     `;
   }).join("");
@@ -869,9 +869,10 @@ function renderArchiveTab(bundle) {
   const runId = bundle.summary.id;
   const arch = bundle.archives?.[state.archiveTier];
   const sugHost = $("archiveSuggestionsHost");
-  archiveMatrix.render(arch, runId, state.archiveTier);
+  const jobs = indexJobs(bundle);
+  archiveMatrix.render(arch, runId, state.archiveTier, jobs);
 
-  const jobLink = id => `<button class="job-chip" data-open-job="${escHtml(id)}">${escHtml(id)}</button>`;
+  const jobLink = id => jobChip(jobs.get(id) || { id });
   const panel = (name, rows, renderRow) => !rows?.length ? "" : `
     <section class="suggestion-card">
       <h3>${name} <span>${rows.length}</span></h3>
@@ -896,6 +897,24 @@ function renderArchiveTab(bundle) {
   renderLeaderboardTable(bundle);
 }
 
+function experimentCells(job, flags = "") {
+  const subject = jobLabel(job);
+  const kind = experimentType(job);
+  return `<td class="lb-subject">
+    ${subject !== job.id ? `<strong title="${escHtml(jobCaption(job))}">${escHtml(subject)}</strong>` : ""}
+    <span class="mono">${escHtml(job.id)} ${flags}</span>
+  </td>
+  <td class="lb-meta mono" title="${escHtml(job.base_version)}">${escHtml(job.base_version || "—")}</td>
+  <td class="lb-meta" title="${escHtml(kind)}">${escHtml(kind || "—")}</td>`;
+}
+
+function sortValue(job, key) {
+  if (key === "title") return jobLabel(job);
+  if (key === "experiment_type") return experimentType(job) || null;
+  if (key === "base_version") return job.base_version || null;
+  return job[key];
+}
+
 function renderLeaderboardTable(bundle) {
   const runId = bundle.summary.id;
   const paretoSet = new Set(
@@ -915,7 +934,7 @@ function renderLeaderboardTable(bundle) {
     if (state.lbCertifiedOnly && !j.certified) return false;
     if (state.lbEnsembleOnly && !j.is_ensemble) return false;
     if (q) {
-      const hay = `${j.id} ${j.note || ""} ${(j.tags || []).join(" ")} ${j.agent}`.toLowerCase();
+      const hay = [jobCaption(j), j.title, j.experiment_type, j.note, ...(j.tags || []), j.agent].join(" ").toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -924,11 +943,12 @@ function renderLeaderboardTable(bundle) {
   const sk = state.lbSortKey;
   const dir = state.lbSortDir === "asc" ? 1 : -1;
   rows.sort((a, b) => {
-    const va = a[sk];
-    const vb = b[sk];
+    const va = sortValue(a, sk);
+    const vb = sortValue(b, sk);
     if (va == null && vb == null) return 0;
     if (va == null) return 1;
     if (vb == null) return -1;
+    if (sk === "base_version") return va.localeCompare(vb, undefined, { numeric: true }) * dir;
     if (typeof va === "string") return va.localeCompare(String(vb)) * dir;
     return (Number(va) - Number(vb)) * dir;
   });
@@ -938,7 +958,7 @@ function renderLeaderboardTable(bundle) {
 
   const tbody = $("leaderboardBody");
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="13" class="empty-state-sm">没有符合筛选条件的 Job。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="15" class="empty-state-sm">没有符合筛选条件的 Job。</td></tr>`;
     return;
   }
 
@@ -953,7 +973,7 @@ function renderLeaderboardTable(bundle) {
     return `
       <tr tabindex="0" data-open-job="${escHtml(j.id)}" data-job-id="${escHtml(j.id)}">
         <td class="mono" style="color:var(--text-muted)">${idx + 1}</td>
-        <td class="mono"><strong>${escHtml(j.id)}</strong> ${flags}</td>
+        ${experimentCells(j, flags)}
         <td><span class="status-badge status-${escHtml(j.status)}">${escHtml(j.status)}</span></td>
         <td class="mono">${escHtml(j.tier)}</td>
         <td class="mono">${escHtml(j.agent)}</td>
@@ -1192,7 +1212,7 @@ async function openJobDrawer(runId, jobId) {
   updateDrawerStepperButtons();
   if (!wasOpen) $("drawerCloseBtn")?.focus({ preventScroll: true });
 
-  $("drawerJobId").textContent = jobId;
+  renderDrawerSubject(indexJobs(state.runCache.get(runId)).get(jobId) || { id: jobId });
   $("drawerBadges").innerHTML = `<span class="badge">Loading...</span>`;
   $("drawerMeta").textContent = `Run: ${runId}`;
   $("drawerBody").innerHTML = `
@@ -1238,10 +1258,20 @@ function closeJobDrawer() {
   state.lastFocusEl = null;
 }
 
+function renderDrawerSubject(job) {
+  const kind = experimentType(job);
+  $("drawerExperiment").textContent = [
+    job.base_version && `基础版本 ${job.base_version}`, kind && `实验类型 ${kind}`,
+  ].filter(Boolean).join("  ·  ");
+  $("drawerJobTitle").textContent = job.subject || job.title || "";
+  $("drawerJobTitle").title = job.title || "";
+  $("drawerJobId").textContent = job.id;
+}
+
 function renderDrawerHeader(detail) {
   const j = detail.job;
   const prof = detail.agent_profile || state.runCache.get(state.drawerRunId)?.agent_profiles?.[j.agent] || null;
-  $("drawerJobId").textContent = j.id;
+  renderDrawerSubject(j);
   $("drawerBadges").innerHTML = `
     <span class="status-badge status-${escHtml(j.status)}">${escHtml(j.status)}</span>
     <span>${escHtml(j.tier)}</span>
@@ -1266,7 +1296,8 @@ function renderDrawerBody() {
   body.scrollTop = 0;
 
   if (state.drawerTab === "overview") {
-    renderDrawerOverview(body, detail, state.drawerRunId, (id) => openJobDrawer(state.drawerRunId, id));
+    renderDrawerOverview(body, detail, state.drawerRunId, (id) => openJobDrawer(state.drawerRunId, id),
+      state.runCache.get(state.drawerRunId));
   } else if (state.drawerTab === "profiler") {
     renderDrawerProfiler(body, detail);
   } else if (state.drawerTab === "patches") {
@@ -1540,11 +1571,19 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
   }
   if (!isStillValid()) return;
 
+  const jobs = indexJobs(state.runCache.get(ctx.runId), detail);
+  const baseLabel = (id, fallback) => {
+    const job = jobs.get(id);
+    if (!job?.title) return escHtml(fallback);
+    const speed = job.status === "done" && job.speedup != null ? ` · ${fmtMetric("speedup", job.speedup)}` : "";
+    return escHtml(`${jobCaption(job)}${speed}`);
+  };
+  const selectedLabel = baseLabel(payload.base_id, payload.base_label);
   const toolbar = `
     <div class="diff-toolbar">
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-        <select id="drawerBaseSelect" class="ctrl-select sm">
-          ${bases.map((b) => `<option value="${escHtml(b.id)}" ${b.id === ctx.baseId ? "selected" : ""}>${escHtml(b.label)}${b.has_source ? "" : " (无本地源码)"}</option>`).join("")}
+        <select id="drawerBaseSelect" class="ctrl-select sm" aria-label="选择对比版本" title="${selectedLabel}">
+          ${bases.map((b) => `<option value="${escHtml(b.id)}" ${b.id === ctx.baseId ? "selected" : ""}>${baseLabel(b.id, b.label)}${b.has_source ? "" : " (无本地源码)"}</option>`).join("")}
         </select>
         <div class="seg-control" id="drawerCodeModeToggle">
           <button class="seg-btn ${state.drawerCodeMode === "diff" ? "active" : ""}" data-cmode="diff">Unified Diff</button>
@@ -1561,18 +1600,18 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
   let viewerHtml = "";
   if (state.drawerCodeMode === "diff") {
     if (!payload.has_base_source) {
-      viewerHtml = `<div class="empty-state-sm">所选基线 (${escHtml(payload.base_label)}) 本地无源码文件，请切换其他基线或切到「完整源码」查看。</div>`;
+      viewerHtml = `<div class="empty-state-sm">所选基线 (${selectedLabel}) 本地无源码文件，请切换其他基线或切到「完整源码」查看。</div>`;
     } else if (!payload.diff_lines.length) {
       if (payload.source_equal === false || payload.comparison_complete === false) {
         const cmpN = payload.compared_lines || 20000;
         viewerHtml = `
           <div class="empty-state-sm">
-            <div>前 <strong>${cmpN.toLocaleString()}</strong> 行与 ${escHtml(payload.base_label)} 相同，但<strong>全文存在改动</strong>（大文件快速预览仅比对前缀）。</div>
+            <div>前 <strong>${cmpN.toLocaleString()}</strong> 行与 ${selectedLabel} 相同，但<strong>全文存在改动</strong>（大文件快速预览仅比对前缀）。</div>
             <div style="margin-top:10px;"><button class="btn-ghost" id="loadFullDiffBtn">计算完整 Diff</button></div>
           </div>
         `;
       } else {
-        viewerHtml = `<div class="empty-state-sm">与基线 ${escHtml(payload.base_label)} 源码完全一致（0 差异）。</div>`;
+        viewerHtml = `<div class="empty-state-sm">与基线 ${selectedLabel} 源码完全一致（0 差异）。</div>`;
       }
     } else {
       const partialNote = payload.comparison_complete === false
@@ -1832,18 +1871,19 @@ function bindEvents() {
   $("lbCertifiedOnly").addEventListener("change", (ev) => { state.lbCertifiedOnly = ev.target.checked; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });
   $("lbEnsembleOnly").addEventListener("change", (ev) => { state.lbEnsembleOnly = ev.target.checked; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });
 
-  $("leaderboardTable").querySelectorAll("th[data-sort]").forEach((th) => {
-    th.addEventListener("click", () => {
-      const k = th.getAttribute("data-sort");
+  const sortControls = $("leaderboardTable").querySelectorAll("thead [data-sort]");
+  sortControls.forEach((control) => {
+    control.addEventListener("click", () => {
+      const k = control.dataset.sort;
       if (k === "rank") return;
       if (state.lbSortKey === k) {
         state.lbSortDir = state.lbSortDir === "desc" ? "asc" : "desc";
       } else {
         state.lbSortKey = k;
-        state.lbSortDir = k === "id" || k === "agent" ? "asc" : "desc";
+        state.lbSortDir = ["title", "id", "agent", "base_version", "experiment_type"].includes(k) ? "asc" : "desc";
       }
-      $("leaderboardTable").querySelectorAll("th").forEach((h) => h.classList.remove("sorted-asc", "sorted-desc"));
-      th.classList.add(state.lbSortDir === "asc" ? "sorted-asc" : "sorted-desc");
+      sortControls.forEach((el) => el.classList.remove("sorted-asc", "sorted-desc"));
+      control.classList.add(state.lbSortDir === "asc" ? "sorted-asc" : "sorted-desc");
       renderLeaderboardTable(state.runCache.get(state.activeRunId));
     });
   });
@@ -1925,6 +1965,7 @@ function bindEvents() {
 
 // ------------------------------------------------------------ Bootstrap
 async function boot() {
+  $("dagLegend").innerHTML = dagLegendHtml();
   initTheme();
   bindEvents();
 

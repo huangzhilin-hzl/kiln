@@ -19,11 +19,17 @@ from .auth import auth_headers
 from .jobs import DuplicateJobError, JobManager, QueueLimitError
 
 
-class SubmitReq(BaseModel):
+class ProposalFields(BaseModel):
+    title: str = ""
+    base_version: str = ""
+    experiment_type: str = ""
+    note: str = ""
+
+
+class SubmitReq(ProposalFields):
     agent: str
     tier: str = "fast"
     source: str
-    note: str = ""
     parent_id: str | None = None
     parent_ids: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
@@ -43,10 +49,9 @@ class ComposePDReq(BaseModel):
     decode_job_id: str = Field(min_length=1)
 
 
-class MicroReq(BaseModel):
+class MicroReq(ProposalFields):
     agent: str
     source: str
-    note: str = ""
     snapshot_tag: str | None = None
     enable_ncu: bool | None = None
     enable_ptxas: bool | None = None
@@ -111,10 +116,9 @@ class CertifyReq(BaseModel):
     note: str = ""
 
 
-class PromoteReq(BaseModel):
+class PromoteReq(ProposalFields):
     target_tier: str = "slow"
     agent: str | None = None
-    note: str = ""
 
 
 def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
@@ -175,17 +179,7 @@ def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
     @app.post("/jobs")
     def submit(req: SubmitReq):
         try:
-            job = mgr.submit(
-                req.agent,
-                req.tier,
-                req.source,
-                req.note,
-                parent_id=req.parent_id,
-                parent_ids=req.parent_ids,
-                tags=req.tags,
-                force_trace=req.force_trace,
-                supersede=req.supersede,
-            )
+            job = mgr.submit(**req.model_dump())
         except KeyError as e:
             raise HTTPException(400, str(e))
         except QueueLimitError as e:
@@ -193,7 +187,7 @@ def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
         except DuplicateJobError as e:
             raise HTTPException(409, str(e))
         return {
-            "id": job.id,
+            **job.reference(),
             "tier": job.tier,
             "parent_id": job.parent_id,
             "parent_ids": job.parent_ids,
@@ -261,16 +255,7 @@ def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
     @app.post("/micro")
     def run_micro(req: MicroReq):
         try:
-            return micro.run_candidate(
-                req.agent,
-                req.source,
-                note=req.note,
-                snapshot_tag=req.snapshot_tag,
-                enable_ncu=req.enable_ncu,
-                enable_ptxas=req.enable_ptxas,
-                mode=req.mode,
-                timeout_s=req.timeout_s,
-            )
+            return micro.run_candidate(**req.model_dump())
         except ValueError as e:
             raise HTTPException(400, str(e))
 
@@ -329,12 +314,12 @@ def create_app(run: RunConfig, local_tiers: set[str] | None = None) -> FastAPI:
     @app.post("/jobs/{jid}/promote")
     def promote_job(jid: str, req: PromoteReq):
         try:
-            promoted = mgr.promote_job(jid, target_tier=req.target_tier, agent=req.agent, note=req.note)
+            promoted = mgr.promote_job(jid, **req.model_dump())
         except KeyError as e:
             raise HTTPException(404, str(e))
         except (ValueError, FileNotFoundError) as e:
             raise HTTPException(400, str(e))
-        return {"id": promoted.id, "tier": promoted.tier, "promoted_from": jid}
+        return {**promoted.reference(), "tier": promoted.tier, "promoted_from": jid}
 
     @app.get("/leaderboard")
     def leaderboard(tier: str = "slow", k: int = 10, sort_by: str = "speedup", pareto: bool = False):

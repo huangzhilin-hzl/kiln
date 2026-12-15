@@ -1,5 +1,6 @@
 // MAP-Elites archive, one result per tag and measured batch bucket.
 import { escHtml, fmtMetric } from "./charts.js";
+import { jobCaption, jobLabel } from "./job-labels.js";
 
 const PRIORITY_TAGS = [
   "moe", "mla", "kda", "humming", "fp8", "mxfp4", "pdl", "splitkv",
@@ -19,7 +20,8 @@ const score = (value) => fmtMetric("speedup", value);
 
 function result(job, value, count) {
   if (!job?.id || value == null || !Number.isFinite(Number(value))) return null;
-  return { id: job.id, agent: job.agent, value: Number(value), count };
+  const { id, title, subject, base_version, experiment_type, agent } = job;
+  return { id, title, subject, base_version, experiment_type, agent, value: Number(value), count };
 }
 
 function bucketResult(key, row, pool) {
@@ -128,32 +130,35 @@ function distribution(values, { min, max }) {
   </svg>`;
 }
 
-function columnHeader(col, matrix) {
+function columnHeader(col, matrix, jobs) {
   const best = col.best;
+  const winner = best && (jobs.get(best.id) || best);
   const title = col.key ? `${col.key} ${col.range}` : "Overall";
   return `<th scope="col" title="${escHtml(title)}"><div class="hm-column">
     <div class="hm-heading">${escHtml(col.label)} <span>${escHtml(col.range)}</span></div>
     ${best ? `<div class="hm-peak">
-      <button class="hm-peak-value" data-open-job="${escHtml(best.id)}" title="查看最优任务 ${escHtml(best.id)} · ${escHtml(best.agent)}">
+      <button class="hm-peak-value" data-open-job="${escHtml(best.id)}" title="${escHtml(jobCaption(winner))} · ${escHtml(best.agent)}">
         ${score(best.value)}
-        <span class="hm-job mono">
-          ${escHtml(best.id)} ${best.agent ? `<span>· ${escHtml(best.agent)}</span>` : ""}
+        <span class="hm-job">
+          ${winner.base_version ? `<span class="job-version">${escHtml(winner.base_version)}</span>` : ""}
+          <span class="job-name">${escHtml(jobLabel(winner))}</span>
           <svg aria-hidden="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 12 12 4M4 4h8v8"/></svg>
         </span>
+        <small class="hm-job-meta mono">${escHtml([winner.title && best.id, best.agent].filter(Boolean).join(" · "))}</small>
       </button>
       ${distribution(col.values, matrix)}
     </div>` : '<div class="hm-missing">未采样</div>'}
   </div></th>`;
 }
 
-function valueCell(col, scale, group) {
+function valueCell(col, scale, group, jobs) {
   const cell = group[0].cells[col.index];
   if (!cell) return '<td class="hm-missing" title="未采样">—</td>';
   const delta = cell.value - 1;
   const intensity = Math.abs(delta) / Math.max(0.01, 1 - scale.min, scale.max - 1);
   const tone = Math.abs(delta) < 0.002 ? "flat" : delta < 0 ? "loss" : "gain";
   const detail = group.length > 1 ? `${group.length} 个标签` : `${group[0].tag} · ${cell.count ?? "—"} 个候选`;
-  const title = `${detail} · ${col.label} ${score(cell.value)} · ${cell.id} ${cell.agent || ""}`;
+  const title = `${jobCaption(jobs.get(cell.id) || cell)} · ${cell.agent || ""} · ${detail} · ${col.label} ${score(cell.value)}`;
   return `<td><button class="hm-cell ${tone}" data-open-job="${escHtml(cell.id)}"
     style="--strength:${intensity.toFixed(3)}" title="${escHtml(title)}" aria-label="${escHtml(title)}">
     <span class="hm-bar" aria-hidden="true"></span>${score(cell.value)}
@@ -179,7 +184,7 @@ export function createArchiveMatrix(host, openJob) {
   const scales = document.querySelectorAll("#hmScaleToggle button");
   const status = document.getElementById("hmStatus");
   const expanded = new Set();
-  let matrix, archive, runId, tier, groups;
+  let matrix, archive, runId, tier, groups, jobs;
   let merge = true, showEmpty = false, globalScale = false;
 
   function draw() {
@@ -192,7 +197,7 @@ export function createArchiveMatrix(host, openJob) {
     const emptyNames = empty.map(col => `${col.label} ${col.range}`).join("、");
     const rowHtml = (group, i, child = false) => `<tr${child ? ' class="hm-child"' : ""}>
       <th scope="row">${rowLabel(group, i, expanded.has(group[0].key))}</th>
-      ${columns.map(col => valueCell(col, globalScale ? matrix : col, group)).join("")}
+      ${columns.map(col => valueCell(col, globalScale ? matrix : col, group, jobs)).join("")}
     </tr>`;
     const message = !archive ? "该 Tier 暂无归档数据" : query ? "没有匹配的标签" : "该 Tier 暂无子模块标签";
     host.innerHTML = `
@@ -207,7 +212,7 @@ export function createArchiveMatrix(host, openJob) {
               <input type="checkbox" role="switch" data-toggle="empty" ${showEmpty ? "checked" : ""}>显示 ${empty.length} 个空分桶
             </label>` : ""}
           </th>
-          ${columns.map(col => columnHeader(col, matrix)).join("")}
+          ${columns.map(col => columnHeader(col, matrix, jobs)).join("")}
         </tr></thead>
         <tbody>${groups.length ? groups.map((group, i) => {
           const children = group.length > 1 && expanded.has(group[0].key)
@@ -267,12 +272,13 @@ export function createArchiveMatrix(host, openJob) {
   ["mouseover", "mouseout", "focusin", "focusout"].forEach(type => host.addEventListener(type, highlight));
 
   return {
-    render(next, nextRun, nextTier) {
+    render(next, nextRun, nextTier, jobIndex = new Map()) {
       const changed = runId !== nextRun || tier !== nextTier;
       if (!changed && archive === next) return;
       runId = nextRun;
       tier = nextTier;
       archive = next;
+      jobs = jobIndex;
       matrix = buildMatrix(archive);
       document.getElementById("archiveSummary").textContent = archive?.total_done != null ? `已完成 ${archive.total_done} 个任务` : "";
       if (changed) {

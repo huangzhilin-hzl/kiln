@@ -247,7 +247,7 @@
             <div class="card-header wrap">
               <div>
                 <h2 class="card-title">候选演化谱系与 Ensemble 合流图 · Lineage DAG</h2>
-                <span class="card-subtitle">默认聚焦冠军近 3 跳谱系<span id="dagRecoveryLegend" hidden>紫色标记为恢复节点，仅用于追溯</span><span id="dagGestureHint"> · 拖拽平移 · Ctrl/⌘+滚轮缩放</span></span>
+                <span class="card-subtitle">悬停追溯上下游 · 点击查看方案与效果</span>
               </div>
               <div class="chart-toolbar">
                 <div class="seg-control" id="dagModeToggle">
@@ -266,6 +266,7 @@
                 </button>
               </div>
             </div>
+            <div class="dag-legend" id="dagLegend" role="group" aria-label="谱系图图例"></div>
             <div class="dag-stage" id="lineageDagHost"></div>
           </div>
 
@@ -289,13 +290,13 @@
               <div class="card-header wrap">
                 <div>
                   <h3 class="card-title">多 Agent 共享协作板 · Shared Board</h3>
-                  <span class="card-subtitle" id="boardMeta">消息中的 Job ID 自动转为可点击跳转芯片</span>
+                  <span class="card-subtitle" id="boardMeta">点击实验主题查看详情</span>
                 </div>
                 <div class="chart-toolbar">
                   <select id="boardAgentFilter" class="ctrl-select sm">
                     <option value="">全部 Agent</option>
                   </select>
-                  <input type="text" id="boardSearchInput" class="ctrl-input sm" placeholder="搜索消息 / Patch / Job ID..." />
+                  <input type="search" id="boardSearchInput" class="ctrl-input sm" placeholder="搜索消息 / 主题 / ID" />
                 </div>
               </div>
               <div class="board-feed" id="boardFeed"></div>
@@ -344,7 +345,7 @@
             <div class="card-header wrap">
               <div>
                 <h2 class="card-title">实验结果排行榜 · Interactive Leaderboard</h2>
-                <span class="card-subtitle" id="leaderboardCount">点击列标题排序 · 点击任意行打开详情抽屉</span>
+                <span class="card-subtitle" id="leaderboardCount">点击列头排序 · 点击行展开详情</span>
               </div>
               <div class="chart-toolbar">
                 <select id="lbTierFilter" class="ctrl-select sm"></select>
@@ -355,7 +356,7 @@
                   <option value="pending">运行/排队中</option>
                 </select>
                 <select id="lbAgentFilter" class="ctrl-select sm"><option value="">全部 Agent</option></select>
-                <input type="text" id="lbSearchInput" class="ctrl-input sm" placeholder="过滤 Note / Tag / ID..." />
+                <input type="search" id="lbSearchInput" class="ctrl-input sm" placeholder="主题 / 版本 / 类型 / ID" aria-label="搜索优化主题、基础版本、实验类型、备注、标签或 ID" />
                 <label class="chk-pill"><input type="checkbox" id="lbParetoOnly" /><span>仅 Pareto</span></label>
                 <label class="chk-pill"><input type="checkbox" id="lbCertifiedOnly" /><span>仅认证</span></label>
                 <label class="chk-pill"><input type="checkbox" id="lbEnsembleOnly" /><span>仅 Ensemble</span></label>
@@ -366,7 +367,12 @@
                 <thead>
                   <tr>
                     <th data-sort="rank">#</th>
-                    <th data-sort="id">Job ID</th>
+                    <th>
+                      <button type="button" data-sort="title">优化主题</button>
+                      <button type="button" data-sort="id" aria-label="按 Job ID 排序">ID</button>
+                    </th>
+                    <th data-sort="base_version">基础版本</th>
+                    <th data-sort="experiment_type">实验类型</th>
                     <th data-sort="status">状态</th>
                     <th data-sort="tier">Tier</th>
                     <th data-sort="agent">Agent</th>
@@ -432,9 +438,11 @@
     </main>
 
     <!-- Slide-Over / Dockable Job Inspector Drawer (3rd column when docked on >=1200px) -->
-    <aside class="inspector-drawer" id="inspectorDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerJobId" aria-hidden="true">
+    <aside class="inspector-drawer" id="inspectorDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerJobTitle drawerJobId" aria-hidden="true">
       <div class="drawer-header">
         <div class="drawer-title-block">
+          <div id="drawerExperiment"></div>
+          <div id="drawerJobTitle"></div>
           <div class="drawer-id-row">
             <span class="mono drawer-job-id" id="drawerJobId">—</span>
             <span id="drawerBadges" class="inline-badges"></span>

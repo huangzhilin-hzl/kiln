@@ -32,16 +32,20 @@ real traffic) without changing outputs.
   `kiln micro forward.py --snapshot <tag>` runs in an isolated GPU subprocess against captured
   cold-boot layer snapshots (`kiln micro-snapshots`), checks `ptxas` register spills, optional `--ncu`
   HBM/bank-conflict counters, and padded-row `NaN` safety before entering the `fast` queue.
-- `kiln submit forward.py --tier fast --note "Why: bottleneck hypothesis | Evidence: observation and source | Plan: specific change being tested" --wait`
+- Give each proposal a short `--title` naming the operation and change, including on `merge --submit` and `micro`.
+  Set `--base-version` to the starting version when known and `--experiment-type` to the test method (e.g. shadow, ablation, or production).
+  Keep job IDs, agent names, and measurements in the note. Use `--parent` or `checkout` for lineage.
+- `kiln submit forward.py --tier fast --base-version v44 --title "Fuse decode QK norm and RoPE" --experiment-type shadow --note "Why: bottleneck hypothesis | Evidence: observation and source | Plan: specific change being tested" --wait`
   Cite a concrete pre-submit observation (e.g. job or micro ID with metric and units, or code location with an operation count). Label estimates and untested hypotheses explicitly.
   fast tier = quick non-DSPARK replay with two-stage screening and conditional kernel profiling
   (`--trace` to force a profiler trace, `--supersede` to cancel older queued jobs from you).
-- `kiln submit forward.py --tier mid --note "..." --wait`
+- `kiln submit forward.py --tier mid --title "<short title>" --note "..." --wait`
   mid tier (if configured) = shared DSPARK server fast replay returning per-request `itl_p50_ms`,
   `itl_p90_ms`, `interactivity_p90`, `output_tput`, `spec_accept_length`, and `spec_accept_rate`
   without the full AgentX duration; check rankings with `kiln leaderboard --tier mid --sort spec_accept_rate`
   or `--sort itl_p90_ms`.
-- `kiln promote <mid_job_id> --to-tier slow --note "..."` (or `kiln submit forward.py --tier slow --note "..." --wait`)
+- `kiln promote <mid_job_id> --to-tier slow --note "..."` keeps the base version, title, and experiment type unless overridden.
+  For a direct submission, use the fast-tier command with `--tier slow`.
   slow tier = full AgentX + DSPARK verification. Only promote clear `fast`/`mid` winners to `slow`.
 - `kiln status` shows each tier's queue depth and median job time. Pick the less-loaded tier when sensible.
 - `kiln hw` (or `HARDWARE.md` / `hw_profile.json` if present) shows measured HBM/GEMM/MoE/NCCL roofline ceilings for this node.

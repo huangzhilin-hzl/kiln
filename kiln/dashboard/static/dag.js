@@ -1,6 +1,31 @@
 // Interactive SVG Lineage & Ensemble DAG renderer with Champion Focus, Semantic Zoom, Ghost Parents & Scroll Guard
 
-import { escHtml } from "./charts.js";
+import { fitSvgLabel } from "./charts.js";
+import { escHtml, experimentType, jobCaption, jobLabel } from "./job-labels.js";
+
+const GAIN = 1.05;
+const HIGH_GAIN = 1.15;
+const MERGE_GAIN = 1.12;
+
+export function dagLegendHtml() {
+  return `<div class="dag-key">
+    <b>相对基线</b>
+    <span><i style="--ink:var(--text-muted)"></i>&lt; 1.00×</span>
+    <span><i style="--ink:var(--accent-cyan)"></i>1.00× 起</span>
+    <span><i style="--ink:var(--accent-emerald)"></i>${GAIN}× 起</span>
+    <span><i style="--ink:var(--accent-amber)"></i>${HIGH_GAIN}× 起（合并 ${MERGE_GAIN}× 起）</span>
+    <span><i style="--ink:var(--accent-rose)"></i>未完成或异常</span>
+  </div>
+  <div class="dag-key">
+    <b>节点与连线</b>
+    <span><em>★</em>多父合并</span>
+    <span><em>✓</em>已认证</span>
+    <span title="从历史记录恢复的节点，仅用于追溯，未计入排行榜"><i class="key-recovered"></i>历史恢复</span>
+    <span><i class="key-selected"></i>已选中</span>
+    <span><i class="key-merge"></i>合并连线</span>
+    <span><i class="key-ghost"></i>未展示的父节点</span>
+  </div>`;
+}
 
 function recoveryLabel(job, outsideView) {
   const fromLog = job.recovery_type === "log_summary";
@@ -14,7 +39,7 @@ function recoveryLabel(job, outsideView) {
   let sub = `${job.agent} · ${fromLog ? "日志摘要" : "已恢复"}`;
   if (job.parent_ids_known === false) sub = `${source} · 上游未知`;
   if (outsideView) sub = `视角外 · ${source}`;
-  const tooltip = `${job.id} · ${job.agent} · 从${source}恢复 · ${upstream} · ${value} (${job.status}) · 仅用于谱系`;
+  const tooltip = `${jobCaption(job)} · ${job.agent} · 从${source}恢复 · ${upstream} · ${value} (${job.status}) · 仅用于谱系`;
   return { value, sub, tooltip };
 }
 
@@ -31,14 +56,11 @@ function nodeAccent(job) {
   if (job.status !== "done") {
     return { border: "var(--accent-rose)", fill: "var(--accent-rose-soft)", text: "var(--accent-rose)" };
   }
-  const sp = Number(job.speedup || 1.0);
-  if (job.is_ensemble && sp >= 1.12) {
+  const sp = Number(job.speedup ?? 1.0);
+  if (sp >= (job.is_ensemble ? MERGE_GAIN : HIGH_GAIN)) {
     return { border: "var(--accent-amber)", fill: "var(--accent-amber-soft)", text: "var(--accent-amber-text, var(--accent-amber))" };
   }
-  if (sp >= 1.15) {
-    return { border: "var(--accent-amber)", fill: "var(--accent-amber-soft)", text: "var(--accent-amber-text, var(--accent-amber))" };
-  }
-  if (sp >= 1.05) {
+  if (sp >= GAIN) {
     return { border: "var(--accent-emerald)", fill: "var(--accent-emerald-soft)", text: "var(--accent-emerald-text, var(--accent-emerald))" };
   }
   if (sp >= 1.0) {
@@ -325,10 +347,14 @@ export function renderLineageDag({
   });
 
   // Assign coordinates
-  const nodeW = recoveredIds.size ? 168 : 156;
-  const nodeH = 56;
-  const colGap = 218;
-  const rowGap = 72;
+  const hasMeta = [...nodes.values()].some(n => {
+    const ref = n._ghost ? byId.get(n._refId) : n;
+    return ref?.base_version || ref?.experiment_type;
+  });
+  const nodeW = hasMeta ? 196 : 176;
+  const nodeH = hasMeta ? 74 : 56;
+  const colGap = nodeW + 42;
+  const rowGap = nodeH + 16;
   const pos = new Map();
 
   sortedDepths.forEach((d, cIdx) => {
@@ -361,18 +387,30 @@ export function renderLineageDag({
     return `<path class="dag-edge ${e.isMerge ? "is-merge" : ""}" data-from="${escHtml(e.from)}" data-to="${escHtml(e.to)}" d="M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}" stroke="${stroke}" ${dash} stroke-width="${e.isMerge ? 1.7 : 1.3}" opacity="${e.ghost ? 0.55 : (e.isMerge ? 0.72 : 0.65)}" />`;
   }).join("");
 
+  const titleFont = "600 12px system-ui, sans-serif";
+  const subFont = "10.5px system-ui, sans-serif";
+  const metaFont = "550 11px system-ui, sans-serif";
   const nodeEls = [...nodes.entries()].map(([id, job]) => {
     const p = pos.get(id);
     const acc = nodeAccent(job);
     const isSel = selectedJobId && id === selectedJobId;
     const refId = job._ghost ? job._refId : id;
-    const recovered = recoveredIds.has(refId) ? recoveryLabel(byId.get(refId), job._ghost) : null;
-    const title = id === "__baseline__"
-      ? "Baseline"
-      : (job._ghost ? job._refId.slice(0, 13) : (job._folded ? `+${job._count} parents` : id.slice(0, 13)));
+    const refJob = byId.get(refId) || { id: refId };
+    const recovered = recoveredIds.has(refId) ? recoveryLabel(refJob, job._ghost) : null;
+    const special = id === "__baseline__" ? "Baseline" : (job._folded ? `另有 ${job._count} 个父任务` : "");
+    const tooltip = recovered?.tooltip || special || jobCaption(refJob);
     const spText = recovered?.value ?? (job._folded ? "展开" : (job.speedup != null ? `${Number(job.speedup).toFixed(3)}×` : (job._ghost ? "missing" : job.status)));
     const sub = recovered?.sub ?? (id === "__baseline__" || job._ghost || job._folded ? job.agent : `${job.agent} · ${job.tier}`);
     const flags = `${job.is_ensemble ? "★" : ""}${job.certified && (!recovered || job.status === "done") ? "✓" : ""}`;
+    const version = refJob.base_version || "";
+    const kind = experimentType(refJob);
+    const showMeta = !!(version || kind);
+    const titleY = showMeta ? 41 : nodeH / 2 - 7;
+    const title = fitSvgLabel(special || jobLabel(refJob), nodeW - 20 - (!showMeta && flags ? 28 : 0), titleFont);
+    const metaWidth = nodeW - 20 - (flags ? 28 : 0);
+    const versionWidth = version ? Math.min(kind ? 66 : metaWidth, 12 + version.length * 7) : 0;
+    const typeX = version ? 10 + versionWidth + 7 : 10;
+    const subtitle = fitSvgLabel(sub, nodeW - 26 - Math.max(56, spText.length * 7), subFont);
     const dashAttr = acc.dashed ? `stroke-dasharray="4 3"` : "";
     const strokeW = isSel ? 2.6 : (job.is_ensemble ? 2 : 1.4);
     const strokeCol = isSel ? "var(--accent-cyan)" : acc.border;
@@ -380,12 +418,15 @@ export function renderLineageDag({
       <g class="dag-node ${isSel ? "selected" : ""}${recovered ? " recovered" : ""}" data-id="${escHtml(id)}" transform="translate(${p.x},${p.y})">
         <rect width="${nodeW}" height="${nodeH}" rx="9" fill="var(--bg-panel)" stroke="${strokeCol}" stroke-width="${strokeW}" ${dashAttr} />
         <rect width="${nodeW}" height="${nodeH}" rx="9" fill="${acc.fill}" />
-        ${recovered ? `<title>${escHtml(recovered.tooltip)}</title>
-          <rect x="3" y="7" width="3" height="${nodeH - 14}" rx="1.5" fill="var(--accent-violet-text)" />` : ""}
-        <text class="dag-lbl-id" x="10" y="21" fill="var(--text-primary)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700">${escHtml(title)}</text>
-        <text class="dag-lbl-sp" x="${nodeW - 10}" y="21" text-anchor="end" fill="${acc.text}" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700">${escHtml(spText)}</text>
-        <text class="dag-lbl-sub" x="10" y="40" fill="var(--text-secondary)" font-size="10.5">${escHtml(sub.slice(0, 19))}</text>
-        ${flags ? `<text class="dag-lbl-flag" x="${nodeW - 10}" y="40" text-anchor="end" fill="var(--accent-amber-text, var(--accent-amber))" font-size="11">${flags}</text>` : ""}
+        <title>${escHtml(tooltip)}</title>
+        ${recovered ? `<rect x="3" y="7" width="3" height="${nodeH - 14}" rx="1.5" fill="var(--accent-violet-text)" />` : ""}
+        ${version ? `<rect x="10" y="7" width="${versionWidth}" height="16" rx="4" fill="var(--border)" />
+          <text class="dag-version" x="${10 + versionWidth / 2}" y="19" text-anchor="middle" fill="var(--text-primary)" style="font:${metaFont}">${escHtml(fitSvgLabel(version, versionWidth - 6, metaFont))}</text>` : ""}
+        ${kind ? `<text class="dag-type" x="${typeX}" y="19" fill="var(--text-secondary)" style="font:${metaFont}">${escHtml(fitSvgLabel(kind, metaWidth - typeX + 10, metaFont))}</text>` : ""}
+        <text class="dag-lbl-id" x="10" y="${titleY}" fill="var(--text-primary)" style="font:${titleFont}">${escHtml(title)}</text>
+        ${flags ? `<text class="dag-lbl-flag" x="${nodeW - 10}" y="${showMeta ? 19 : titleY}" text-anchor="end" fill="var(--accent-amber-text)" font-size="11">${flags}</text>` : ""}
+        <text class="dag-lbl-sub" x="10" y="${titleY + 20}" fill="var(--text-secondary)" style="font:${subFont}">${escHtml(subtitle)}</text>
+        <text class="dag-lbl-sp" x="${nodeW - 10}" y="${titleY + 20}" text-anchor="end" fill="${acc.text}" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700">${escHtml(spText)}</text>
       </g>
     `;
   }).join("");
@@ -400,7 +441,9 @@ export function renderLineageDag({
 
   host.innerHTML = `
     <svg class="kiln-svg" id="lineageSvg" xmlns="http://www.w3.org/2000/svg">
-      <g id="dagViewport" data-lod="detail">${edgeEls}${nodeEls}</g>
+      <g id="dagViewport" data-lod="detail" class="${edges.length > 240 ? "dense" : ""}">
+        ${edgeEls}${nodeEls}
+      </g>
     </svg>
     <div class="dag-hud-left" id="dagWheelHint">拖拽平移 · Ctrl/⌘+滚轮或点击画布激活缩放</div>
     <div class="dag-hud-right">${escHtml(shownNote)}</div>
@@ -415,13 +458,18 @@ export function renderLineageDag({
   let ty = 0;
   let wheelArmed = false;
 
-  const updateLod = () => {
-    const lod = scale < 0.48 ? "macro" : (scale < 0.78 ? "mid" : "detail");
-    vp.setAttribute("data-lod", lod);
-  };
   const applyTransform = () => {
     vp.setAttribute("transform", `translate(${tx.toFixed(1)},${ty.toFixed(1)}) scale(${scale.toFixed(3)})`);
-    updateLod();
+    const lod = scale < 0.48 ? "macro" : (scale < 0.78 ? "mid" : "detail");
+    if (vp.dataset.lod !== lod) vp.dataset.lod = lod;
+  };
+  let frame = 0;
+  const requestTransform = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      applyTransform();
+    });
   };
   const fit = () => {
     const cw = host.clientWidth || 720;
@@ -450,16 +498,14 @@ export function renderLineageDag({
     fit();
   }
 
-  const zoomAtCenter = (factor) => {
-    const cw = host.clientWidth || 720;
-    const ch = host.clientHeight || 420;
-    const mx = cw / 2;
-    const my = ch / 2;
+  const zoom = (factor, mx = host.clientWidth / 2, my = host.clientHeight / 2) => {
     const newScale = Math.min(2.4, Math.max(0.22, scale * factor));
+    if (newScale === scale) return;
     tx = mx - (mx - tx) * (newScale / scale);
     ty = my - (my - ty) * (newScale / scale);
     scale = newScale;
-    applyTransform();
+    requestTransform();
+    scheduleHighlight();
   };
 
   // Drag pan + scroll-guard activation
@@ -471,11 +517,13 @@ export function renderLineageDag({
     if (wheelHint) wheelHint.textContent = "滚轮缩放已激活（移出画布自动释放页面滚动）";
     if (ev.target.closest(".dag-node")) return;
     dragging = true;
+    clearHighlight();
     lastX = ev.clientX;
     lastY = ev.clientY;
   });
   host.addEventListener("mouseleave", () => {
     wheelArmed = false;
+    clearHighlight();
     if (wheelHint) wheelHint.textContent = "拖拽平移 · Ctrl/⌘+滚轮或点击画布激活缩放";
   }, { signal });
   window.addEventListener("mousemove", (ev) => {
@@ -484,22 +532,22 @@ export function renderLineageDag({
     ty += ev.clientY - lastY;
     lastX = ev.clientX;
     lastY = ev.clientY;
-    applyTransform();
+    requestTransform();
   }, { signal });
-  window.addEventListener("mouseup", () => { dragging = false; }, { signal });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    scheduleHighlight();
+  }, { signal });
 
   svg.addEventListener("wheel", (ev) => {
-    if (!wheelArmed && !ev.ctrlKey && !ev.metaKey) return; // Never hijack normal page scroll!
+    if ((!wheelArmed && !ev.ctrlKey && !ev.metaKey) || !ev.deltaY) return;
     ev.preventDefault();
-    const factor = ev.deltaY < 0 ? 1.14 : 0.88;
+    // A trackpad emits many small deltas per gesture. Keep opposite deltas reversible.
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? svg.clientHeight : 1;
+    const delta = Math.max(-160, Math.min(160, ev.deltaY * unit));
     const rect = svg.getBoundingClientRect();
-    const mx = ev.clientX - rect.left;
-    const my = ev.clientY - rect.top;
-    const newScale = Math.min(2.4, Math.max(0.22, scale * factor));
-    tx = mx - (mx - tx) * (newScale / scale);
-    ty = my - (my - ty) * (newScale / scale);
-    scale = newScale;
-    applyTransform();
+    zoom(Math.exp(-delta * 0.0013), ev.clientX - rect.left, ev.clientY - rect.top);
   }, { passive: false });
 
   // Highlight ancestor + descendant subgraph on hover
@@ -522,25 +570,52 @@ export function renderLineageDag({
     return set;
   }
 
-  const allNodeEls = [...svg.querySelectorAll(".dag-node")];
-  const allEdgeEls = [...svg.querySelectorAll(".dag-edge")];
+  const allNodeEls = svg.querySelectorAll(".dag-node");
+  const allEdgeEls = svg.querySelectorAll(".dag-edge");
+  let highlightedId = null;
+  let hoverTimer;
+
+  function highlight(id) {
+    if (id === highlightedId) return;
+    highlightedId = id;
+    const sub = id ? collectSubgraph(id) : null;
+    vp.classList.toggle("tracing", !!sub);
+    allNodeEls.forEach(n => {
+      n.classList.toggle("trace-root", n.dataset.id === id);
+      n.classList.toggle("dimmed", !!sub && !sub.has(n.dataset.id));
+    });
+    allEdgeEls.forEach(e => {
+      const { from, to } = e.dataset;
+      e.classList.toggle("highlighted", !!sub && sub.has(from) && sub.has(to));
+      e.classList.toggle("direct", from === id || to === id);
+    });
+  }
+
+  // Resolve the final target once, even if the pointer crossed many nodes and gaps.
+  function scheduleHighlight() {
+    clearTimeout(hoverTimer);
+    if (dragging) return;
+    hoverTimer = setTimeout(() => {
+      highlight(vp.querySelector(".dag-node:hover")?.dataset.id || null);
+    }, 130);
+  }
+  function clearHighlight() {
+    clearTimeout(hoverTimer);
+    highlight(null);
+  }
+  svg.addEventListener("mousemove", scheduleHighlight);
+  window.addEventListener("blur", () => {
+    dragging = false;
+    clearHighlight();
+  }, { signal });
+  signal.addEventListener("abort", () => {
+    clearTimeout(hoverTimer);
+    cancelAnimationFrame(frame);
+  });
 
   allNodeEls.forEach((el) => {
     const id = el.getAttribute("data-id");
     const job = nodes.get(id);
-    el.addEventListener("mouseenter", () => {
-      const sub = collectSubgraph(id);
-      allNodeEls.forEach((n) => n.classList.toggle("dimmed", !sub.has(n.getAttribute("data-id"))));
-      allEdgeEls.forEach((e) => {
-        const hit = sub.has(e.getAttribute("data-from")) && sub.has(e.getAttribute("data-to"));
-        e.classList.toggle("dimmed", !hit);
-        e.classList.toggle("highlighted", hit);
-      });
-    });
-    el.addEventListener("mouseleave", () => {
-      allNodeEls.forEach((n) => n.classList.remove("dimmed"));
-      allEdgeEls.forEach((e) => { e.classList.remove("dimmed"); e.classList.remove("highlighted"); });
-    });
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (job?._folded) {
@@ -556,8 +631,8 @@ export function renderLineageDag({
   return {
     fit,
     focusJob,
-    zoomIn: () => zoomAtCenter(1.22),
-    zoomOut: () => zoomAtCenter(0.82),
+    zoomIn: () => zoom(1.22),
+    zoomOut: () => zoom(1 / 1.22),
     getTransform: () => ({ scale, tx, ty }),
     destroy: () => host._kilnAbort?.abort(),
   };

@@ -25,7 +25,7 @@ def _agent(a) -> str:
 
 
 def _print(x) -> None:
-    print(json.dumps(x, indent=2))
+    print(json.dumps(x, indent=2, ensure_ascii=False))
 
 
 def cmd_serve(a):
@@ -149,10 +149,22 @@ def _wait_for_job(jid: str) -> dict:
         time.sleep(2)
 
 
+def _add_proposal_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--base-version", default="", help="version this experiment builds on (e.g. v44)")
+    parser.add_argument("--title", default="", help="short optimization topic for the leaderboard")
+    parser.add_argument("--experiment-type", default="", help="experiment type (e.g. shadow or ablation)")
+    parser.add_argument("--note", default="")
+
+
+def _proposal_metadata(a: argparse.Namespace) -> dict[str, str]:
+    return {"title": a.title, "base_version": a.base_version, "experiment_type": a.experiment_type}
+
+
 def cmd_submit(a):
     src = open(a.file).read()
+    payload = {"agent": _agent(a), "source": src, **_proposal_metadata(a), "note": a.note}
     if a.tier == "micro":
-        r = http.post(f"{_url()}/micro", json={"agent": _agent(a), "source": src, "note": a.note})
+        r = http.post(f"{_url()}/micro", json=payload)
         r.raise_for_status()
         _print(r.json())
         return
@@ -160,7 +172,7 @@ def cmd_submit(a):
     if not parent_ids:
         parent_ids = _read_checkout_lineage(a.file)
     tags = [x.strip() for x in (a.tags or "").split(",") if x.strip()]
-    payload: dict = {"agent": _agent(a), "tier": a.tier, "source": src, "note": a.note}
+    payload["tier"] = a.tier
     if parent_ids:
         payload["parent_id"] = parent_ids[0]
         payload["parent_ids"] = parent_ids
@@ -246,6 +258,9 @@ def cmd_checkout(a):
     _write_checkout_meta(out, [a.id], sha256=data.get("source_sha256"), tags=data.get("tags"))
     _print({
         "id": data["id"],
+        "title": data.get("title", ""),
+        "base_version": data.get("base_version", ""),
+        "experiment_type": data.get("experiment_type", ""),
         "tier": data["tier"],
         "agent": data["agent"],
         "tags": data.get("tags", []),
@@ -350,6 +365,7 @@ def cmd_merge(a):
                 "agent": _agent(a),
                 "tier": a.tier,
                 "source": data["source"],
+                **_proposal_metadata(a),
                 "note": note,
                 "parent_id": data["parent_ids"][0],
                 "parent_ids": data["parent_ids"],
@@ -375,6 +391,7 @@ def cmd_micro(a):
         res = runner.run_candidate(
             _agent(a),
             src,
+            **_proposal_metadata(a),
             note=a.note,
             snapshot_tag=a.snapshot,
             enable_ncu=True if a.ncu else None,
@@ -386,6 +403,7 @@ def cmd_micro(a):
         payload = {
             "agent": _agent(a),
             "source": src,
+            **_proposal_metadata(a),
             "note": a.note,
             "snapshot_tag": a.snapshot,
             "enable_ncu": True if a.ncu else None,
@@ -401,7 +419,10 @@ def cmd_micro(a):
     if a.promote_fast and res.get("ready_for_fast"):
         parent_ids = _read_checkout_lineage(a.file)
         target_tier = getattr(a, "promote_tier", None) or "fast"
-        sub_payload: dict = {"agent": _agent(a), "tier": target_tier, "source": src, "note": a.note or f"micro:{res['id']}"}
+        sub_payload: dict = {
+            "agent": _agent(a), "tier": target_tier, "source": src,
+            **_proposal_metadata(a), "note": a.note or f"micro:{res['id']}",
+        }
         if parent_ids:
             sub_payload["parent_id"] = parent_ids[0]
             sub_payload["parent_ids"] = parent_ids
@@ -469,7 +490,7 @@ _DIFFUSION_LEADERBOARD_KEYS = (
 def _format_diffusion_leaderboard(rows: list[dict]) -> str:
     header = (
         f"{'ID':<14} {'AGENT':<10} {'SPEEDUP':>8} {'E2E(s)':>8} {'STEP(ms)':>9} "
-        f"{'FPS':>7} {'RTF':>7} {'COS':>7} {'SSIM':>7} {'PSNR':>7}  NOTE"
+        f"{'FPS':>7} {'RTF':>7} {'COS':>7} {'SSIM':>7} {'PSNR':>7}  BASE | TITLE / NOTE | TYPE"
     )
     lines = [header, "-" * len(header)]
     for row in rows:
@@ -488,7 +509,8 @@ def _format_diffusion_leaderboard(rows: list[dict]) -> str:
             f"{_fmt(row.get('latent_cosine'), '{:.4f}'):>7} "
             f"{_fmt(row.get('ssim'), '{:.4f}'):>7} "
             f"{_fmt(row.get('psnr_db'), '{:.1f}'):>7}  "
-            f"{str(row.get('note', ''))[:40]}"
+            f"{row.get('base_version') or '-'} | {str(row.get('title') or row.get('note', ''))[:40]} | "
+            f"{row.get('experiment_type') or '-'}"
         )
     return "\n".join(lines)
 
@@ -557,7 +579,7 @@ def cmd_promote(a):
         for jid in target_ids:
             r = http.post(
                 f"{_url()}/jobs/{jid}/promote",
-                json={"target_tier": a.to_tier, "agent": a.agent, "note": a.note},
+                json={"target_tier": a.to_tier, "agent": a.agent, **_proposal_metadata(a), "note": a.note},
             )
             r.raise_for_status()
             promoted.append(r.json())
@@ -1099,7 +1121,8 @@ def main(argv=None):
 
     s = sp.add_parser("submit", help="submit a candidate forward.py")
     s.add_argument("file"); s.add_argument("--tier", default="fast")
-    s.add_argument("--note", default=""); s.add_argument("--agent")
+    _add_proposal_args(s)
+    s.add_argument("--agent")
     s.add_argument("--parent", help="parent job id(s), comma-separated (auto-read from .kiln_checkout.json if omitted)")
     s.add_argument("--tags", help="comma-separated submodule/regime tags")
     s.add_argument("--trace", action="store_true", help="force full repeats + kernel trace even under fast screening")
@@ -1143,7 +1166,7 @@ def main(argv=None):
     s.add_argument("--allow-overlap", action="store_true", help="merge even if static patch targets overlap")
     s.add_argument("--submit", action="store_true", help="immediately submit merged candidate")
     s.add_argument("--tier", default="fast")
-    s.add_argument("--note", default="")
+    _add_proposal_args(s)
     s.add_argument("--agent")
     s.add_argument("--wait", action="store_true")
     s.set_defaults(f=cmd_merge)
@@ -1160,7 +1183,7 @@ def main(argv=None):
     s.add_argument("--promote-fast", action="store_true", help="auto-submit to fast tier if micro passes ready_for_fast")
     s.add_argument("--promote-tier", default="fast", help="target tier for --promote-fast (e.g. fast_prefill, fast_decode)")
     s.add_argument("--wait", action="store_true", help="wait for fast-tier job when --promote-fast is set")
-    s.add_argument("--note", default="")
+    _add_proposal_args(s)
     s.add_argument("--agent")
     s.set_defaults(f=cmd_micro)
     s = sp.add_parser("micro-snapshots", help="list cold-boot captured tensor snapshots available for `kiln micro`")
@@ -1207,7 +1230,7 @@ def main(argv=None):
     s.add_argument("--to-tier", default="slow")
     s.add_argument("--sort", default="speedup")
     s.add_argument("--agent")
-    s.add_argument("--note", default="")
+    _add_proposal_args(s)
     s.add_argument("-c", "--config", help="source YAML config for --write-official-config")
     s.add_argument("--write-official-config", metavar="OUT_YAML",
                    help="write an official submission_valid=true (>=900s, unsafe_override=false) YAML config")

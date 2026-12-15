@@ -612,6 +612,10 @@ html, body {
 
 .job-chip {
   display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+  vertical-align: middle;
   align-items: center;
   gap: 4px;
   padding: 1px 6px;
@@ -619,13 +623,28 @@ html, body {
   background: var(--accent-cyan-soft);
   color: var(--accent-cyan-text);
   border: 1px solid rgba(6, 182, 212, 0.3);
-  font-family: "JetBrains Mono", "SF Mono", monospace;
+  font-family: var(--font-sans, inherit);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   transition: all 0.12s ease;
 }
 
+.job-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.job-chip > .job-name + span { flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.job-version {
+  flex-shrink: 0;
+  max-width: min(30%, 8em);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 500 0.95em var(--font-mono, "JetBrains Mono", monospace);
+  color: var(--text-secondary);
+}
+.board-text .job-chip, .basis-row .job-chip { max-width: min(100%, 20em); }
 .job-chip:hover {
   background: rgba(6, 182, 212, 0.25);
   transform: translateY(-1px);
@@ -977,6 +996,14 @@ svg.kiln-svg { width: 100%; height: 100%; display: block; overflow: visible; }
   border-bottom: 1px solid var(--border);
 }
 
+.tt-job { min-width: 0; overflow-wrap: anywhere; }
+.tt-job small { display: block; font-size: 10.5px; margin-top: 2px; }
+.tt-job strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .tt-grid {
   display: grid;
   grid-template-columns: auto 1fr;
@@ -998,15 +1025,33 @@ svg.kiln-svg { width: 100%; height: 100%; display: block; overflow: visible; }
 }
 
 /* Lineage DAG */
-#dagRecoveryLegend {
-  margin-left: 12px;
-  padding-left: 7px;
-  border-left: 3px solid var(--accent-violet-text);
-  color: var(--text-secondary);
+.dag-legend, .dag-key, .dag-key span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
 }
+.dag-legend {
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  gap: 8px 28px;
+  justify-content: space-between;
+}
+.dag-key { gap: 6px 14px; }
+.dag-key b { color: var(--text-primary); font-weight: 600; }
+.dag-key span { gap: 5px; white-space: nowrap; flex-wrap: nowrap; }
+.dag-key i { width: 9px; height: 9px; border-radius: 3px; background: var(--ink); }
+.dag-key em { font: 600 13px var(--font-sans, system-ui, sans-serif); color: var(--accent-amber-text); }
+.dag-key .key-recovered { width: 3px; height: 12px; background: var(--accent-violet-text); }
+.dag-key .key-selected { width: 13px; height: 10px; border: 2px solid var(--accent-cyan); }
+.dag-key .key-merge, .dag-key .key-ghost { width: 16px; height: 0; border-radius: 0; border-top: 2px solid var(--accent-amber); }
+.dag-key .key-ghost { border-top: 2px dashed var(--text-muted); }
 #dagRecoverySelect { width: 183px; }
 /* Keep the inspector above a maximized graph, including when docked. */
 #panel-process .panel-card.stage-maximized { z-index: 25; }
+#panel-process .stage-maximized .dag-stage { min-height: 0; }
 @media (min-width: 1200px) {
   .inspector-docked #panel-process .panel-card.stage-maximized { right: 494px; }
 }
@@ -1018,20 +1063,33 @@ svg.kiln-svg { width: 100%; height: 100%; display: block; overflow: visible; }
   overflow: hidden;
   position: relative;
   cursor: grab;
+  user-select: none;
 }
 
 .dag-stage:active { cursor: grabbing; }
 
-.dag-node { cursor: pointer; transition: opacity 0.14s ease; }
-.dag-node.dimmed, .dag-edge.dimmed { opacity: 0.14; }
-.dag-edge { fill: none; transition: opacity 0.14s ease, stroke-width 0.14s ease; }
-.dag-edge.highlighted { stroke-width: 2.6 !important; opacity: 1 !important; }
+.dag-node { cursor: pointer; }
+.dag-node text, .dag-node rect:not(:first-child) { pointer-events: none; }
+/* Keep the solid backing so crossing edges cannot obscure a muted label. */
+.dag-node.dimmed > rect:first-child { stroke-opacity: 0.35; }
+.dag-node.dimmed > :not(:first-child) { opacity: 0.35; }
+.dag-node.trace-root rect:first-child { stroke: var(--text-primary); stroke-width: 2.6; }
+.dag-edge { pointer-events: none; fill: none; }
+.tracing .dag-edge:not(.highlighted) { opacity: 0.08; }
+.dag-edge.highlighted { stroke-width: 2.6; opacity: 1; }
+/* Cap overlapping merge strokes without compositing a graph-sized opacity layer. */
+.dense .dag-edge.is-merge:not([stroke-dasharray], .direct) {
+  stroke: color-mix(in srgb, var(--accent-amber) 24%, var(--bg-input));
+}
+.dense.tracing .dag-edge:not(.highlighted) { visibility: hidden; }
+.dense .dag-edge.highlighted { opacity: 0.72; stroke-width: 1.8; }
+.dense .dag-edge.direct { opacity: 1; stroke-width: 3; }
 .dag-node.selected rect:first-child { filter: drop-shadow(0 0 6px rgba(6, 182, 212, 0.55)); }
 
 /* DAG Semantic Zoom LOD */
 #dagViewport[data-lod="macro"] .dag-lbl-sub,
 #dagViewport[data-lod="macro"] .dag-lbl-flag { display: none; }
-#dagViewport[data-lod="macro"] .dag-edge.is-merge { opacity: 0.25; }
+#dagViewport[data-lod="macro"]:not(.tracing) .dag-edge.is-merge { opacity: 0.25; }
 #dagViewport[data-lod="mid"] .dag-lbl-sub { opacity: 0.45; }
 
 .dag-hud-left,
@@ -1231,14 +1289,25 @@ svg.kiln-svg { width: 100%; height: 100%; display: block; overflow: visible; }
   align-items: center;
   gap: 8px;
   margin-top: 7px;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   letter-spacing: normal;
-  font-weight: 400;
+  font-weight: 550;
   font-size: 11.5px;
   line-height: 16px;
   white-space: nowrap;
 }
-.hm-job span { overflow: hidden; text-overflow: ellipsis; }
+.hm-job svg { flex-shrink: 0; }
+.hm-job-meta {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  letter-spacing: normal;
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .heatmap-table thead button:is(:hover, .same-winner) { color: var(--hm-gain); }
 .hm-peak-value:is(:hover, .same-winner) .hm-job { color: inherit; }
 .heatmap-table .hm-missing { text-align: center; color: var(--text-muted); }
@@ -1320,7 +1389,7 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
   .heatmap-table .hm-job { font-size: 11px; gap: 4px; }
 }
 @container (max-width: 168px) {
-  .hm-job span { display: none; }
+  .hm-job-meta { font-size: 10px; }
   .hm-column .hm-heading { display: block; }
   .hm-column .hm-heading span { display: block; }
   .heatmap-table .hm-peak-value { font-size: 21px; }
@@ -1380,7 +1449,12 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
   color: var(--text-secondary);
   font-size: 11.5px;
 }
-.suggestion-row > span { white-space: nowrap; }
+.suggestion-row > span { white-space: nowrap; max-width: 100%; }
+.suggestion-row > div { min-width: 0; }
+.suggestion-row .job-chip { max-width: min(100%, 18em); }
+.suggestion-row > .job-chip { max-width: min(50%, 38em); }
+.suggestion-row > span:has(.job-chip) { display: inline-flex; align-items: center; gap: 4px; }
+.suggestion-row > span .job-chip { max-width: 20em; }
 .suggestion-tags { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 .suggestion-row strong { color: var(--text-primary); }
 .suggestion-card .job-chip { background: none; border: 0; padding: 1px 0; color: var(--hm-gain); }
@@ -1413,8 +1487,8 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
 }
 
 .data-table th.num, .data-table td.num { text-align: right; }
-.data-table th.sorted-desc::after { content: " ↓"; color: var(--accent-amber); }
-.data-table th.sorted-asc::after { content: " ↑"; color: var(--accent-amber); }
+.data-table .sorted-desc::after { content: " ↓"; color: var(--accent-amber); }
+.data-table .sorted-asc::after { content: " ↑"; color: var(--accent-amber); }
 
 .data-table td {
   padding: 8px 10px;
@@ -1454,6 +1528,43 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
 #leaderboardTable tbody tr.linked-hover td:first-child,
 #leaderboardTable tbody tr.linked-hover td:nth-child(2) {
   background: var(--accent-cyan-soft);
+}
+
+#leaderboardTable th button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+#leaderboardTable th button + button { margin-left: 12px; }
+#leaderboardTable th button:hover { color: var(--text-primary); }
+.data-table .lb-subject {
+  padding-block: 5px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.lb-subject strong {
+  display: block;
+  width: clamp(166px, 17vw, 280px);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-weight: 600;
+}
+.lb-subject strong + .mono {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.lb-subject .micro-tag { padding: 0 4px; }
+.data-table .lb-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  max-width: 13em;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .note-cell {
@@ -1639,8 +1750,16 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
 }
 
 .drawer-title-block { min-width: 0; }
+#drawerExperiment:not(:empty) {
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .drawer-id-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.drawer-job-id { font-size: 18px; font-weight: 750; letter-spacing: -0.02em; }
+#drawerJobTitle, .drawer-job-id { font-size: 18px; font-weight: 750; letter-spacing: -0.02em; }
+#drawerJobTitle { overflow-wrap: anywhere; max-height: 4.8em; overflow-y: auto; }
+#drawerJobTitle:not(:empty) + .drawer-id-row .drawer-job-id { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
 .drawer-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
 .inline-badges { display: inline-flex; gap: 9px; align-items: center; color: var(--text-secondary); font-size: 12px; }
 .drawer-cert { color: var(--accent-cyan-text); }
@@ -1720,7 +1839,9 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
 }
 .review-heading { justify-content: space-between; }
 .review-heading .review-muted { margin: 0; }
-.review-heading select { margin-left: auto; }
+.review-heading select { margin-left: auto; max-width: 100%; text-overflow: ellipsis; }
+.review-heading .seg-control { max-width: 100%; white-space: nowrap; }
+.review-heading [data-ref="parent"] { max-width: 22em; text-overflow: ellipsis; overflow: hidden; }
 .job-review .basis {
   margin-top: 14px;
   padding: 12px 14px;
@@ -1877,6 +1998,8 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
   margin-bottom: 10px;
 }
 
+.diff-toolbar > div { min-width: 0; max-width: 100%; }
+#drawerBaseSelect { max-width: 100%; text-overflow: ellipsis; }
 .diff-viewer {
   background: var(--bg-input);
   border: 1px solid var(--border);

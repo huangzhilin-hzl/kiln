@@ -27,10 +27,18 @@ uv venv && uv pip install -e '.[dev]'
 .venv/bin/kiln synth-traffic
 .venv/bin/kiln serve -c configs/mock.yaml &
 echo 'SPEEDUP = 1.08' > /tmp/c.py
-.venv/bin/kiln submit /tmp/c.py --tier fast --wait
+.venv/bin/kiln submit /tmp/c.py --tier fast --title "Mock speedup check" --wait
 .venv/bin/kiln status && .venv/bin/kiln leaderboard --tier fast
 .venv/bin/pytest -q
 ```
+
+Describe an experiment with three optional fields, for example
+`--base-version v44 --title "Fuse decode QK norm and RoPE" --experiment-type shadow`.
+Use `--base-version` for the starting version, `--title` for the change, and `--experiment-type` for how you test it.
+Chinese and English labels are supported. Keep the rationale, evidence, and plan in `--note`. Use `--parent` or `checkout` to record actual job lineage.
+
+`submit`, `merge --submit`, and `micro` accept these fields. `micro --promote-fast` and tier promotions carry them forward.
+`promote` accepts individual overrides. The HTTP fields are `base_version`, `title`, and `experiment_type`.
 
 ## GPU Workflow
 

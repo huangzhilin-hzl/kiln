@@ -1031,7 +1031,8 @@ BASELINE_NOTE_RE = re.compile(
     re.IGNORECASE,
 )
 PROMOTED_NOTE_RE = re.compile(
-    r"^Auto-promoted\s+(?:idle\s+)?(\w+)\s+from\s+(\w+)\s+(\d{6}-[0-9a-f]{4,})\s*:\s*(.*)$",
+    r"^(?:Auto-promoted\s+(?:idle\s+)?\w+\s+from\s+\w+|Promote\s+\w+\s+job)"
+    r"\s+(?P<id>\d{6}-[0-9a-f]{4,})\s*:\s*(?P<note>.*)$",
     re.IGNORECASE | re.DOTALL,
 )
 ENSEMBLE_NOTE_RE = re.compile(
@@ -1734,8 +1735,9 @@ def _proposal_evidence(
         ratio = _safe_float(run.get("geomean_speedup"))
         if (run.get("agent") == agent and run.get("status") == "done" and start and elapsed is not None
                 and elapsed >= 0 and start + elapsed < submitted and ratio and ratio > 0):
+            label = f"{run['title']} · {mid}" if run.get("title") else mid
             evidence.append({"kind": "micro", "ts": start + elapsed, "agent": agent,
-                             "text": f"{mid} · 几何平均加速比 {ratio:.4f}×"})
+                             "text": f"{label} · 几何平均加速比 {ratio:.4f}×"})
 
     # An earlier parent is a reference, not proof of the agent's intent.
     parents = job.get("parent_ids") or []
@@ -1779,9 +1781,7 @@ def _proposal_evidence(
     return result
 
 
-def _proposal_text(
-    job: dict[str, Any], note: str, board: list[dict[str, Any]], jobs: dict[str, Any], micro: list[dict],
-) -> dict[str, Any]:
+def _proposal_fields(job: dict[str, Any], note: str) -> tuple[str, str, str]:
     extra = job.get("extra") if isinstance(job.get("extra"), dict) else {}
     why = extra.get("motivation") or extra.get("rationale") or extra.get("why")
     observation = extra.get("evidence") or extra.get("basis")
@@ -1804,6 +1804,104 @@ def _proposal_text(
     if not fields and not plan:
         # Keep validation details in the original note rather than mixing them into the change.
         plan = re.split(r"(?<=\.)\s+(?=ABBA\b|Validation\b|Verified\b|Tested\b|Preflight\b)", note, 1, flags=re.I)[0]
+    return why, observation, plan
+
+
+def _proposal_heading(job: dict[str, Any]) -> str:
+    """Read the first proposed change before shortening it for the dashboard."""
+    note = str(job.get("note") or "").strip()
+    if promoted := PROMOTED_NOTE_RE.match(note):
+        note = promoted["note"].strip()
+    why, _, plan = _proposal_fields(job, note)
+    first = next(iter(_sentences(plan or why)), "").rstrip(".。")
+    # Older free-form notes often lead with the author or a control job ID.
+    if first and note.startswith(first):
+        agent = str(job.get("agent") or "")
+        if agent.startswith(("agent_", "opt-")):
+            first = first.removeprefix(agent + " ").removeprefix(agent.replace("agent_", "A") + " ")
+        first = re.sub(r"^Synthesizer (?:Certified )?", "", first)
+        first = re.sub(r"^.{0,32}\bvs \d{6}(?:-[0-9a-f]+)?:\s+", "", first, flags=re.I)
+        first = re.split(r"[;；]|\s+\((?=KILN_|--trace|\d{6}-|\d+/\d+ )", first, 1)[0].strip()
+    return first
+
+
+def _short_title(first: str) -> str:
+    if len(first) <= 64:
+        return first
+    cut = first.rfind(" ", 40, 64)
+    return first[:cut if cut != -1 else 63].rstrip() + "…"
+
+
+def _heading_parts(heading: str) -> tuple[str, str, str]:
+    """Recognize legacy proposal labels only in the heading, never in later evidence."""
+    version = re.match(r"^(v\d+(?:\.\d+)*[a-z]?)(?=$|[\s+:：·])", heading, re.I)
+    text = heading[version.end():].lstrip(" +:：·") if version else heading
+    # A bare six-digit number can also be a size, e.g. "120000-token".
+    text = re.sub(r"^\d{6}-[a-f0-9]{6}\b[ +:：]*", "", text)
+    if version and heading[version.end():].lstrip().startswith("+"):
+        text = re.sub(r"^(?:[01]\d|2[0-3])[0-5]\d[0-5]\d-(?=[a-z])", "", text, flags=re.I)
+    kind = ""
+    patches = re.match(r"^([2-9]|\d{2,4})[- ]patch(?:es)?\b", text, re.I)
+    if patches and re.search(r"\b(?:all-certified|ensemble)\b", text, re.I):
+        text, kind = f"{patches[1]} 个补丁集成", "集成实验"
+    elif match := re.match(r"^private\s+", text, re.I):
+        kind = "独立探索"
+        text = re.split(r"[:：]\s*", text[match.end():], 1)[0]
+        text = re.sub(r"^(M[\d/]+) paired (TP\d+ .+)$", r"\1 \2 配对", text, flags=re.I)
+    elif match := re.match(r"^(?:isolated\s+)?production\s+", text, re.I):
+        text, kind = text[match.end():], "生效验证"
+    elif match := re.match(r"^(?:live\s+)?(?:native[- ]return\s+)?(?:all-rank\s+)?shadow\s+(?:M[\d/]+:\s*)?", text, re.I):
+        text, kind = text[match.end():], "影子验证"
+    elif match := re.search(r"\s+shadow(?:,\s*TP\d+\b.*)?$", text, re.I):
+        text, kind = text[:match.start()], "影子验证"
+    elif match := re.match(r"^ablation of\s+", text, re.I):
+        text, kind = text[match.end():], "消融实验"
+    elif match := re.search(r"\s+ablation(?:$|\s+vs\s+\d{6}\b)", text, re.I):
+        text, kind = text[:match.start()], "消融实验"
+    elif match := re.search(r"\s+(?:(?:mega|super)-)?ensemble$", text, re.I):
+        text, kind = text[:match.start()], "集成实验"
+
+    if kind in ("生效验证", "影子验证"):
+        # In these legacy labels, the mode and the validation job follow the actual operation.
+        text = re.split(r"\s+after \d{6}\b", text, 1, flags=re.I)[0]
+        text = re.sub(r"\bnative-return\s+", "", text, flags=re.I)
+        text = re.sub(r"^fused (\S+) (?:attention )?(\S+) MC\+(\S+) TP\d+$", r"\1 \2 + \3 融合", text, flags=re.I)
+        text = re.sub(r"^fused (.+) C\d+ (FP\d+) multicast mode\d+$", r"\1 \2 多播", text, flags=re.I)
+        text = re.sub(r"\bmulticast(?: TP\d+)?\b", "多播", text, flags=re.I)
+    return version[1].lower() if version else "", "" if text.lower() == "only" else text.strip(), kind
+
+
+def proposal_metadata(job: dict[str, Any]) -> dict[str, str]:
+    """Keep the searchable title intact and split out explicit or clearly marked labels."""
+    title = str(job.get("title") or "").strip()
+    version = str(job.get("base_version") or "").strip()
+    kind = str(job.get("experiment_type") or "").strip()
+    subject = str(job.get("subject") or "").strip()
+    # A structured submission already supplied the topic independently. In
+    # particular, "Private memory" in its title is not an experiment type.
+    if title and (version or kind or subject):
+        return {"title": title, "subject": subject or title, "base_version": version, "experiment_type": kind}
+
+    heading = _proposal_heading(job)
+    # An older dashboard may have shortened a legacy heading before sending the full note.
+    legacy = not title or title == _short_title(heading)
+    inferred_version, topic, inferred_kind = _heading_parts(heading if legacy else title)
+    if not legacy and heading and (not inferred_version or not inferred_kind):
+        note_version, _, note_kind = _heading_parts(heading)
+        inferred_version = inferred_version or note_version
+        inferred_kind = inferred_kind or note_kind
+    if not title:
+        title = _short_title(heading or " · ".join(str(t) for t in (job.get("tags") or [])[:2]))
+    return {
+        "title": title, "base_version": version or inferred_version, "experiment_type": kind or inferred_kind,
+        "subject": subject or _short_title(topic) or title,
+    }
+
+
+def _proposal_text(
+    job: dict[str, Any], note: str, board: list[dict[str, Any]], jobs: dict[str, Any], micro: list[dict],
+) -> dict[str, Any]:
+    why, observation, plan = _proposal_fields(job, note)
     if not why:
         # Keep the agent's own words when a free-form note explicitly gives a reason.
         match = re.search(
@@ -1905,8 +2003,8 @@ def extract_proposal_summary(
     work_note = raw_note
     m_prom = PROMOTED_NOTE_RE.match(raw_note)
     if m_prom:
-        promoted_from = m_prom.group(3)
-        work_note = m_prom.group(4).strip()
+        promoted_from = m_prom["id"]
+        work_note = m_prom["note"].strip()
 
     # Determine optimization kind
     is_baseline = bool(
@@ -2126,7 +2224,7 @@ def extract_proposal_summary(
         **_proposal_text(job, work_note, board_messages or [], jobs_map, micro_runs or []),
         "kind": kind,
         "kind_label": kind_label,
-        "headline": headline or (work_note if work_note else "无实验备注"),
+        "headline": job.get("title") or headline or work_note or "无实验备注",
         "phase": phase,
         "promoted_from": promoted_from,
         "patch_count": patch_count,

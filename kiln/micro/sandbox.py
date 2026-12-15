@@ -608,6 +608,9 @@ class MicroRunner:
         enable_ptxas: bool | None = None,
         mode: Literal["numeric", "timing"] = "numeric",
         timeout_s: float | None = None,
+        title: str = "",
+        base_version: str = "",
+        experiment_type: str = "",
     ) -> dict[str, Any]:
         cfg = self.run.micro
         if not cfg.enabled:
@@ -749,6 +752,9 @@ class MicroRunner:
         record = {
             "id": mid,
             "agent": agent,
+            "title": " ".join(title.split()),
+            "base_version": base_version,
+            "experiment_type": experiment_type,
             "note": note,
             "mode": mode,
             "timeout_s": effective_timeout,

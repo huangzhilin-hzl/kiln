@@ -401,8 +401,12 @@
                 <span class="card-subtitle" id="configDiffSubtitle">在左侧勾选多个 Run 即可自动并排对比配置差异</span>
               </div>
               <div class="chart-toolbar">
+                <div class="seg-control" id="configViewToggle">
+                  <button class="seg-btn active" data-cfgview="table">参数表 / Diff</button>
+                  <button class="seg-btn" data-cfgview="yaml">原始 YAML</button>
+                </div>
                 <input type="text" id="configSearchInput" class="ctrl-input sm" placeholder="搜索配置键 (如 spec, pd, tp, hicache)..." />
-                <label class="chk-pill"><input type="checkbox" id="configDiffOnlyChk" /><span>仅显示差异项 (Diff Only)</span></label>
+                <label class="chk-pill" id="configDiffOnlyWrap"><input type="checkbox" id="configDiffOnlyChk" /><span>仅显示差异项 (Diff Only)</span></label>
               </div>
             </div>
             <div class="table-scroll" id="configDiffHost"></div>

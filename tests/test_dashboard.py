@@ -341,3 +341,51 @@ def test_p0_tag_regime_matrix_diff_completeness_and_partial_coverage():
     assert "`.py`" not in app_js
 
 
+def test_config_yaml_payload_and_tab_bar_no_flex_collapse(tmp_path: Path):
+    import re
+    from kiln.dashboard.loader import CompositeDashboardProvider, BaseDashboardProvider
+
+    # 1. CSS regression: .tab-bar inside column flex .main-area MUST have flex-shrink: 0 when overflow-x: auto is set.
+    css = Path("kiln/dashboard/static/styles.css").read_text(encoding="utf-8")
+    m = re.search(r"\.tab-bar\s*\{([^}]+)\}", css)
+    assert m is not None
+    tab_bar_block = m.group(1)
+    assert "flex-shrink: 0" in tab_bar_block
+
+    # 2. Offline provider returns both parsed config and raw config_yaml; Composite backfills live runs with empty config.
+    runs_dir = tmp_path / "runs"
+    rd = runs_dir / "cfg-test-run"
+    rd.mkdir(parents=True)
+    yaml_text = "name: cfg-test-run\nengine:\n  kind: sglang_server\n  model: Demo/M\ntiers:\n  - name: fast\n"
+    (rd / "config_live.yaml").write_text(yaml_text, encoding="utf-8")
+
+    offline = OfflineRunsProvider(runs_dir=runs_dir, configs_dir=None, profiles_dir=None, candidates_dir=None)
+    off_bundle = offline.get_run("cfg-test-run")
+    assert off_bundle is not None
+    assert off_bundle["config"]["engine"]["kind"] == "sglang_server"
+    assert "kind: sglang_server" in off_bundle["config_yaml"]
+
+    class _StubRemote(BaseDashboardProvider):
+        def list_runs(self):
+            return [off_bundle["summary"]]
+
+        def get_run(self, run_id: str):
+            if run_id != "cfg-test-run":
+                return None
+            return {
+                **off_bundle,
+                "config": {},
+                "config_path": None,
+                "config_yaml": "",
+                "topology": {"workload_kind": "llm", "tiers": []},
+            }
+
+    comp = CompositeDashboardProvider(live=_StubRemote(), offline=offline)
+    merged = comp.get_run("cfg-test-run")
+    assert merged is not None
+    assert merged["config"]["engine"]["kind"] == "sglang_server"
+    assert "kind: sglang_server" in merged["config_yaml"]
+    assert merged["topology"]["engine_kind"] == "sglang_server"
+
+
+

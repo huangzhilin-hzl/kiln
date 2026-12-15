@@ -76,6 +76,7 @@ const state = {
   lbSortKey: "speedup",
   lbSortDir: "desc",
   // Config tab
+  configViewMode: "table", // "table" | "yaml"
   configSearch: "",
   configDiffOnly: false,
   // Drawer
@@ -1227,6 +1228,45 @@ function renderConfigTab(bundle) {
     ? `并排对比 ${cols.length} 个 Run 配置（${cols.join(" vs ")}）`
     : `当前展示 ${bundle.summary.id} 配置${bundle.config_path ? ` (${bundle.config_path})` : ""} · 在左侧勾选其他 Run 即可开启多实验 Diff`;
 
+  const diffOnlyWrap = $("configDiffOnlyWrap");
+  if (diffOnlyWrap) diffOnlyWrap.classList.toggle("hidden", state.configViewMode === "yaml");
+
+  const host = $("configDiffHost");
+  if (state.configViewMode === "yaml") {
+    const rawText = (bundle.config_yaml && bundle.config_yaml.trim())
+      ? bundle.config_yaml
+      : (bundle.config && Object.keys(bundle.config).length ? JSON.stringify(bundle.config, null, 2) : "");
+    if (!rawText) {
+      host.innerHTML = `<div class="empty-state-sm">未找到可解析的 YAML 配置文件。</div>`;
+      return;
+    }
+    const q = state.configSearch.trim().toLowerCase();
+    const allLines = rawText.split("\n");
+    const entries = allLines
+      .map((ln, idx) => ({ ln, num: idx + 1 }))
+      .filter(({ ln }) => !q || ln.toLowerCase().includes(q));
+    host.innerHTML = `
+      <div class="diff-toolbar" style="margin-top:2px;">
+        <span class="mono" style="font-size:11.5px;color:var(--text-secondary)">${escHtml(bundle.config_path || `${bundle.summary.id}.yaml`)} · ${entries.length} / ${allLines.length} lines</span>
+        <button class="btn-ghost" id="copyConfigYamlBtn">复制配置</button>
+      </div>
+      <div class="diff-viewer" style="max-height:460px;">
+        ${entries.length
+          ? entries.map(({ ln, num }) => `<div class="diff-line"><span class="diff-ln">${num}</span><span>${escHtml(ln)}</span></div>`).join("")
+          : `<div class="empty-state-sm">没有匹配的 YAML 配置行。</div>`}
+      </div>
+    `;
+    host.querySelector("#copyConfigYamlBtn")?.addEventListener("click", (ev) => {
+      const btn = ev.currentTarget;
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(rawText).catch(() => {});
+        btn.textContent = "已复制 ✓";
+        setTimeout(() => { btn.textContent = "复制配置"; }, 1200);
+      }
+    });
+    return;
+  }
+
   const flatByRun = cols.map((rid) => flattenConfig(state.runCache.get(rid)?.config || {}));
   const allKeys = [...new Set(flatByRun.flatMap((m) => Object.keys(m)))].sort();
   const q = state.configSearch.trim().toLowerCase();
@@ -1242,7 +1282,6 @@ function renderConfigTab(bundle) {
     return true;
   });
 
-  const host = $("configDiffHost");
   if (!rows.length) {
     host.innerHTML = `<div class="empty-state-sm">${allKeys.length ? "没有匹配的配置差异项。" : "未找到可解析的 YAML 配置文件。"}</div>`;
     return;
@@ -2101,6 +2140,14 @@ function bindEvents() {
   });
 
   // Config Diff controls
+  $("configViewToggle")?.querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("configViewToggle").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.configViewMode = btn.getAttribute("data-cfgview");
+      renderActiveTab();
+    });
+  });
   $("configSearchInput").addEventListener("input", (ev) => { state.configSearch = ev.target.value; renderActiveTab(); });
   $("configDiffOnlyChk").addEventListener("change", (ev) => { state.configDiffOnly = ev.target.checked; renderActiveTab(); });
 

@@ -1032,11 +1032,21 @@ class OfflineRunsProvider(BaseDashboardProvider):
             updated_at=mtime,
         )
 
+        cfg_yaml = ""
+        if cfg_path is not None and cfg_path.is_file():
+            try:
+                cfg_yaml = cfg_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                cfg_yaml = ""
+        elif cfg:
+            cfg_yaml = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
+
         bundle = {
             "summary": summary,
             "status": status or {"run": run_id, "tiers": topology["tiers"], "jobs": summary["total_jobs"]},
             "config": cfg or {},
             "config_path": str(cfg_path) if cfg_path else None,
+            "config_yaml": cfg_yaml,
             "topology": topology,
             "hardware": hw,
             "jobs": norm_jobs,
@@ -1095,6 +1105,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "status": b["status"],
             "config": b["config"],
             "config_path": b["config_path"],
+            "config_yaml": b["config_yaml"],
             "topology": b["topology"],
             "hardware": b["hardware"],
             "jobs": b["jobs"],
@@ -1324,6 +1335,7 @@ class LiveJobManagerProvider(BaseDashboardProvider):
             "status": snap["status"],
             "config": snap["config"],
             "config_path": None,
+            "config_yaml": yaml.safe_dump(snap["config"], sort_keys=False, allow_unicode=True) if snap["config"] else "",
             "topology": snap["topology"],
             "hardware": snap["hardware"],
             "jobs": snap["jobs"],
@@ -1469,6 +1481,13 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
         ]
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
+        # Prefer full dashboard bundle when the remote `kiln serve` mounts `/api/dashboard`.
+        dash = self._get(f"/api/dashboard/runs/{run_id}")
+        if isinstance(dash, dict) and isinstance(dash.get("summary"), dict):
+            out = dict(dash)
+            out["summary"] = {**dash["summary"], "is_live": True}
+            return out
+
         st = self._get("/status")
         if not isinstance(st, dict) or str(st.get("run")) != run_id:
             return None
@@ -1501,6 +1520,7 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             "status": st,
             "config": {},
             "config_path": None,
+            "config_yaml": "",
             "topology": topo,
             "hardware": hw,
             "jobs": norm_jobs,
@@ -1624,7 +1644,28 @@ class CompositeDashboardProvider(BaseDashboardProvider):
         return None
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
-        return self._dispatch("get_run", run_id)
+        live_res = self.live.get_run(run_id) if self.live is not None else None
+        if live_res is not None:
+            if not live_res.get("config") and self.offline is not None:
+                off_res = self.offline.get_run(run_id)
+                if off_res is not None and off_res.get("config"):
+                    live_res = dict(live_res)
+                    live_res["config"] = off_res["config"]
+                    live_res["config_path"] = off_res.get("config_path")
+                    live_res["config_yaml"] = off_res.get("config_yaml", "")
+                    if not live_res.get("hardware") and off_res.get("hardware"):
+                        live_res["hardware"] = off_res["hardware"]
+                    live_res["topology"] = extract_topology_summary(
+                        run_id,
+                        off_res["config"],
+                        live_res.get("jobs") or [],
+                        status=live_res.get("status"),
+                        hw=live_res.get("hardware"),
+                    )
+            return live_res
+        if self.offline is not None:
+            return self.offline.get_run(run_id)
+        return None
 
     def get_board(
         self, run_id: str, *, limit: int = 400, agent: str | None = None, q: str | None = None

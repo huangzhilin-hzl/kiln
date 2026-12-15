@@ -1,0 +1,21 @@
+kiln/agents/prompt.md
+  s_d109560fe53d6f::t_e163e75ba6f21d 35-36
+kiln/agents/prompt_diffusion.md
+  s_d109560fe53d6f::t_e163e75ba6f21d 15-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "f8e2e94440d71b920d2f187c4d35eaf0fa967d99",
+  "prompts": {},
+  "sessions": {
+    "s_d109560fe53d6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2786a-63ab-7781-825b-c4416b297b60",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

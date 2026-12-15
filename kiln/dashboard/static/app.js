@@ -13,6 +13,7 @@ import {
   renderRegimeBucketsChart,
   renderSwimlanesChart,
 } from "./charts.js";
+import { renderDrawerOverview } from "./overview.js";
 import { createArchiveMatrix } from "./archive.js";
 import { renderLineageDag } from "./dag.js";
 import { renderHardwareProfile, renderTopologyDiagram } from "./topology.js";
@@ -1218,30 +1219,32 @@ function closeJobDrawer() {
 
 function renderDrawerHeader(detail) {
   const j = detail.job;
+  const prof = detail.agent_profile || state.runCache.get(state.drawerRunId)?.agent_profiles?.[j.agent] || null;
   $("drawerJobId").textContent = j.id;
-  const badges = [
-    `<span class="status-badge status-${escHtml(j.status)}">${escHtml(j.status)}</span>`,
-    `<span class="badge">${escHtml(j.tier)}</span>`,
-    `<span class="badge">${escHtml(j.agent)}</span>`,
-    j.is_ensemble ? `<span class="badge amber">★ Ensemble (${j.parent_ids.length}P)</span>` : "",
-    j.certified ? `<span class="badge pd">✓ Certified ×${j.certified_count}</span>` : "",
-  ].filter(Boolean);
-  $("drawerBadges").innerHTML = badges.join("");
-
-  const dur = j.started_at && j.finished_at ? `${(j.finished_at - j.started_at).toFixed(1)}s eval` : "";
-  const qwait = j.submitted_at && j.started_at ? `${(j.started_at - j.submitted_at).toFixed(1)}s wait` : "";
-  const pre = j.prebuild_s ? `${j.prebuild_s.toFixed(1)}s prebuild` : "";
-  const srcKb = detail.source_bytes ? `${(detail.source_bytes / 1024).toFixed(1)} KB src` : "no local src";
-  $("drawerMeta").textContent = [state.drawerRunId, qwait, pre, dur, srcKb].filter(Boolean).join("  ·  ");
+  $("drawerBadges").innerHTML = `
+    <span class="status-badge status-${escHtml(j.status)}">${escHtml(j.status)}</span>
+    <span>${escHtml(j.tier)}</span>
+    ${j.certified ? `<span class="drawer-cert">✓ 认证 ×${j.certified_count}</span>` : ""}
+  `;
+  const model = prof?.short_model && prof.reasoning_effort
+    ? `${prof.short_model}[${prof.reasoning_effort}]`
+    : prof?.short_tag;
+  $("drawerMeta").innerHTML = `
+    <span class="legend-dot" style="background:${getEntityColor("agent", j.agent)}"></span>
+    <span class="legend-agent" title="${escHtml(prof?.tooltip || j.agent)}">${escHtml(j.agent)}${model ? ` <span class="legend-sub">${escHtml(model)}</span>` : ""}</span>
+    ${prof?.role && prof.kind === "model" ? ` · ${escHtml(prof.role)}` : ""}
+    ${j.is_ensemble ? ` · 合并 ${j.parent_ids.length} 个任务` : ""}
+  `;
 }
 
 function renderDrawerBody() {
   const detail = state.drawerDetail;
   if (!detail) return;
   const body = $("drawerBody");
+  body.scrollTop = 0;
 
   if (state.drawerTab === "overview") {
-    renderDrawerOverview(body, detail);
+    renderDrawerOverview(body, detail, state.drawerRunId, (id) => openJobDrawer(state.drawerRunId, id));
   } else if (state.drawerTab === "profiler") {
     renderDrawerProfiler(body, detail);
   } else if (state.drawerTab === "patches") {
@@ -1253,133 +1256,6 @@ function renderDrawerBody() {
       }
     });
   }
-}
-
-function renderDrawerOverview(body, detail) {
-  const j = detail.job;
-  const ex = j.extra || {};
-  const gate = ex.spec_acceptance_gate || null;
-  const bs = j.bucket_speedups || ex.bucket_speedups || null;
-  const lin = detail.lineage || {};
-
-  const kpis = [
-    { k: "Speedup", v: fmtMetric("speedup", j.speedup), accent: "var(--accent-amber)" },
-    { k: "Steady Speedup", v: fmtMetric("steady_speedup", j.steady_speedup) },
-    { k: "Decode TPS", v: fmtMetric("decode_tps", j.decode_tps) },
-    { k: "Prefill TPS", v: fmtMetric("prefill_tps", j.prefill_tps) },
-    { k: "Baseline TPS", v: fmtMetric("baseline_tps", j.baseline_tps) },
-    { k: "Variance %", v: fmtMetric("variance_pct", j.variance_pct) },
-    { k: "Token Match", v: j.token_match != null ? `${(j.token_match * 100).toFixed(2)}%` : "—" },
-    { k: "Max Logit Δ", v: fmtMetric("max_logit_abs_diff", j.max_logit_abs_diff) },
-  ];
-
-  // Bucket speedups diverging bars
-  let bucketsHtml = "";
-  if (bs && Object.keys(bs).length) {
-    bucketsHtml = `
-      <div class="drawer-section">
-        <h4>M-Regime 分桶加速比 (vs 1.00×)</h4>
-        <div style="display:flex;flex-direction:column;gap:8px;">
-          ${Object.entries(bs).map(([k, v]) => {
-            const num = Number(v);
-            const pct = Math.min(100, Math.max(4, Math.abs(num - 1.0) * 240));
-            const col = num >= 1.0 ? "var(--accent-emerald)" : "var(--accent-rose)";
-            return `
-              <div style="display:grid;grid-template-columns:150px minmax(0,1fr) 64px;gap:10px;align-items:center;font-size:12px;">
-                <span class="mono">${escHtml(k)}</span>
-                <div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${col}"></div></div>
-                <strong class="mono num" style="text-align:right;color:${col}">${num.toFixed(4)}×</strong>
-              </div>
-            `;
-          }).join("")}
-        </div>
-      </div>
-    `;
-  }
-
-  // Speculative decoding gate
-  let specHtml = "";
-  if (j.spec_accept_length != null || gate) {
-    specHtml = `
-      <div class="drawer-section">
-        <h4>Speculative Decoding 验收 (NEXTN / DSpark)</h4>
-        <div class="metric-grid-4">
-          <div class="mini-metric"><div class="mini-metric-k">Accept Len τ</div><div class="mini-metric-v mono">${j.spec_accept_length != null ? j.spec_accept_length.toFixed(3) : "—"}</div></div>
-          <div class="mini-metric"><div class="mini-metric-k">Accept Rate</div><div class="mini-metric-v mono">${j.spec_accept_rate != null ? `${(j.spec_accept_rate * 100).toFixed(2)}%` : "—"}</div></div>
-          <div class="mini-metric"><div class="mini-metric-k">vs Baseline τ</div><div class="mini-metric-v mono">${gate?.baseline_accept_length != null ? gate.baseline_accept_length.toFixed(3) : "—"}</div></div>
-          <div class="mini-metric"><div class="mini-metric-k">Gate Ratio</div><div class="mini-metric-v mono" style="color:${gate?.ok === false ? "var(--accent-rose)" : "var(--accent-emerald)"}">${j.spec_accept_ratio != null ? `${j.spec_accept_ratio.toFixed(3)}×` : (gate?.ok ? "PASS" : "—")}</div></div>
-        </div>
-        ${gate?.detail ? `<div style="margin-top:8px;font-size:11.5px;color:var(--text-secondary)">${escHtml(gate.detail)}</div>` : ""}
-      </div>
-    `;
-  }
-
-  // Lineage links
-  const anc = lin.ancestors || [];
-  const ch = lin.children || [];
-  const lineageHtml = `
-    <div class="drawer-section">
-      <h4>谱系关系 (Depth ${lin.depth || 0})</h4>
-      <div style="margin-bottom:8px;font-size:11.5px;color:var(--text-secondary)">
-        <strong>Parents / Ancestors (${anc.length}):</strong>
-        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;">
-          ${anc.length ? anc.map((a) => a.missing
-            ? `<span class="micro-tag">${escHtml(a.id)} (missing)</span>`
-            : `<button class="job-chip" data-open-job="${escHtml(a.id)}">${escHtml(a.id)} ${a.speedup != null ? `${Number(a.speedup).toFixed(3)}×` : ""}</button>`
-          ).join("") : `<span style="color:var(--text-muted)">Root (Baseline)</span>`}
-        </div>
-      </div>
-      <div style="font-size:11.5px;color:var(--text-secondary)">
-        <strong>Direct Children (${ch.length}):</strong>
-        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:5px;">
-          ${ch.length ? ch.map((c) => `<button class="job-chip" data-open-job="${escHtml(c.id)}">${escHtml(c.id)} ${c.speedup != null ? `${Number(c.speedup).toFixed(3)}×` : ""}</button>`).join("") : `<span style="color:var(--text-muted)">Leaf node</span>`}
-        </div>
-      </div>
-    </div>
-  `;
-
-  // Certificates
-  const certs = j.certificates || [];
-  const certsHtml = certs.length ? `
-    <div class="drawer-section">
-      <h4>Verifier 审计证书 (${certs.length})</h4>
-      ${certs.map((c) => `
-        <div style="padding:7px 9px;border-radius:7px;background:var(--bg-elevated);border:1px solid var(--border);margin-bottom:6px;font-size:11.5px;">
-          <div style="display:flex;justify-content:space-between;">
-            <strong class="mono" style="color:var(--accent-cyan)">${escHtml(c.patch || c.func || "verified")}</strong>
-            <span class="mono" style="color:var(--text-muted)">by ${escHtml(c.agent || "verifier")}</span>
-          </div>
-          ${c.scope ? `<div style="margin-top:3px;color:var(--text-secondary)">Scope: ${escHtml(c.scope)}</div>` : ""}
-          ${c.note ? `<div style="margin-top:2px;color:var(--text-muted)">${escHtml(c.note)}</div>` : ""}
-        </div>
-      `).join("")}
-    </div>
-  ` : "";
-
-  body.innerHTML = `
-    <div class="drawer-section">
-      <h4>核心指标记分卡</h4>
-      <div class="metric-grid-4">
-        ${kpis.map((m) => `
-          <div class="mini-metric">
-            <div class="mini-metric-k">${m.k}</div>
-            <div class="mini-metric-v mono" ${m.accent ? `style="color:${m.accent}"` : ""}>${escHtml(m.v)}</div>
-          </div>
-        `).join("")}
-      </div>
-    </div>
-    ${j.note ? `<div class="drawer-section"><h4>实验备注 (Note)</h4><div style="font-size:12.5px;color:var(--text-primary);white-space:pre-wrap;word-break:break-word;">${escHtml(j.note)}</div></div>` : ""}
-    ${j.error ? `<div class="drawer-section"><h4>错误信息 (Error)</h4><div class="error-box">${escHtml(j.error)}</div></div>` : ""}
-    ${bucketsHtml}
-    ${specHtml}
-    ${certsHtml}
-    ${lineageHtml}
-    ${(j.tags || []).length ? `<div class="drawer-section"><h4>优化标签 (${j.tags.length})</h4><div style="display:flex;gap:5px;flex-wrap:wrap;">${j.tags.map((t) => `<span class="micro-tag">${escHtml(t)}</span>`).join("")}</div></div>` : ""}
-  `;
-
-  body.querySelectorAll("[data-open-job]").forEach((btn) => {
-    btn.addEventListener("click", () => openJobDrawer(state.drawerRunId, btn.getAttribute("data-open-job")));
-  });
 }
 
 function renderDrawerProfiler(body, detail) {

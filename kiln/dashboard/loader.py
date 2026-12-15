@@ -17,10 +17,14 @@ import yaml
 
 from kiln.patches import inspect_candidate_source
 
+from .job_records import read_agent_jobs
 from .parser import (
     JID_HMS_RE,
+    build_job_comparison,
     compute_archive_and_pareto,
     extract_agent_profiles,
+    extract_proposal_summary,
+    extract_tier_baselines,
     extract_topology_summary,
     parse_kernel_report,
     reconstruct_job_timestamps,
@@ -341,6 +345,7 @@ def normalize_job(raw: dict[str, Any], *, has_source: bool = False) -> dict[str,
         "has_roofline": has_roofline,
         "has_source": has_source,
         # Diffusion fallback metrics
+        "throughput_rps": _sf(raw.get("throughput_rps")) or _sf(ex.get("throughput_rps")),
         "e2e_latency_s": _sf(raw.get("e2e_latency_s")) or _sf(ex.get("e2e_latency_s")),
         "denoise_step_ms": _sf(raw.get("denoise_step_ms")) or _sf(ex.get("denoise_step_ms")),
         "fps": _sf(raw.get("fps")) or _sf(ex.get("fps")),
@@ -349,6 +354,38 @@ def normalize_job(raw: dict[str, Any], *, has_source: bool = False) -> dict[str,
         "ssim": _sf(raw.get("ssim")) or _sf(ex.get("ssim")),
         "psnr_db": _sf(raw.get("psnr_db")) or _sf(ex.get("psnr_db")),
     }
+
+
+def _add_overview(detail: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
+    """Use the same proposal and reference metrics for offline and live inspectors."""
+    job = detail["job"]
+    jobs = bundle["jobs_by_id"]
+    topology = bundle.get("topology") or {}
+    tier = next((t for t in topology.get("tiers", []) if t.get("name") == job["tier"]), {})
+    baselines = bundle.get("tier_baselines")
+    if baselines is None:
+        baselines = extract_tier_baselines(
+            status=bundle.get("status"), jobs=list(jobs.values()), raw_jobs=bundle.get("raw_jobs", {}),
+        )
+    baseline = dict(baselines.get(job["tier"], {}))
+    if not baseline.get("metric"):
+        baseline["metric"] = "agentx_total_tput_per_gpu" if tier.get("has_agentx") else tier.get("metric")
+    raw_jobs = bundle.get("raw_jobs", {})
+    parents = [
+        {**jobs[pid], "extra": raw_jobs.get(pid, {}).get("extra") or {}}
+        for pid in job["parent_ids"] if pid in jobs
+    ]
+    detail["proposal"] = extract_proposal_summary(
+        job, patch_inspection=detail.get("patch_inspection"),
+        board_messages=bundle.get("board"), jobs_by_id=jobs,
+    )
+    detail["comparison"] = build_job_comparison(
+        job, tier_baseline=baseline,
+        parent_jobs=parents,
+        parsed_kernel_report=detail.get("parsed_kernel_report"),
+        workload_kind=topology.get("workload_kind", "llm"),
+    )
+    return detail
 
 
 def compute_lineage(jobs_by_id: dict[str, dict[str, Any]], jid: str) -> dict[str, Any]:
@@ -751,7 +788,8 @@ class OfflineRunsProvider(BaseDashboardProvider):
             mt = max(mt, run_dir.stat().st_mtime)
         except OSError:
             return 0.0
-        for sub_name in ("jobs", "board.jsonl", "micro", "final_summary", "final_artifacts", "final_backup"):
+        for sub_name in ("jobs", "board.jsonl", "micro", "final_summary", "final_artifacts", "final_backup",
+                         "baseline_result.json", "baseline_summary.json"):
             p = run_dir / sub_name
             if p.exists():
                 try:
@@ -1045,6 +1083,11 @@ class OfflineRunsProvider(BaseDashboardProvider):
         agent_profiles = extract_agent_profiles(cfg, norm_jobs)
 
         bundle = {
+            "tier_baselines": extract_tier_baselines(
+                status=status, jobs=norm_jobs, raw_jobs=raw_jobs,
+                baseline_result=_read_json_safe(run_dir / "baseline_result.json"),
+                baseline_summary=_read_json_safe(run_dir / "baseline_summary.json"),
+            ),
             "summary": summary,
             "status": status or {"run": run_id, "tiers": topology["tiers"], "jobs": summary["total_jobs"]},
             "config": cfg or {},
@@ -1154,12 +1197,34 @@ class OfflineRunsProvider(BaseDashboardProvider):
         p = self.candidates_dir / fname
         return p if p.is_file() else None
 
+    def _detail_bundle(self, bundle: dict[str, Any], directory: Path) -> dict[str, Any]:
+        # Agent exports can fill in rounded leaderboard rows and missing parents.
+        # Keep the run's charts, rankings and coverage tied to its original snapshot.
+        if "detail_records" not in bundle:
+            raw_jobs = dict(bundle["raw_jobs"])
+            jobs = dict(bundle["jobs_by_id"])
+            for jid, record in read_agent_jobs(directory).items():
+                original = jobs.get(jid)
+                if original:
+                    if any(original[key] != record[key] for key in ("status", "tier", "agent")):
+                        continue
+                    record = _merge_job_records(record, raw_jobs[jid])
+                raw_jobs[jid] = record
+                jobs[jid] = normalize_job(record, has_source=jid in bundle["source_map"])
+            bundle["detail_records"] = {
+                "jobs_by_id": jobs, "raw_jobs": raw_jobs,
+            }
+        return {**bundle, **bundle["detail_records"]}
+
     def get_job_detail(self, run_id: str, job_id: str) -> dict[str, Any] | None:
         d = self.runs_dir / run_id
         if not d.is_dir():
             return None
         b = self._load_run_bundle(d)
-        if b is None or job_id not in b["jobs_by_id"]:
+        if b is None:
+            return None
+        b = self._detail_bundle(b, d)
+        if job_id not in b["jobs_by_id"]:
             return None
         norm = b["jobs_by_id"][job_id]
         raw = b["raw_jobs"][job_id]
@@ -1182,19 +1247,21 @@ class OfflineRunsProvider(BaseDashboardProvider):
         for pid in (norm.get("parent_ids") or ()):
             p_has = pid in b["source_map"]
             pjob = b["jobs_by_id"].get(pid)
-            pspd = f" ({pjob['speedup']:.3f}x)" if (pjob and pjob.get("speedup")) else ""
+            pspd = f" ({pjob['speedup']:.3f}x)" if pjob and pjob["status"] == "done" and pjob.get("speedup") else ""
             diff_bases.append({"id": pid, "label": f"Parent {pid}{pspd}", "has_source": p_has})
         base_p = self._baseline_source_path(b["topology"].get("workload_kind", "llm"))
         diff_bases.append({"id": "baseline", "label": "Baseline forward.py", "has_source": base_p is not None})
 
-        return {
+        return _add_overview({
             "job": {
                 **norm,
+                "has_source": src_path is not None,
                 "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {},
                 "certificates": raw.get("certificates") if isinstance(raw.get("certificates"), list) else [],
                 "source_sha256": raw.get("source_sha256"),
                 "invalidated_reason": raw.get("invalidated_reason"),
             },
+            "agent_profile": b["agent_profiles"].get(norm["agent"]),
             "kernel_report": kr,
             "parsed_kernel_report": parsed_kr,
             "lineage": lineage,
@@ -1202,7 +1269,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "has_source": src_path is not None,
             "source_bytes": source_bytes,
             "diff_bases": diff_bases,
-        }
+        }, b)
 
     def get_job_diff(
         self, run_id: str, job_id: str, *, base_id: str | None = None, full: bool = False
@@ -1211,7 +1278,10 @@ class OfflineRunsProvider(BaseDashboardProvider):
         if not d.is_dir():
             return None
         b = self._load_run_bundle(d)
-        if b is None or job_id not in b["jobs_by_id"]:
+        if b is None:
+            return None
+        b = self._detail_bundle(b, d)
+        if job_id not in b["jobs_by_id"]:
             return None
         norm = b["jobs_by_id"][job_id]
         src_path = b["source_map"].get(job_id)
@@ -1398,7 +1468,7 @@ class LiveJobManagerProvider(BaseDashboardProvider):
         base_p = self.candidates_dir / ("baseline_diffusion_forward.py" if snap["topology"]["workload_kind"] == "diffusion" else "baseline_forward.py")
         diff_bases.append({"id": "baseline", "label": "Baseline forward.py", "has_source": base_p.is_file()})
 
-        return {
+        return _add_overview({
             "job": {
                 **norm,
                 "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {},
@@ -1406,6 +1476,7 @@ class LiveJobManagerProvider(BaseDashboardProvider):
                 "source_sha256": raw.get("source_sha256"),
                 "invalidated_reason": raw.get("invalidated_reason"),
             },
+            "agent_profile": snap["agent_profiles"].get(norm["agent"]),
             "kernel_report": kr,
             "parsed_kernel_report": parse_kernel_report(kr),
             "lineage": compute_lineage(snap["jobs_by_id"], job_id),
@@ -1413,7 +1484,7 @@ class LiveJobManagerProvider(BaseDashboardProvider):
             "has_source": src is not None,
             "source_bytes": len(src.encode("utf-8", errors="replace")) if src else 0,
             "diff_bases": diff_bases,
-        }
+        }, snap)
 
     def get_job_diff(
         self, run_id: str, job_id: str, *, base_id: str | None = None, full: bool = False
@@ -1557,8 +1628,12 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
         return {"total": len(msgs), "matched": len(filtered), "agents": agents, "messages": filtered}
 
     def get_job_detail(self, run_id: str, job_id: str) -> dict[str, Any] | None:
-        if self._remote_run_id() != run_id:
+        status = self._get("/status")
+        if not isinstance(status, dict) or status.get("run") != run_id:
             return None
+        dash = self._get(f"/api/dashboard/runs/{run_id}/jobs/{job_id}")
+        if isinstance(dash, dict) and dash.get("proposal") and dash.get("comparison"):
+            return dash
         raw = self._get(f"/jobs/{job_id}")
         if not isinstance(raw, dict):
             return None
@@ -1571,7 +1646,10 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             {"id": pid, "label": f"Parent {pid}", "has_source": True}
             for pid in (norm.get("parent_ids") or ())
         ]
-        return {
+        jobs = {p["id"]: normalize_job(p) for p in lin.get("ancestors", [])
+                if p.get("id") and p.get("tier") and not p.get("missing")}
+        jobs[job_id] = norm
+        return _add_overview({
             "job": {
                 **norm,
                 "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {},
@@ -1590,7 +1668,10 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             "has_source": src is not None,
             "source_bytes": len(src.encode("utf-8", errors="replace")) if src else 0,
             "diff_bases": diff_bases,
-        }
+        }, {
+            "status": status, "jobs_by_id": jobs, "raw_jobs": {job_id: raw},
+            "topology": extract_topology_summary(run_id, None, list(jobs.values()), status=status),
+        })
 
     def get_job_diff(
         self, run_id: str, job_id: str, *, base_id: str | None = None, full: bool = False

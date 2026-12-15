@@ -1626,10 +1626,12 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
   flex-shrink: 0;
 }
 
-.drawer-id-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.drawer-job-id { font-size: 16px; font-weight: 700; }
-.drawer-meta { font-size: 11.5px; color: var(--text-muted); margin-top: 4px; }
-.inline-badges { display: inline-flex; gap: 5px; flex-wrap: wrap; }
+.drawer-title-block { min-width: 0; }
+.drawer-id-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.drawer-job-id { font-size: 18px; font-weight: 750; letter-spacing: -0.02em; }
+.drawer-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); margin-top: 4px; }
+.inline-badges { display: inline-flex; gap: 9px; align-items: center; color: var(--text-secondary); font-size: 12px; }
+.drawer-cert { color: var(--accent-cyan-text); }
 
 .drawer-tabs {
   display: flex;
@@ -1665,6 +1667,105 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
   display: flex;
   flex-direction: column;
   gap: 14px;
+  container-type: inline-size;
+}
+
+/* Overview: proposal, comparison and supporting records */
+.job-review {
+  padding: 0 4px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.job-review section {
+  padding: 17px 0;
+  border-bottom: 1px solid var(--border-strong);
+}
+.job-review section:first-child { padding-top: 2px; }
+.job-review h3 {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.job-review .link-btn { font-size: 11.5px; color: var(--text-secondary); font-weight: 400; }
+.job-review .link-btn:hover { color: var(--accent-cyan-text); }
+.review-text, .review-muted { margin: 7px 0 0; line-height: 1.75; white-space: pre-wrap; }
+.review-muted, .review-footnote, .review-record b, .review-long summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.review-long summary { cursor: pointer; }
+.review-text:has(+ .review-long[open]) { display: none; }
+.review-heading, .review-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.review-heading { justify-content: space-between; }
+.review-heading .review-muted { margin: 0; }
+.review-heading select { margin-left: auto; }
+.result-line {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin: 12px 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.result-line strong { font-size: 17px; font-weight: 650; color: var(--text-primary); }
+.result-table {
+  width: 100%;
+  border-spacing: 0;
+  margin-top: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.result-table th, .result-table td { text-align: right; padding: 9px 12px; }
+.result-table tr > :first-child { text-align: left; }
+.result-table thead { color: var(--text-secondary); font-size: 11.5px; }
+.result-table th { font-weight: 500; }
+.result-table small { font-weight: 400; color: var(--text-secondary); white-space: nowrap; }
+.result-table tbody > tr > * { border-top: 1px solid var(--border); }
+.result-table td { font-family: var(--font-mono); font-size: 12px; white-space: nowrap; }
+.result-table td:first-of-type { color: var(--text-secondary); }
+.result-table .main-result { background: var(--bg-elevated); }
+.result-table .main-result > * { font-weight: 650; }
+.job-review .is-better { color: var(--accent-emerald-text); }
+.job-review .is-worse { color: var(--accent-rose-text); }
+.review-footnote { margin: 8px 0 0; }
+.review-fold { color: var(--text-secondary); border-bottom: 1px solid var(--border); }
+.review-fold summary {
+  cursor: pointer;
+  padding: 12px 0;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.review-fold summary:hover, .review-fold[open] { color: var(--text-primary); }
+.review-fold[open] { padding-bottom: 14px; }
+.review-record + .review-record, .review-links + .review-links { margin-top: 12px; }
+.review-record .review-text { margin-top: 2px; }
+.review-metrics { margin: 0; }
+.review-metrics > div { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; }
+.review-metrics dt { color: var(--text-secondary); }
+.review-metrics dd { margin: 0; }
+@container (max-width: 480px) {
+  .job-review { padding: 0; }
+  .result-table th, .result-table td { padding: 7px 6px; font-size: 11px; }
+  .result-table small { display: block; font-size: 10px; }
+  .review-heading .seg-btn { padding-inline: 6px; }
+}
+@media (max-width: 520px) {
+  .inspector-drawer { width: 100vw; }
+  .drawer-header, .drawer-body { padding-inline: 12px; }
+  .drawer-id-row { gap: 4px 8px; }
+  .drawer-tabs { padding-inline: 6px; }
+  .dtab-btn { padding-inline: 6px; font-size: 11.5px; }
 }
 
 .drawer-section {

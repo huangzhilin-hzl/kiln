@@ -1030,6 +1030,50 @@ BASELINE_NOTE_RE = re.compile(
     r"\b(?:baseline(?:\s+re-?measure)?|no-?op\s+control|stock\s+control|keepalive\s+baseline|unchanged.*control)\b",
     re.IGNORECASE,
 )
+PROMOTED_NOTE_RE = re.compile(
+    r"^Auto-promoted\s+(?:idle\s+)?(\w+)\s+from\s+(\w+)\s+(\d{6}-[0-9a-f]{4,})\s*:\s*(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+ENSEMBLE_NOTE_RE = re.compile(
+    r"\b(?:mega-?ensemble|super-?ensemble|ensemble|composite|synthesis|synthesizer|orthogonal\s+synthesis|multi-?patch|\d+-way|\d+-patch)\b",
+    re.IGNORECASE,
+)
+PATCH_COUNT_RE = re.compile(r"\b(\d+)\s*[- ]?patch(?:es)?\b", re.IGNORECASE)
+NOTE_PHASE_RE = re.compile(r"\bKILN_PHASE\s*=\s*([a-zA-Z_]+)\b", re.IGNORECASE)
+JOB_COLON_PATCH_RE = re.compile(r"^(\d{6}(?:-[0-9a-f]{6})?)\s*:\s*(.+)$")
+ANY_JOB_REF_RE = re.compile(r"\b(\d{6}-[0-9a-f]{6})\b|\b(\d{6})(?=:|\b)")
+
+# Ordered domain subsystem buckets for clean human-readable scope pills.
+SUBSYSTEM_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("kda", "KDA / Mamba", ("kda", "mamba", "conv1d", "ssm", "rank1_replay")),
+    ("mla", "MLA / Attention", ("mla", "attention", "qsa", "flash", "splitkv", "fa4", "gqa", "kv_cache", "rope", "qk_rope", "qk_norm", "o_proj", "q_b_proj", "qkv")),
+    ("moe", "MoE / FFN", ("moe", "swiglu", "silu", "shared_expert", "dense_mlp", "ffn", "marlin", "router", "w2", "w13", "grouped_mm", "moe_w2")),
+    ("spec", "Speculative (EAGLE / NextN)", ("eagle", "nextn", "dspark", "speculative", "draft", "mtp", "target_verify", "post_verify", "eh_proj")),
+    ("comm", "Collective / NVLS", ("comm", "nvls", "all_gather", "reduce_scatter", "all_to_all", "all_reduce", "multicast", "nccl", "nvlink", "p2p", "zero_copy")),
+    ("mhc", "MHC / Residual & Norm", ("mhc", "residual", "rmsnorm", "gated_rmsnorm", "norm", "sinkhorn", "controller")),
+    ("lm_head", "LM Head / Vocab", ("lm_head", "vocab", "logits", "argmax", "embed", "softcap", "sampler")),
+    ("indexer", "Indexer / Sparse TopK", ("indexer", "topk", "kpool", "head_gate", "sparse")),
+    ("quant", "FP8 / MXFP4 / GEMM", ("humming", "fp8", "mxfp4", "nvfp4", "mxfp8", "prequant", "quant", "gemv", "gemm", "swapab", "tf32", "tma", "wgmma")),
+    ("runtime", "CUDA Graph / Overlap", ("multistream", "overlap", "pdl", "cuda_graph", "cudagraph", "stream", "dispatch")),
+)
+
+GENERIC_TAG_STOPWORDS: frozenset[str] = frozenset({
+    "kda", "decode", "prefill", "all", "h20", "h20_3e", "b300", "sm90", "sm103",
+    "cuda", "triton", "fp8", "bf16", "fp16", "fp32", "tf32", "mxfp4", "nvfp4", "mxfp8",
+    "uint4", "int8", "dp8", "tp8", "tp4", "tp1", "ep8", "rank1", "verify", "draft",
+    "moe", "mla", "attention", "comm", "nvls", "pdl", "fused", "exact", "guarded",
+    "overlap", "multistream", "splitkv", "swapab", "nextn", "dspark", "eagle", "mtp",
+    "mamba", "speculative", "residual", "mhc", "ffn", "fma", "norm", "rmsnorm", "conv1d",
+    "quant", "prequant", "fusion", "clamp", "swiglu", "silu", "lm_head", "embed",
+    "argmax", "indexer", "kpool", "qkv", "w2", "w13", "o_proj", "q_b_proj", "dense_mlp",
+    "shared_expert", "moe_router", "head_gate", "private_logits", "target_verify",
+    "post_verify", "draft_extend", "all_to_all", "reduce_scatter", "all_gather",
+    "all_reduce", "multicast", "zero_copy", "streaming_store", "half_warp", "chunk8",
+    "paired", "stripe", "balanced_rs", "cta_tuned", "conv_multi", "humming", "marlin",
+    "fp8_linear", "gated_rmsnorm", "sinkhorn", "tma", "wgmma", "gemv", "gemm", "linear",
+    "eh_proj", "controller", "loop_ctrl", "decode_attn", "autotune", "collective",
+    "tanh_approx", "sparse", "qsa", "gqa", "rope", "kv_cache",
+})
 
 
 def _median_float(values: list[float]) -> float | None:
@@ -1481,4 +1525,472 @@ def build_job_comparison(
             "trace": trace_cmp,
         },
         "vs_parents": vs_parents,
+    }
+
+
+def _split_top_level(text: str, sep_pattern: str) -> list[str]:
+    """Split text on a regex separator only outside parentheses/brackets."""
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    i = 0
+    n = len(text)
+    rx = re.compile(sep_pattern)
+    while i < n:
+        ch = text[i]
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ")]":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+            i += 1
+            continue
+        if depth == 0:
+            m = rx.match(text, i)
+            if m:
+                chunk = "".join(buf).strip()
+                if chunk:
+                    parts.append(chunk)
+                buf = []
+                i = m.end()
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _detect_subsystems(tags: list[str], patch_names: list[str], targets: list[str], note: str) -> list[dict[str, str]]:
+    hay_tokens: set[str] = set()
+    for s in (*tags, *patch_names, *targets):
+        sl = str(s or "").lower()
+        hay_tokens.add(sl)
+        for tok in re.split(r"[^a-z0-9]+", sl):
+            if tok:
+                hay_tokens.add(tok)
+    note_l = note.lower()
+    matched: list[dict[str, str]] = []
+    for key, label, keywords in SUBSYSTEM_RULES:
+        hit = False
+        for kw in keywords:
+            if kw in hay_tokens:
+                hit = True
+                break
+            if "_" in kw and any(kw in t for t in hay_tokens):
+                hit = True
+                break
+            if len(kw) >= 4 and re.search(rf"\b{re.escape(kw)}\b", note_l):
+                hit = True
+                break
+        if hit:
+            matched.append({"key": key, "label": label})
+    return matched[:7]
+
+
+def _extract_named_patch_tags(tags: list[str]) -> list[str]:
+    """Identify snake_case specific patch identifiers inside job.tags (excluding generic category tags)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in tags:
+        tl = t.strip()
+        if not tl or tl.lower() in GENERIC_TAG_STOPWORDS:
+            continue
+        # Patch identifiers typically have >= 2 underscores (e.g. `kda_replay_ordered`, `mla_q8_strided_checked`).
+        if tl.count("_") >= 2 and re.match(r"^[A-Za-z][A-Za-z0-9_]+$", tl):
+            key = tl.lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(tl)
+    return out
+
+
+_PROPOSAL_FIELD = re.compile(
+    r"(?:^|[\n|;；]\s*|\s)(?:(?P<why>why|motivation|rationale|hypothesis|动机|原因|瓶颈|假设|优化目标)"
+    r"|(?P<plan>plan|what|change|方案|优化方案|改动)|validation|result|验证|结果)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+
+
+def _proposal_context(job: dict[str, Any], note: str, board: list[dict[str, Any]], jobs: dict[str, Any]) -> dict | None:
+    """Find a related pre-submit discussion, never use a subsequent result as motivation."""
+    ts = _safe_float(job.get("submitted_at"))
+    parents = job.get("parent_ids") or []
+    if not ts or job.get("timestamp_inferred") or len(parents) != 1 or not note or not job.get("agent"):
+        return None
+    parent = str(parents[0])
+    if not JID_HMS_RE.fullmatch(parent):
+        return None
+    ambiguous = any(jid != parent and jid.startswith(parent[:6]) for jid in jobs)
+    ref = re.compile(rf"\b{re.escape(parent)}\b" if ambiguous else rf"\b(?:{re.escape(parent)}|{parent[:6]}(?!-[0-9a-f]))\b")
+    # Require distinctive shared technical terms as well as the same parent.
+    terms = set(re.findall(r"\b(?=\w*\d)(?=\w*[a-z])\w{3,}\b", note.lower()))
+    if len(terms) < 2:
+        return None
+    matches = []
+    for msg in board:
+        if msg.get("agent") != job["agent"]:
+            continue
+        when = _safe_float(msg.get("ts"))
+        if not when or not 0 < ts - when <= 1800:
+            continue
+        text = str(msg.get("text") or "")
+        if ref.search(text) and len(terms.intersection(re.findall(r"\w+", text.lower()))) >= 2:
+            matches.append(msg)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _proposal_text(
+    job: dict[str, Any], note: str, board: list[dict[str, Any]], jobs: dict[str, Any],
+) -> dict[str, Any]:
+    extra = job.get("extra") if isinstance(job.get("extra"), dict) else {}
+    why = extra.get("motivation") or extra.get("rationale") or extra.get("why")
+    plan = extra.get("plan")
+    why = why.strip() if isinstance(why, str) else ""
+    plan = plan.strip() if isinstance(plan, str) else ""
+    fields = list(_PROPOSAL_FIELD.finditer(note))
+    for i, field in enumerate(fields):
+        end = fields[i + 1].start() if i + 1 < len(fields) else len(note)
+        value = note[field.end():end].strip()
+        if field["why"]:
+            why = why or value
+        elif field["plan"]:
+            plan = plan or value
+    if not plan and fields:
+        plan = note[:fields[0].start()].strip()
+    if not fields and not plan:
+        # Keep validation details in the original note rather than mixing them into the change.
+        plan = re.split(r"(?<=\.)\s+(?=ABBA\b|Validation\b|Verified\b|Tested\b|Preflight\b)", note, 1, flags=re.I)[0]
+    if not why:
+        # Keep the agent's own words when a free-form note explicitly gives a reason.
+        match = re.search(
+            r"(?:\bbecause\b|\bto (?:reduce|avoid|eliminate|improve|speed up|remove)\b|为了|由于)[^。；;\n]*?(?=\.\s|[。；;\n]|$)"
+            r"|\btargets?\s+\d+(?:\.\d+)?\s*(?:ms|us|µs|%)[^);\n]*",
+            note, re.IGNORECASE,
+        )
+        if match:
+            why = match.group().strip()
+
+    discussion = _proposal_context(job, note, board, jobs)
+    context = str(discussion["text"]) if discussion else ""
+    source = "note" if why else ""
+    if context and not why:
+        # A proposed operation count is a goal, not a measured speedup.
+        count = re.search(r"\b(\d+)\s*(?:to|→|->)\s*(\d+)\s+(shuffle|launch|load|store|barrier)(?:es|s)?\b", context, re.I)
+        if count and int(count[1]) > int(count[2]):
+            operation = {
+                "shuffle": "线程间数据交换（shuffle）", "launch": "内核启动",
+                "load": "加载", "store": "写入", "barrier": "同步屏障",
+            }[count[3].lower()]
+            why = f"目标是减少{operation}，从 {count[1]} 次降到 {count[2]} 次。"
+            source = "discussion"
+    if not why:
+        # These describe experimental designs, not an assertion about the agent's reasoning.
+        if job.get("agent") in ("baseline", "infra", "infra-keepalive") and BASELINE_NOTE_RE.search(note):
+            why = "测量未改动版本的性能，为后续评测提供参照。"
+        elif PROMOTED_NOTE_RE.match(str(job.get("note") or "")):
+            why = "将已有候选晋升到另一评测层级，复核它在该层级的表现。"
+        elif re.search(r"(?<![-\d])\b(?:repeat|retest|re-run|rerun|re-measure)\b", note, re.I):
+            why = "复测已有方案，检查之前的结果能否复现。"
+        elif re.search(r"\b(?:ablation|ablate|isolate|isolated)\b", note, re.I):
+            why = "单独测试这项改动，判断它对性能的影响。"
+        elif re.search(r"\b(?:ensemble|composite|multi-patch)\b", note, re.I):
+            why = "组合多项改动，检查它们一起运行时能否保留各自的收益。"
+        if why:
+            source = "inferred"
+    # A parent's measured bottlenecks are background only, never the agent's stated intent.
+    parent_context = ""
+    parents = job.get("parent_ids") or []
+    if not why and len(parents) == 1:
+        parent = jobs.get(parents[0]) or {}
+        if parent.get("status") == "done" and parent.get("tier") == job.get("tier"):
+            flag_names = {
+                "UNDERUTILIZED_HBM": "HBM 带宽利用率偏低",
+                "LAUNCH_OR_SYNC_BUBBLE": "内核启动或同步时出现空闲",
+                "STREAM_CONTENTION": "多流竞争",
+                "COLLECTIVE_LATENCY_BOUND": "集合通信延迟较高",
+            }
+            flags = parent.get("roofline_flags") or []
+            parent_context = "、".join(label for flag, label in flag_names.items() if flag in flags)
+    return {
+        "motivation": why, "motivation_source": source, "plan": plan,
+        "context": context, "parent_context": parent_context,
+    }
+
+
+def extract_proposal_summary(
+    job: dict[str, Any],
+    *,
+    patch_inspection: dict[str, Any] | None = None,
+    board_messages: list[dict[str, Any]] | None = None,
+    jobs_by_id: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Parse what optimization the agent proposed into clean, structured UI-ready fields."""
+    raw_note = str(job.get("note") or "").strip()
+    tags = [str(t) for t in (job.get("tags") or ()) if t]
+    parent_ids = [str(p) for p in (job.get("parent_ids") or ()) if p]
+    ex = job.get("extra") if isinstance(job.get("extra"), dict) else {}
+    pi = patch_inspection if isinstance(patch_inspection, dict) else None
+    ast_patches = list(pi.get("patches") or ()) if pi else []
+    jobs_map = jobs_by_id or {}
+
+    # Build 6-digit prefix index for resolving short job refs like `034423` -> `034423-97a581`.
+    prefix_map: dict[str, str] = {}
+    for pid in parent_ids:
+        if len(pid) >= 6 and pid[:6].isdigit():
+            prefix_map.setdefault(pid[:6], pid)
+    for jid in jobs_map:
+        if len(jid) >= 6 and jid[:6].isdigit():
+            prefix_map.setdefault(jid[:6], jid)
+
+    def _resolve_ref(token: str | None) -> tuple[str | None, bool, float | None]:
+        if not token:
+            return None, False, None
+        full = token if token in jobs_map else prefix_map.get(token[:6], token)
+        target = jobs_map.get(full)
+        if target:
+            return full, True, _safe_float(target.get("speedup"))
+        return full, False, None
+
+    # Detect promotion wrapper (`Auto-promoted idle slow from fast <jid>: ...`)
+    promoted_from: str | None = None
+    work_note = raw_note
+    m_prom = PROMOTED_NOTE_RE.match(raw_note)
+    if m_prom:
+        promoted_from = m_prom.group(3)
+        work_note = m_prom.group(4).strip()
+
+    # Determine optimization kind
+    is_baseline = bool(
+        BASELINE_NOTE_RE.search(work_note)
+        and not job.get("is_ensemble")
+        and not ast_patches
+        and not tags
+    )
+    if is_baseline:
+        kind, kind_label = "baseline", "基线 / 对照组"
+    elif m_prom or job.get("agent") == "auto_promoter":
+        if job.get("is_ensemble") or len(parent_ids) > 1 or ENSEMBLE_NOTE_RE.search(work_note):
+            kind, kind_label = "ensemble", "晋升复测 · 多补丁融合"
+        else:
+            kind, kind_label = "promoted", "跨 Tier 晋升复测"
+    elif job.get("is_ensemble") or len(parent_ids) > 1 or ENSEMBLE_NOTE_RE.search(work_note):
+        kind, kind_label = "ensemble", "多补丁融合 Ensemble"
+    else:
+        kind, kind_label = "single", "单点优化"
+
+    # Extract phase
+    phase = None
+    if pi and pi.get("effective_phase") and pi["effective_phase"] != "all":
+        phase = str(pi["effective_phase"])
+    if not phase and ex.get("phase"):
+        phase = str(ex["phase"])
+    if not phase:
+        m_ph = NOTE_PHASE_RE.search(work_note)
+        if m_ph:
+            phase = m_ph.group(1).lower()
+    if not phase:
+        if "pure-decode" in work_note.lower() or ("decode" in tags and "prefill" not in tags):
+            phase = "decode"
+        elif "prefill" in tags and "decode" not in tags:
+            phase = "prefill"
+        else:
+            phase = "all"
+
+    # Parse headline + structured body clauses from `work_note`
+    headline = ""
+    body_text = ""
+    if work_note:
+        # Split on first `:` outside parentheses if prefix looks like a title (not a job prefix like `034423:foo`).
+        colon_idx = -1
+        depth = 0
+        for idx, ch in enumerate(work_note):
+            if ch in "([":
+                depth += 1
+            elif ch in ")]":
+                depth = max(0, depth - 1)
+            elif ch == ":" and depth == 0 and idx >= 4:
+                prefix = work_note[:idx]
+                if not re.match(r"^\d{6}$", prefix.strip()):
+                    colon_idx = idx
+                    break
+        if colon_idx != -1 and colon_idx <= 260:
+            raw_head = work_note[:colon_idx].strip()
+            body_text = work_note[colon_idx + 1 :].strip()
+            # Clean noisy parenthetical operational telemetry from headline (e.g. `(--trace 2-repeat, KILN_PHASE=decode)`).
+            cleaned_head = re.sub(r"\s*\([^)]*(?:AST hashes|KILN_PHASE|--trace|leaf parents|SHA\s+[0-9a-f]+)[^)]*\)", "", raw_head, flags=re.IGNORECASE).strip()
+            headline = re.sub(r"\s{2,}", " ", cleaned_head) or raw_head
+        else:
+            headline = work_note[:160] + ("…" if len(work_note) > 160 else "")
+
+    # Build structured optimization items
+    items: list[dict[str, Any]] = []
+    seen_item_names: set[str] = set()
+
+    # 1. Gold standard: AST-parsed @kiln_patch list
+    if ast_patches:
+        for p in ast_patches:
+            pname = str(p.get("name") or "").strip()
+            if not pname:
+                continue
+            seen_item_names.add(pname.lower())
+            items.append({
+                "name": pname,
+                "detail": "",
+                "phase": str(p.get("phase") or phase or "all"),
+                "targets": [str(t) for t in (p.get("targets") or ()) if t],
+                "ref_job_id": None,
+                "ref_job_known": False,
+                "ref_job_speedup": None,
+                "source": "ast",
+            })
+
+    # 2. Structured clauses parsed from `body_text` (or `work_note` if no AST patches)
+    note_clause_source = body_text or (work_note if (not ast_patches and (" + " in work_note or " -> " in work_note)) else "")
+    if note_clause_source:
+        clause_body = re.sub(r"^(?:composes?|combines?|merges?|includes?)\s+", "", note_clause_source, flags=re.IGNORECASE).strip()
+        # Split top-level on ` + `, ` -> `, or `; `
+        raw_clauses = _split_top_level(clause_body, r"\s*(?:\+|->|;)\s*")
+        # Only turn into structured bullets when there are >= 2 distinct clauses (or an explicit `HHMMSS:patch` reference)
+        if len(raw_clauses) >= 2 or (len(raw_clauses) == 1 and JOB_COLON_PATCH_RE.match(raw_clauses[0])):
+            for cl in raw_clauses:
+                c = cl.strip().rstrip("!.,")
+                if not c or len(c) < 3:
+                    continue
+                # Skip pure telemetry/meta suffixes
+                if re.match(r"^(?:KILN_PHASE=|all \d+ patches|disk-backed|official \d+s)", c, re.IGNORECASE):
+                    continue
+                ref_tok: str | None = None
+                name_part = c
+                detail_part = ""
+
+                # Handle `v27 w/ 034851:eagle_mamba_commit_overlap_v2 (171 hits)`
+                m_with = re.match(r"^(v\d+\s+w/\s+)(\d{6}(?:-[0-9a-f]{6})?\s*:\s*.+)$", c, re.IGNORECASE)
+                if m_with:
+                    c = m_with.group(2)
+
+                m_jc = JOB_COLON_PATCH_RE.match(c)
+                if m_jc:
+                    ref_tok = m_jc.group(1)
+                    rest = m_jc.group(2).strip()
+                    m_par = re.match(r"^([^\s(]+)\s*(.*)$", rest)
+                    if m_par:
+                        name_part = m_par.group(1).strip()
+                        detail_part = m_par.group(2).strip()
+                    else:
+                        name_part = rest
+                else:
+                    # Extract optional parenthetical detail at end
+                    m_end = re.match(r"^(.+?)\s*\(([^()]{2,80})\)\s*$", c)
+                    if m_end and len(m_end.group(1).strip()) >= 3:
+                        name_part = m_end.group(1).strip()
+                        detail_part = m_end.group(2).strip()
+                    m_ref = ANY_JOB_REF_RE.search(c)
+                    if m_ref:
+                        ref_tok = m_ref.group(1) or m_ref.group(2)
+
+                # Don't duplicate items already listed from AST patches
+                norm_k = name_part.lower()
+                if norm_k in seen_item_names:
+                    # Enrich existing AST item with note ref/detail if missing
+                    for existing in items:
+                        if existing["name"].lower() == norm_k:
+                            if detail_part and not existing["detail"]:
+                                existing["detail"] = detail_part
+                            if ref_tok and not existing["ref_job_id"]:
+                                rid, known, rspd = _resolve_ref(ref_tok)
+                                existing["ref_job_id"] = rid
+                                existing["ref_job_known"] = known
+                                existing["ref_job_speedup"] = rspd
+                            break
+                    continue
+
+                seen_item_names.add(norm_k)
+                rid, known, rspd = _resolve_ref(ref_tok)
+                items.append({
+                    "name": name_part,
+                    "detail": detail_part,
+                    "phase": phase,
+                    "targets": [],
+                    "ref_job_id": rid,
+                    "ref_job_known": known,
+                    "ref_job_speedup": rspd,
+                    "source": "note",
+                })
+
+    # 3. Additional named patch identifiers from `tags` (when no AST source was archived)
+    named_tag_patches: list[str] = []
+    if not ast_patches:
+        for ptag in _extract_named_patch_tags(tags):
+            if ptag.lower() not in seen_item_names:
+                named_tag_patches.append(ptag)
+
+    # Patch count estimate
+    patch_count: int | None = None
+    if ast_patches:
+        patch_count = len(ast_patches)
+    else:
+        m_pc = PATCH_COUNT_RE.search(work_note)
+        if m_pc:
+            patch_count = int(m_pc.group(1))
+        elif items:
+            patch_count = len(items) + len(named_tag_patches)
+        elif named_tag_patches:
+            patch_count = len(named_tag_patches)
+
+    # Related Shared Board messages mentioning this exact job ID (or unambiguous 6-digit prefix by same agent/verifier)
+    related_board: list[dict[str, Any]] = []
+    jid = str(job.get("id") or "")
+    prefix6 = jid[:6] if len(jid) >= 6 and jid[:6].isdigit() else ""
+    if board_messages and jid:
+        unique_prefix = prefix6 and sum(key.startswith(prefix6) for key in jobs_map) == 1
+        exact_hits: list[dict[str, Any]] = []
+        prefix_hits: list[dict[str, Any]] = []
+        for m in reversed(board_messages):
+            txt = str(m.get("text") or "")
+            if not txt:
+                continue
+            if jid in txt:
+                exact_hits.append({"ts": _safe_float(m.get("ts")), "agent": str(m.get("agent") or ""), "text": txt})
+                if len(exact_hits) >= 3:
+                    break
+            elif unique_prefix and len(exact_hits) < 2 and len(prefix_hits) < 2:
+                mag = str(m.get("agent") or "")
+                if mag in (job.get("agent"), "verifier") and re.search(rf"\b{re.escape(prefix6)}\b(?!-[0-9a-f])", txt):
+                    prefix_hits.append({"ts": _safe_float(m.get("ts")), "agent": mag, "text": txt})
+        related_board = (exact_hits or prefix_hits)[:2]
+
+    all_targets = list(pi.get("targets") or ()) if pi else []
+    subsystems = _detect_subsystems(
+        tags,
+        [it["name"] for it in items] + named_tag_patches,
+        all_targets,
+        work_note,
+    )
+
+    note_is_simple = bool(
+        not items
+        and not named_tag_patches
+        and len(raw_note) <= 220
+    )
+
+    return {
+        **_proposal_text(job, work_note, board_messages or [], jobs_map),
+        "kind": kind,
+        "kind_label": kind_label,
+        "headline": headline or (work_note if work_note else "无实验备注"),
+        "phase": phase,
+        "promoted_from": promoted_from,
+        "patch_count": patch_count,
+        "subsystems": subsystems,
+        "build_triggers": list(pi.get("build_triggers") or ()) if pi else [],
+        "items": items,
+        "extra_patch_tags": named_tag_patches,
+        "related_board": related_board,
+        "raw_note": raw_note,
+        "note_is_simple": note_is_simple,
     }

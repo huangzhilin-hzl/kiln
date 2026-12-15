@@ -1709,6 +1709,29 @@ button.hm-label .hm-count, .hm-label[aria-expanded="true"] svg { color: var(--hm
 .review-heading { justify-content: space-between; }
 .review-heading .review-muted { margin: 0; }
 .review-heading select { margin-left: auto; }
+.job-review .basis {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: var(--bg-panel);
+  border-left: 2px solid var(--border-strong);
+  line-height: 1.6;
+}
+.basis h4 { margin: 0; font-size: 13px; font-weight: 650; }
+.basis-row {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 9px;
+  font-variant-numeric: tabular-nums;
+}
+.basis-row > b { font-size: 12px; font-weight: 500; color: var(--text-secondary); }
+.basis-row .link-btn { color: var(--accent-cyan-text); }
+.basis-source { display: block; font-size: 11.5px; color: var(--text-secondary); }
+.basis-source summary { cursor: pointer; width: fit-content; }
+.basis-source summary:hover { color: var(--accent-cyan-text); }
+.basis-source .review-text { margin-top: 4px; font-size: 12px; }
+.basis time { font-variant-numeric: tabular-nums; }
+.review-muted.audit-note { margin: 10px 0; color: var(--accent-amber); }
 .result-line {
   display: flex;
   align-items: baseline;

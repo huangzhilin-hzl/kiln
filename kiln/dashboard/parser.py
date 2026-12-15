@@ -1611,6 +1611,7 @@ def _extract_named_patch_tags(tags: list[str]) -> list[str]:
 
 _PROPOSAL_FIELD = re.compile(
     r"(?:^|[\n|;；]\s*|\s)(?:(?P<why>why|motivation|rationale|hypothesis|动机|原因|瓶颈|假设|优化目标)"
+    r"|(?P<evidence>evidence|basis|observation|依据|判断依据|证据|观测数据)"
     r"|(?P<plan>plan|what|change|方案|优化方案|改动)|validation|result|验证|结果)\s*[:：]\s*",
     re.IGNORECASE,
 )
@@ -1644,11 +1645,147 @@ def _proposal_context(job: dict[str, Any], note: str, board: list[dict[str, Any]
     return matches[0] if len(matches) == 1 else None
 
 
+_TIMING_CHANGE = re.compile(r"\d+(?:\.\d+)?\s*(?:[uµμmn]s)?\s*(?:→|->|to)\s*\d+(?:\.\d+)?\s*[uµμmn]s\b", re.I)
+_CHECK = re.compile(
+    r"\b(?:(?:\d+|zero)\s+(?:spills?|registers?)|\d+ static \w+|(?:ptxas|SASS|microbench\w*|ABBA)"
+    r"[^.。;\n]{0,80}\d+(?:\.\d+)?\s*(?:[uµμmn]s|GB/s|TFLOPS|×|x))\b", re.I,
+)
+
+
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+|(?<=[。！？])|\n", text) if s.strip()]
+
+
+def _shuffle_estimate(text: str) -> str:
+    """Explain a documented XOR reduce-scatter only if both operation counts reconcile."""
+    tree = re.search(r"\b(eight|\d{1,3})-column XOR(\d+(?:/\d+)+) reduce-scatter\b", text, re.I)
+    counts = re.search(r"\b(\d+) (?:to|→|->) (\d+) shuffles\b", text, re.I)
+    if not tree or not counts:
+        return ""
+    cols = 8 if tree[1].lower() == "eight" else int(tree[1])
+    strides = tree[2].split("/")
+    if not cols or len(strides) > 10 or strides != [str(1 << i) for i in reversed(range(len(strides)))]:
+        return ""
+    steps = [max(1, cols >> i) for i in range(len(strides))]
+    if (str(cols * len(steps)), str(sum(steps))) != counts.groups():
+        return ""
+    reduced = " + ".join(map(str, steps))
+    return f"独立归约需要 {cols} × {len(steps)} = {counts[1]} 次 shuffle。逐轮缩小范围后，预计需 {reduced} = {counts[2]} 次。"
+
+
+def _related_check(job: dict, note: str, discussion: dict, board: list[dict]) -> dict | None:
+    """A follow-up may contain several unrelated experiments. Match just one sentence."""
+    def terms(text: str) -> set[str]:
+        return set(re.findall(r"\b\w+\b", text.lower()))
+
+    shared = terms(note) & terms(discussion["text"])
+    shapes = {t for t in shared if re.fullmatch(r"\d+x\d+(?:x\d+)*", t)}
+    operators = shared & {"ffn", "moe", "gemm", "gemv", "mla", "kda", "rope", "attention", "conv", "rmsnorm"}
+    symbols = {t for t in shared if "_" in t and len(t) >= 10}
+    if not symbols and not (shapes and operators):
+        return None
+    matches = []
+    for msg in board:
+        ts = _safe_float(msg.get("ts"))
+        if msg.get("agent") != job["agent"] or not ts or not float(discussion["ts"]) < ts < float(job["submitted_at"]):
+            continue
+        for line in _sentences(str(msg.get("text") or "")):
+            tokens = terms(line)
+            if not (symbols & tokens or (shapes & tokens and operators & tokens)):
+                continue
+            if re.search(r"\b\d{6}\b", line) or not (_CHECK.search(line) or _TIMING_CHANGE.search(line)):
+                continue
+            matches.append({"kind": "check", "ts": ts, "agent": job["agent"], "text": line})
+    return matches[0] if len(matches) == 1 else None
+
+
+def _proposal_evidence(
+    job: dict, note: str, observation: str, discussion: dict | None, board: list[dict], jobs: dict, micro: list[dict],
+) -> dict[str, Any]:
+    """Separate cited observations, prior benchmarks and later validation by provenance and time."""
+    submitted = None if job.get("timestamp_inferred") else _safe_float(job.get("submitted_at"))
+    agent = job.get("agent")
+    evidence = []
+    result: dict[str, Any] = {"evidence": evidence, "prior_reference": None, "validation": None}
+    if observation:
+        evidence.append({"kind": "note", "ts": submitted, "agent": agent, "text": observation})
+    elif not discussion and not _PROPOSAL_FIELD.search(note):
+        excerpt = next((s for s in _sentences(note) if _TIMING_CHANGE.search(s) or _CHECK.search(s)), None)
+        if excerpt:
+            evidence.append({"kind": "excerpt", "ts": submitted, "agent": agent, "text": excerpt})
+    if not submitted or not agent:
+        return result
+
+    if discussion:
+        evidence.append({
+            "kind": "discussion", "ts": float(discussion["ts"]), "agent": agent,
+            "text": discussion["text"], "estimate": _shuffle_estimate(discussion["text"]),
+        })
+        check = _related_check(job, note, discussion, board)
+        if check:
+            evidence.append(check)
+
+    # created_at is the start of the microbenchmark, not when its result became available.
+    for run in micro:
+        mid = str(run.get("id") or "")
+        if not JID_HMS_RE.fullmatch(mid) or not re.search(rf"\b{re.escape(mid)}\b", f"{observation} {note}"):
+            continue
+        start, elapsed = _safe_float(run.get("created_at")), _safe_float(run.get("elapsed_s"))
+        ratio = _safe_float(run.get("geomean_speedup"))
+        if (run.get("agent") == agent and run.get("status") == "done" and start and elapsed is not None
+                and elapsed >= 0 and start + elapsed < submitted and ratio and ratio > 0):
+            evidence.append({"kind": "micro", "ts": start + elapsed, "agent": agent,
+                             "text": f"{mid} · 几何平均加速比 {ratio:.4f}×"})
+
+    # An earlier parent is a reference, not proof of the agent's intent.
+    parents = job.get("parent_ids") or []
+    pid = parents[0] if len(parents) == 1 else None
+    parent = jobs.get(pid) or {}
+    finished = _safe_float(parent.get("finished_at"))
+    if (pid and parent.get("status") == "done" and job.get("tier") and parent.get("tier") == job["tier"]
+            and not parent.get("timestamp_inferred") and finished and finished < submitted):
+        speedup = _safe_float(parent.get("speedup"))
+        result["prior_reference"] = {
+            "id": pid, "agent": parent.get("agent"), "ts": finished, "speedup": speedup,
+            "text": "", "excerpt": "",
+        }
+    else:
+        pid = None
+    jid = job.get("id")
+    for msg in board:
+        ts = _safe_float(msg.get("ts"))
+        text = str(msg.get("text") or "")
+        if not ts or not text:
+            continue
+        prior = pid and pid in text and finished <= ts < submitted and msg.get("agent") == parent.get("agent")
+        after = jid and jid in text and ts > submitted and msg.get("agent") == agent
+        if not (prior or after):
+            continue
+        ref = pid if prior else jid
+        # Require the complete ID and ignore subsequent topics in the same post.
+        if not re.search(rf"^\s*(?:A\d+\s+|agent_\d+[: ]+)?{re.escape(ref)}\b", text, re.I):
+            continue
+        for line in _sentences(text):
+            if re.search(r"\b\d{6}-[a-f0-9]{6}\b", line.replace(ref, "")):
+                break
+            if _TIMING_CHANGE.search(line):
+                item = {"ts": ts, "agent": msg["agent"], "text": text, "excerpt": line}
+                if prior:
+                    result["prior_reference"].update(item)
+                elif not result["validation"] or ts < result["validation"]["ts"]:
+                    result["validation"] = item
+                break
+    evidence.sort(key=lambda item: item["ts"])
+    return result
+
+
 def _proposal_text(
-    job: dict[str, Any], note: str, board: list[dict[str, Any]], jobs: dict[str, Any],
+    job: dict[str, Any], note: str, board: list[dict[str, Any]], jobs: dict[str, Any], micro: list[dict],
 ) -> dict[str, Any]:
     extra = job.get("extra") if isinstance(job.get("extra"), dict) else {}
     why = extra.get("motivation") or extra.get("rationale") or extra.get("why")
+    observation = extra.get("evidence") or extra.get("basis")
+    observation = observation.strip() if isinstance(observation, str) else ""
     plan = extra.get("plan")
     why = why.strip() if isinstance(why, str) else ""
     plan = plan.strip() if isinstance(plan, str) else ""
@@ -1658,6 +1795,8 @@ def _proposal_text(
         value = note[field.end():end].strip()
         if field["why"]:
             why = why or value
+        elif field["evidence"]:
+            observation = observation or value
         elif field["plan"]:
             plan = plan or value
     if not plan and fields:
@@ -1687,6 +1826,8 @@ def _proposal_text(
                 "load": "加载", "store": "写入", "barrier": "同步屏障",
             }[count[3].lower()]
             why = f"目标是减少{operation}，从 {count[1]} 次降到 {count[2]} 次。"
+            if count[3].lower() == "shuffle" and "reduce-scatter" in context.lower():
+                why = f"Agent 怀疑逐列归约时线程间的数据交换开销过高，想把每组 shuffle 从 {count[1]} 次减到 {count[2]} 次。"
             source = "discussion"
     if not why:
         # These describe experimental designs, not an assertion about the agent's reasoning.
@@ -1718,7 +1859,9 @@ def _proposal_text(
             parent_context = "、".join(label for flag, label in flag_names.items() if flag in flags)
     return {
         "motivation": why, "motivation_source": source, "plan": plan,
+        "native_return": bool(re.search(r"\bnative[- ]return\b", note, re.I) and "diagnostic" in (job.get("tags") or [])),
         "context": context, "parent_context": parent_context,
+        **_proposal_evidence(job, note, observation, discussion, board, jobs, micro),
     }
 
 
@@ -1727,6 +1870,7 @@ def extract_proposal_summary(
     *,
     patch_inspection: dict[str, Any] | None = None,
     board_messages: list[dict[str, Any]] | None = None,
+    micro_runs: list[dict[str, Any]] | None = None,
     jobs_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Parse what optimization the agent proposed into clean, structured UI-ready fields."""
@@ -1979,7 +2123,7 @@ def extract_proposal_summary(
     )
 
     return {
-        **_proposal_text(job, work_note, board_messages or [], jobs_map),
+        **_proposal_text(job, work_note, board_messages or [], jobs_map, micro_runs or []),
         "kind": kind,
         "kind_label": kind_label,
         "headline": headline or (work_note if work_note else "无实验备注"),

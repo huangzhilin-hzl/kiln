@@ -80,6 +80,71 @@ function prose(text, fallback) {
     <details class="review-long"><summary>完整内容</summary><p class="review-text">${escHtml(text)}</p></details>`;
 }
 
+function localTime(ts) {
+  if (!ts) return "";
+  const date = new Date(ts * 1000);
+  return `<time title="${escHtml(date.toLocaleString("zh-CN"))}">${date.toLocaleTimeString("zh-CN", { hour12: false })}</time>`;
+}
+
+function evidenceRow(label, item, summary, source) {
+  const caption = `${escHtml(source)} · ${escHtml(item.agent || "Agent")} ${localTime(item.ts)}`;
+  const trace = source && item.text && summary !== escHtml(item.text) ? `<details class="basis-source">
+    <summary>${caption}</summary>
+    <p class="review-text">${escHtml(item.text)}</p>
+  </details>` : source ? `<span class="basis-source">${caption}</span>` : "";
+  return `<div class="basis-row"${item.kind === "discussion" ? " data-discussion" : ""}><b>${escHtml(label)}</b><div>${summary}${trace}</div></div>`;
+}
+
+function checkSummary(text) {
+  const instructions = text.match(/\b(\d+) vs (\d+) static ([A-Z][A-Z0-9_.]*)\b/);
+  if (!instructions) return text;
+  const [, current, reference, opcode] = instructions;
+  const parts = [`静态 ${opcode} 指令数为 ${current} 条，对照为 ${reference} 条`];
+  if (/\b0 spills\b/.test(text)) parts.push("无寄存器溢出");
+  const cases = text.match(/\b(\d+) (?:CTA )?CPU cases exact\b/);
+  if (cases) parts.push(`${cases[1]} 个 CPU 测试用例结果一致`);
+  return parts.join("，") + "。";
+}
+
+function timingExcerpt(item) {
+  // Keep projected savings in the source post, separate from the timing pairs.
+  return item.excerpt.split(/,\s+(?:expecting|projecting|estimated)\b/i)[0]
+    .replace(/(\d)(?:us|µs|μs)\b/g, "$1 µs").replace(/(\d)→(\d)/g, "$1 → $2");
+}
+
+function rationale(proposal, job) {
+  const prior = proposal.prior_reference;
+  const items = proposal.evidence || [];
+  const rows = [];
+  if (prior && (prior.excerpt || prior.speedup || proposal.parent_context)) {
+    const text = prior.excerpt ? timingExcerpt(prior) : [prior.speedup && `加速比 ${prior.speedup.toFixed(4)}×`, proposal.parent_context].filter(Boolean).join(" · ");
+    rows.push(evidenceRow("父任务参考", prior,
+      `<button class="link-btn mono" data-open-job="${escHtml(prior.id)}">${escHtml(prior.id)} ↗</button> ${escHtml(text)}`, "看板原文"));
+  }
+  const names = { note: "提交依据", excerpt: "备注摘录", micro: "微基准", discussion: "相关讨论", check: "离线检查" };
+  for (const item of items) {
+    const board = ["discussion", "check"].includes(item.kind);
+    const summary = item.estimate || (item.kind === "check" ? checkSummary(item.text) : item.text);
+    const short = summary.length > 180 ? summary.slice(0, 178) + "…" : summary;
+    rows.push(evidenceRow(item.estimate ? "代码推算" : names[item.kind], item, escHtml(short),
+      board ? "关联看板" : item.kind === "micro" ? "微基准记录" : "提交记录"));
+  }
+  let caveat = "";
+  if (!items.length) {
+    caveat = prior ? "Agent 未记录判断依据。父任务数据仅供参考。" : "没有找到可核对的提交依据。";
+  } else if (items.some(it => it.estimate) && !job.has_kernel_report) {
+    caveat = "没有逐内核计时，无法仅凭指令数确定该算子占端到端耗时的比例。";
+  }
+  if (!rows.length) return `<p class="review-muted">${caveat}</p>`;
+  return `<div class="basis">
+    <div class="review-heading"><h4>判断依据</h4>
+      ${job.submitted_at && !job.timestamp_inferred ? `<span class="review-muted">${localTime(job.submitted_at)} 提交</span>` : ""}
+    </div>
+    ${rows.join("")}
+    ${caveat ? `<p class="review-footnote">${caveat}</p>` : ""}
+  </div>`;
+}
+
 function failureDetails(job) {
   const message = String(job.invalidated_reason || job.error || "").trim();
   if (!message) return "";
@@ -150,20 +215,21 @@ export function renderDrawerOverview(body, detail, runId, openJob) {
   const parents = comparison.vs_parents;
   const plan = proposal.plan || detail.patch_inspection?.patches?.map(p => p.name).join(" · ");
   const evidence = [
-    proposal.context && ["提交前的相关讨论", proposal.context],
+    proposal.context && !proposal.evidence && ["提交前的相关讨论", proposal.context],
     job.note && ["提交备注", job.note],
-    ...(proposal.related_board || [])
+    ...(proposal.related_board || []).filter(m => m.text !== proposal.validation?.text)
       .map(m => [`共享看板 · ${m.agent}`, m.text]),
   ].filter(Boolean).map(([label, text]) =>
     `<div class="review-record"><b>${escHtml(label)}</b><p class="review-text">${escHtml(text)}</p></div>`
   ).join("");
   const reason = { discussion: "根据提交前讨论归纳", inferred: "根据备注推测", note: "查看提交原文" }[proposal.motivation_source];
+  const validation = proposal.validation;
   const showParents = parents.length > 0 && job.status === "done";
   body.innerHTML = `<article class="job-review">
     <section>
       <h3>优化动机 ${reason && evidence ? `<button class="link-btn" data-show-records>${reason} ↗</button>` : ""}</h3>
-      ${prose(proposal.motivation, "Agent 未单独记录优化原因。")}
-      ${proposal.parent_context ? `<p class="review-muted">父任务诊断提示${escHtml(proposal.parent_context)}。</p>` : ""}
+      ${proposal.motivation ? prose(proposal.motivation) : ""}
+      ${rationale(proposal, job)}
     </section>
     <section>
       <h3>优化方案</h3>
@@ -180,7 +246,11 @@ export function renderDrawerOverview(body, detail, runId, openJob) {
           ${parents.map((p, i) => `<option value="${i}">${escHtml(p.parent_id)} · ${escHtml(p.parent_agent)}</option>`).join("")}
         </select>` : ""}
       </div>
+      ${proposal.native_return ? '<p class="review-muted audit-note">旁路校验同时运行原实现和候选实现，返回原实现的结果。下表包含校验开销，不能用来估计直接替换后的吞吐。</p>' : ""}
       <div data-comparison aria-live="polite">${comparisonHtml(detail)}</div>
+      ${validation ? `<div class="basis"><h4>提交后验证</h4>
+        ${evidenceRow("计时对照", validation, escHtml(timingExcerpt(validation)), "看板原文")}
+      </div>` : ""}
       ${failureDetails(job)}
     </section>
     ${fold("提交备注与相关讨论", evidence)}
@@ -201,6 +271,13 @@ export function renderDrawerOverview(body, detail, runId, openJob) {
   body.querySelectorAll("[data-ref]").forEach(btn => btn.addEventListener("click", () => toggle(btn.dataset.ref === "parent")));
   select?.addEventListener("change", () => toggle(true));
   body.querySelector("[data-show-records]")?.addEventListener("click", () => {
+    const discussion = proposal.motivation_source === "discussion" && body.querySelector("[data-discussion]");
+    if (discussion) {
+      const source = discussion.querySelector("details");
+      if (source) source.open = true;
+      discussion.scrollIntoView({ block: "nearest" });
+      return;
+    }
     const records = body.querySelector(".review-record").closest("details");
     records.open = true;
     records.querySelector("summary").focus();

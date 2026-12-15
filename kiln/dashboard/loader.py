@@ -377,7 +377,7 @@ def _add_overview(detail: dict[str, Any], bundle: dict[str, Any]) -> dict[str, A
     ]
     detail["proposal"] = extract_proposal_summary(
         job, patch_inspection=detail.get("patch_inspection"),
-        board_messages=bundle.get("board"), jobs_by_id=jobs,
+        board_messages=bundle.get("board"), jobs_by_id=jobs, micro_runs=bundle.get("micro"),
     )
     detail["comparison"] = build_job_comparison(
         job, tier_baseline=baseline,

@@ -142,6 +142,36 @@ function jobTooltipHtml(job, runLabel, metricKey) {
   `;
 }
 
+export function classifyJobOutcome(job, metricKey) {
+  const st = job.status || "done";
+  if (st === "queued" || st === "running") return "pending";
+  if (st === "cancelled") return "cancelled";
+  if (st === "incorrect") return "incorrect";
+  if (st === "crashed" || st === "invalid" || st === "invalidated") return "crashed";
+  const rawVal = job[metricKey];
+  if (st === "done" && rawVal !== null && rawVal !== undefined && Number.isFinite(Number(rawVal))) {
+    return "valid";
+  }
+  return "missing_metric";
+}
+
+function buildStepEnvelope(pts, lowerBetter, maxX) {
+  const envelope = [];
+  let bestY = null;
+  for (const pt of pts) {
+    const improved = bestY === null || (lowerBetter ? pt.y < bestY : pt.y > bestY);
+    if (improved) {
+      if (bestY !== null) envelope.push({ x: pt.x, y: bestY, job: pt.job });
+      bestY = pt.y;
+      envelope.push({ x: pt.x, y: bestY, job: pt.job });
+    }
+  }
+  if (bestY !== null && envelope.length && maxX > envelope[envelope.length - 1].x) {
+    envelope.push({ x: maxX, y: bestY, job: envelope[envelope.length - 1].job });
+  }
+  return envelope;
+}
+
 /**
  * Hero Evolution Chart: Multi-run or single-run Trial Scatter + Best-so-Far Step Envelope
  */
@@ -159,20 +189,27 @@ export function renderEvolutionChart({
   onZoomChange = null,
   onSelectJob = null,
 }) {
+  // Always abort previous window listeners before re-rendering.
+  host._kilnAbort?.abort();
+  host._kilnAbort = new AbortController();
+  const { signal } = host._kilnAbort;
+
   const width = Math.max(host.clientWidth || 720, 360);
   const height = Math.max(host.clientHeight || 360, 260);
   const isCompare = seriesList.length > 1;
   const effectiveColorBy = isCompare ? "run" : colorBy;
   const lowerBetter = LOWER_IS_BETTER.has(metricKey);
 
-  // Build points per series.
+  // Build points per series using unified outcome classifier.
   const allAgents = [];
   const allTiers = [];
+  let missingMetricCount = 0;
+
   const prepared = seriesList.map((s, sIdx) => {
     const sorted = [...s.jobs].sort((a, b) => ((a.submitted_at || 0) - (b.submitted_at || 0)) || a.id.localeCompare(b.id));
     const t0 = sorted.find((j) => j.submitted_at)?.submitted_at || 0;
     const validPts = [];
-    const failedPts = [];
+    const railPts = []; // incorrect | crashed | pending only (NOT missing_metric or cancelled)
 
     sorted.forEach((job, idx) => {
       allAgents.push(job.agent);
@@ -180,44 +217,68 @@ export function renderEvolutionChart({
       const x = xMode === "step"
         ? idx + 1
         : (job.submitted_at && t0 ? Math.max(0, (job.submitted_at - t0) / 3600) : idx * 0.05);
-      const rawVal = job[metricKey];
-      const y = rawVal !== null && rawVal !== undefined && Number.isFinite(Number(rawVal)) ? Number(rawVal) : null;
-      if (job.status === "done" && y !== null) {
-        validPts.push({ x, y, job, runId: s.runId, runLabel: s.label, seriesColor: s.color || PALETTE[sIdx % PALETTE.length] });
-      } else {
-        failedPts.push({ x, job, runId: s.runId, runLabel: s.label, seriesColor: s.color || PALETTE[sIdx % PALETTE.length] });
+      const outcome = classifyJobOutcome(job, metricKey);
+      const seriesColor = s.color || PALETTE[sIdx % PALETTE.length];
+      if (outcome === "valid") {
+        validPts.push({ x, y: Number(job[metricKey]), job, outcome, runId: s.runId, runLabel: s.label, seriesColor });
+      } else if (outcome === "missing_metric") {
+        missingMetricCount++;
+      } else if (outcome === "incorrect" || outcome === "crashed" || outcome === "pending") {
+        railPts.push({ x, job, outcome, runId: s.runId, runLabel: s.label, seriesColor });
       }
     });
 
-    // Build running-best step envelope over validPts.
-    const envelope = [];
-    let bestY = null;
-    for (const pt of validPts) {
-      const improved = bestY === null || (lowerBetter ? pt.y < bestY : pt.y > bestY);
-      if (improved) {
-        if (bestY !== null) envelope.push({ x: pt.x, y: bestY, job: pt.job });
-        bestY = pt.y;
-        envelope.push({ x: pt.x, y: bestY, job: pt.job });
-      }
-    }
-    if (bestY !== null && validPts.length) {
-      const lastX = Math.max(
-        validPts[validPts.length - 1].x,
-        failedPts.length ? failedPts[failedPts.length - 1].x : 0
-      );
-      if (envelope.length && envelope[envelope.length - 1].x < lastX) {
-        envelope.push({ x: lastX, y: bestY, job: envelope[envelope.length - 1].job });
+    const maxSeriesX = Math.max(
+      validPts.length ? validPts[validPts.length - 1].x : 0,
+      railPts.length ? railPts[railPts.length - 1].x : 0
+    );
+
+    // Compute per-tier envelopes in single-run multi-tier mode so fast & slow never mix into one envelope!
+    const distinctTiers = [...new Set(validPts.map((p) => p.job.tier))];
+    const envelopes = [];
+    if (!isCompare && distinctTiers.length > 1) {
+      const tMap = agentColorMap(distinctTiers);
+      distinctTiers.forEach((tname) => {
+        const tierPts = validPts.filter((p) => p.job.tier === tname);
+        const env = buildStepEnvelope(tierPts, lowerBetter, maxSeriesX);
+        if (env.length >= 2) {
+          envelopes.push({
+            label: `Best (${tname})`,
+            tier: tname,
+            color: tname === "slow" ? "#f59e0b" : (tMap.get(tname) || "#06b6d4"),
+            dashed: tname !== "slow",
+            points: env,
+          });
+        }
+      });
+    } else {
+      const env = buildStepEnvelope(validPts, lowerBetter, maxSeriesX);
+      if (env.length >= 2) {
+        envelopes.push({
+          label: isCompare ? `${s.label}` : "Best-so-Far 包络",
+          tier: distinctTiers[0] || "all",
+          color: isCompare ? (s.color || PALETTE[sIdx % PALETTE.length]) : "#f59e0b",
+          dashed: false,
+          points: env,
+        });
       }
     }
 
-    return { ...s, color: s.color || PALETTE[sIdx % PALETTE.length], validPts, failedPts, envelope };
+    return {
+      ...s,
+      color: s.color || PALETTE[sIdx % PALETTE.length],
+      validPts,
+      failedPts: railPts,
+      envelopes,
+    };
   });
 
   const allValid = prepared.flatMap((s) => s.validPts);
-  const allFailed = showFailedRail ? prepared.flatMap((s) => s.failedPts) : [];
+  const allRail = showFailedRail ? prepared.flatMap((s) => s.failedPts) : [];
+  const allEnvelopes = prepared.flatMap((s) => s.envelopes);
 
-  if (!allValid.length && !allFailed.length) {
-    host.innerHTML = `<div class="empty-state">当前筛选条件下暂无可绘制的指标数据（可切换 Tier 或指标）。</div>`;
+  if (!allValid.length && !allRail.length) {
+    host.innerHTML = `<div class="empty-state">当前筛选条件下暂无可绘制的指标数据${missingMetricCount ? `（有 ${missingMetricCount} 条 Done 记录未采集 ${escHtml(metricKey)}）` : "（可切换 Tier 或指标）"}。</div>`;
     if (legendHost) legendHost.innerHTML = "";
     return;
   }
@@ -232,8 +293,8 @@ export function renderEvolutionChart({
     return agColors.get(pt.job.agent) || "#f59e0b";
   };
 
-  // X & Y domains
-  const allXs = [...allValid.map((p) => p.x), ...allFailed.map((p) => p.x)];
+  // X & Y domains (include visible envelope Y values so zoomed step envelopes never clip out of view)
+  const allXs = [...allValid.map((p) => p.x), ...allRail.map((p) => p.x)];
   let xMin = Math.min(...allXs);
   let xMax = Math.max(...allXs);
   if (xMin === xMax) xMax = xMin + 1;
@@ -242,7 +303,15 @@ export function renderEvolutionChart({
   }
 
   const visValid = allValid.filter((p) => p.x >= xMin && p.x <= xMax);
-  const ys = (visValid.length ? visValid : allValid).map((p) => p.y);
+  const visEnvYs = [];
+  allEnvelopes.forEach((env) => {
+    for (let i = 0; i < env.points.length; i++) {
+      const p = env.points[i];
+      if (p.x >= xMin && p.x <= xMax) visEnvYs.push(p.y);
+      else if (i > 0 && env.points[i - 1].x < xMin && p.x > xMin) visEnvYs.push(env.points[i - 1].y);
+    }
+  });
+  const ys = [...(visValid.length ? visValid : allValid).map((p) => p.y), ...visEnvYs];
   let yMin = ys.length ? Math.min(...ys) : 0.9;
   let yMax = ys.length ? Math.max(...ys) : 1.2;
   if (metricKey === "speedup" || metricKey === "steady_speedup") {
@@ -253,7 +322,7 @@ export function renderEvolutionChart({
   yMin = Math.max(0, yMin - yPad);
   yMax = yMax + yPad;
 
-  const railH = showFailedRail && allFailed.length ? 26 : 0;
+  const railH = showFailedRail && allRail.length ? 26 : 0;
   const pad = { top: 16, right: 20, bottom: 34 + railH, left: 62 };
   const plotW = Math.max(100, width - pad.left - pad.right);
   const plotH = Math.max(100, height - pad.top - pad.bottom);
@@ -276,15 +345,30 @@ export function renderEvolutionChart({
     } else if (effectiveColorBy === "tier") {
       tierColors.forEach((col, name) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${col}"></span>${escHtml(name)}</span>`));
     } else if (effectiveColorBy === "status") {
-      ["done", "incorrect", "crashed"].forEach((st) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${STATUS_COLORS[st]}"></span>${st}</span>`));
+      ["done", "incorrect", "crashed", "running"].forEach((st) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${STATUS_COLORS[st]}"></span>${st}</span>`));
     } else {
       agColors.forEach((col, name) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${col}"></span>${escHtml(name)}</span>`));
     }
-    items.push(`<span class="legend-item"><span class="legend-line" style="background:var(--accent-amber)"></span>Best-so-Far 包络</span>`);
+    if (!isCompare) {
+      allEnvelopes.forEach((env) => {
+        const dashStyle = env.dashed ? `border-top:2px dashed ${env.color};background:transparent;height:0` : `background:${env.color}`;
+        items.push(`<span class="legend-item"><span class="legend-line" style="${dashStyle}"></span>${escHtml(env.label)}</span>`);
+      });
+    }
     items.push(`<span class="legend-item"><span style="color:var(--accent-amber);font-size:13px">★</span> Ensemble 合流</span>`);
     items.push(`<span class="legend-item"><span style="color:var(--accent-cyan);font-weight:700">◎</span> Verifier 认证</span>`);
-    if (showFailedRail && allFailed.length) {
-      items.push(`<span class="legend-item"><span style="color:var(--accent-orange)">×</span> Incorrect &nbsp;<span style="color:var(--accent-rose)">△</span> Crashed/Invalid (${allFailed.length})</span>`);
+    if (showFailedRail && allRail.length) {
+      const incCnt = allRail.filter((p) => p.outcome === "incorrect").length;
+      const crCnt = allRail.filter((p) => p.outcome === "crashed").length;
+      const pendCnt = allRail.filter((p) => p.outcome === "pending").length;
+      const railParts = [];
+      if (incCnt) railParts.push(`<span style="color:var(--accent-orange)">×</span> Incorrect (${incCnt})`);
+      if (crCnt) railParts.push(`<span style="color:var(--accent-rose)">△</span> Crash/Invalid (${crCnt})`);
+      if (pendCnt) railParts.push(`<span style="color:var(--accent-cyan)">○</span> Pending (${pendCnt})`);
+      items.push(`<span class="legend-item">${railParts.join(" &nbsp;")}</span>`);
+    }
+    if (missingMetricCount > 0) {
+      items.push(`<span class="legend-item" style="color:var(--text-muted)">(${missingMetricCount} done 未采集 ${escHtml(metricKey)})</span>`);
     }
     legendHost.innerHTML = items.join("");
   }
@@ -294,11 +378,11 @@ export function renderEvolutionChart({
     `<defs>`,
     `<clipPath id="${clipId}"><rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH + railH + 8}" /></clipPath>`,
   ];
-  prepared.forEach((s, idx) => {
+  allEnvelopes.forEach((env, idx) => {
     svgParts.push(`
       <linearGradient id="envGrad-${clipId}-${idx}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="${isCompare ? s.color : "#f59e0b"}" stop-opacity="0.22" />
-        <stop offset="100%" stop-color="${isCompare ? s.color : "#f59e0b"}" stop-opacity="0.01" />
+        <stop offset="0%" stop-color="${env.color}" stop-opacity="${isCompare ? "0.10" : "0.20"}" />
+        <stop offset="100%" stop-color="${env.color}" stop-opacity="0.01" />
       </linearGradient>
     `);
   });
@@ -328,25 +412,27 @@ export function renderEvolutionChart({
     svgParts.push(`<text class="axis-text" x="${pad.left + 12}" y="${bY - 7}" text-anchor="start" style="fill:var(--accent-amber);font-size:9.5px">Baseline 1.00×</text>`);
   }
 
-  // Failed event rail divider
+  // Event rail divider (failures + pending)
   const railCenterY = pad.top + plotH + 14;
   if (railH > 0) {
     svgParts.push(`<rect x="${pad.left}" y="${pad.top + plotH + 3}" width="${plotW}" height="${railH - 4}" rx="4" fill="rgba(244,63,94,0.04)" stroke="var(--border)" stroke-dasharray="3 3" />`);
-    svgParts.push(`<text class="axis-text" x="${pad.left - 8}" y="${railCenterY + 3}" text-anchor="end" style="fill:var(--text-muted);font-size:9.5px">Failed</text>`);
+    svgParts.push(`<text class="axis-text" x="${pad.left - 8}" y="${railCenterY + 3}" text-anchor="end" style="fill:var(--text-muted);font-size:9.5px">Events</text>`);
   }
 
   // Interactive plot group (clipped)
   svgParts.push(`<g clip-path="url(#${clipId})">`);
 
   // Running-best step envelopes + gradient area
-  prepared.forEach((s, idx) => {
-    if (s.envelope.length < 2) return;
-    const strokeCol = isCompare ? s.color : "#f59e0b";
-    const lineD = s.envelope.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(2)},${sy(p.y).toFixed(2)}`).join(" ");
+  allEnvelopes.forEach((env, idx) => {
+    if (env.points.length < 2) return;
+    const lineD = env.points.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(2)},${sy(p.y).toFixed(2)}`).join(" ");
     const baseEdgeY = lowerBetter ? pad.top : pad.top + plotH;
-    const areaD = `${lineD} L${sx(s.envelope[s.envelope.length - 1].x).toFixed(2)},${baseEdgeY} L${sx(s.envelope[0].x).toFixed(2)},${baseEdgeY} Z`;
-    svgParts.push(`<path d="${areaD}" fill="url(#envGrad-${clipId}-${idx})" pointer-events="none" />`);
-    svgParts.push(`<path d="${lineD}" fill="none" stroke="${strokeCol}" stroke-width="${isCompare ? 2.4 : 2.6}" stroke-linejoin="round" pointer-events="none" />`);
+    const areaD = `${lineD} L${sx(env.points[env.points.length - 1].x).toFixed(2)},${baseEdgeY} L${sx(env.points[0].x).toFixed(2)},${baseEdgeY} Z`;
+    if (!isCompare && !env.dashed) {
+      svgParts.push(`<path d="${areaD}" fill="url(#envGrad-${clipId}-${idx})" pointer-events="none" />`);
+    }
+    const dashAttr = env.dashed ? `stroke-dasharray="6 4"` : "";
+    svgParts.push(`<path d="${lineD}" fill="none" stroke="${env.color}" stroke-width="${isCompare ? 2.4 : 2.5}" ${dashAttr} stroke-linejoin="round" pointer-events="none" />`);
   });
 
   // Variance whiskers
@@ -386,14 +472,16 @@ export function renderEvolutionChart({
     }
   });
 
-  // Failed event rail glyphs
-  allFailed.forEach((pt, idx) => {
+  // Event rail glyphs (incorrect / crashed / pending)
+  allRail.forEach((pt, idx) => {
     if (pt.x < xMin - 0.001 || pt.x > xMax + 0.001) return;
     const cx = sx(pt.x);
     const cy = railCenterY;
-    if (pt.job.status === "incorrect") {
+    if (pt.outcome === "incorrect") {
       const r = 3.6;
       svgParts.push(`<path class="plot-point" data-pidx="${idx}" data-kind="failed" d="M${cx - r},${cy - r} L${cx + r},${cy + r} M${cx + r},${cy - r} L${cx - r},${cy + r}" stroke="#f97316" stroke-width="1.7" opacity="0.85" />`);
+    } else if (pt.outcome === "pending") {
+      svgParts.push(`<circle class="plot-point" data-pidx="${idx}" data-kind="failed" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.8" fill="none" stroke="#38bdf8" stroke-width="1.7" opacity="0.9" />`);
     } else {
       const r = 4.1;
       svgParts.push(`<polygon class="plot-point" data-pidx="${idx}" data-kind="failed" points="${cx},${cy - r} ${cx + r},${cy + r} ${cx - r},${cy + r}" fill="#f43f5e" opacity="0.78" />`);
@@ -405,7 +493,6 @@ export function renderEvolutionChart({
   svgParts.push(`<rect id="evoBrush-${clipId}" x="0" y="${pad.top}" width="0" height="${plotH}" fill="rgba(6,182,212,0.16)" stroke="var(--accent-cyan)" stroke-width="1" visibility="hidden" pointer-events="none" />`);
   svgParts.push(`</g>`);
 
-  // Transparent background brush rect (placed underneath points via pointer handling on svg)
   svgParts.push(`</svg>`);
   host.innerHTML = svgParts.join("");
 
@@ -417,7 +504,7 @@ export function renderEvolutionChart({
   svg.querySelectorAll(".plot-point").forEach((el) => {
     const kind = el.getAttribute("data-kind");
     const idx = Number(el.getAttribute("data-pidx"));
-    const pt = kind === "valid" ? allValid[idx] : allFailed[idx];
+    const pt = kind === "valid" ? allValid[idx] : allRail[idx];
     if (!pt) return;
     el.addEventListener("mouseenter", (ev) => {
       const px = sx(pt.x);
@@ -440,7 +527,7 @@ export function renderEvolutionChart({
     });
   });
 
-  // Brush-to-zoom on drag
+  // Brush-to-zoom on drag (scoped cleanly via AbortController signal — zero window listener leaks)
   if (onZoomChange) {
     let dragStart = null;
     svg.addEventListener("mousedown", (ev) => {
@@ -453,14 +540,14 @@ export function renderEvolutionChart({
       brushRect.setAttribute("width", 0);
       brushRect.setAttribute("visibility", "visible");
     });
-    window.addEventListener("mousemove", function onMove(ev) {
+    window.addEventListener("mousemove", (ev) => {
       if (dragStart === null) return;
       const rect = svg.getBoundingClientRect();
       const lx = Math.max(pad.left, Math.min(pad.left + plotW, ((ev.clientX - rect.left) / rect.width) * width));
       brushRect.setAttribute("x", Math.min(dragStart, lx));
       brushRect.setAttribute("width", Math.abs(lx - dragStart));
-    });
-    window.addEventListener("mouseup", function onUp(ev) {
+    }, { signal });
+    window.addEventListener("mouseup", (ev) => {
       if (dragStart === null) return;
       const rect = svg.getBoundingClientRect();
       const lx = Math.max(pad.left, Math.min(pad.left + plotW, ((ev.clientX - rect.left) / rect.width) * width));
@@ -474,7 +561,7 @@ export function renderEvolutionChart({
         const nx1 = xMin + ((px1 - pad.left) / plotW) * (xMax - xMin);
         onZoomChange([nx0, nx1]);
       }
-    });
+    }, { signal });
   }
 }
 

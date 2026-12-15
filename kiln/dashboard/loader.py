@@ -422,18 +422,24 @@ def summarize_run(
     done = [j for j in jobs if j.get("status") == "done"]
     scored = [j for j in done if j.get("speedup") is not None]
     best = max(scored, key=lambda j: j["speedup"]) if scored else None
-    best_decode = max(
-        (j["decode_tps"] for j in done if j.get("decode_tps") is not None),
+    best_decode_job = max(
+        (j for j in done if j.get("decode_tps") is not None),
+        key=lambda j: j["decode_tps"],
         default=None,
     )
-    best_prefill = max(
-        (j["prefill_tps"] for j in done if j.get("prefill_tps") is not None),
+    best_prefill_job = max(
+        (j for j in done if j.get("prefill_tps") is not None),
+        key=lambda j: j["prefill_tps"],
         default=None,
     )
-    best_spec = max(
-        (j["spec_accept_length"] for j in done if j.get("spec_accept_length") is not None),
+    best_spec_job = max(
+        (j for j in done if j.get("spec_accept_length") is not None),
+        key=lambda j: j["spec_accept_length"],
         default=None,
     )
+    best_decode = best_decode_job["decode_tps"] if best_decode_job else None
+    best_prefill = best_prefill_job["prefill_tps"] if best_prefill_job else None
+    best_spec = best_spec_job["spec_accept_length"] if best_spec_job else None
     ts_list = [j["submitted_at"] for j in jobs if j.get("submitted_at")]
     duration_hours = (
         round((max(ts_list) - min(ts_list)) / 3600.0, 2)
@@ -453,6 +459,12 @@ def summarize_run(
 
     reported_total = _si((status or {}).get("jobs"))
     total_jobs = max(len(jobs), reported_total or 0)
+    terminal_statuses = {"done", "incorrect", "crashed", "invalid", "invalidated"}
+    terminal_jobs = sum(1 for j in jobs if j.get("status") in terminal_statuses)
+    pending_jobs = sum(1 for j in jobs if j.get("status") in ("queued", "running"))
+    is_partial_snapshot = len(jobs) < total_jobs
+    coverage_pct = round(100.0 * len(jobs) / total_jobs, 1) if total_jobs > 0 else 100.0
+    loaded_pass_pct = round(100.0 * len(done) / terminal_jobs, 1) if terminal_jobs > 0 else None
 
     return {
         "id": run_id,
@@ -468,16 +480,24 @@ def summarize_run(
         "tiers": tiers_seen,
         "loaded_jobs": len(jobs),
         "total_jobs": total_jobs,
+        "terminal_jobs": terminal_jobs,
+        "pending_jobs": pending_jobs,
+        "is_partial_snapshot": is_partial_snapshot,
+        "coverage_pct": coverage_pct,
+        "loaded_pass_pct": loaded_pass_pct,
         "done_jobs": len(done),
         "certified_jobs": sum(1 for j in jobs if j.get("certified")),
         "ensemble_jobs": sum(1 for j in jobs if j.get("is_ensemble")),
-        "crashed_jobs": sum(1 for j in jobs if j.get("status") in ("crashed", "invalid")),
+        "crashed_jobs": sum(1 for j in jobs if j.get("status") in ("crashed", "invalid", "invalidated")),
         "incorrect_jobs": sum(1 for j in jobs if j.get("status") == "incorrect"),
         "best_speedup": round(best["speedup"], 4) if best else None,
         "best_job_id": best["id"] if best else None,
         "best_decode_tps": round(best_decode, 2) if best_decode is not None else None,
+        "best_decode_job_id": best_decode_job["id"] if best_decode_job else None,
         "best_prefill_tps": round(best_prefill, 2) if best_prefill is not None else None,
+        "best_prefill_job_id": best_prefill_job["id"] if best_prefill_job else None,
         "best_spec_accept_length": round(best_spec, 3) if best_spec is not None else None,
+        "best_spec_job_id": best_spec_job["id"] if best_spec_job else None,
         "duration_hours": duration_hours,
         "updated_at": updated_at,
     }
@@ -499,6 +519,10 @@ def build_diff_payload(
             "has_source": False,
             "base_id": base_id,
             "base_label": base_label,
+            "has_base_source": False,
+            "source_equal": False,
+            "comparison_complete": True,
+            "compared_lines": 0,
             "source": "",
             "source_truncated": False,
             "total_source_bytes": 0,
@@ -509,25 +533,36 @@ def build_diff_payload(
             "removed_lines": 0,
         }
 
-    total_bytes = len(source.encode("utf-8", errors="replace"))
-    src_truncated = (not full) and len(source) > DEFAULT_MAX_SOURCE_BYTES
-    src_out = source[:DEFAULT_MAX_SOURCE_BYTES] if src_truncated else source
+    src_bytes = source.encode("utf-8", errors="replace")
+    total_bytes = len(src_bytes)
+    src_truncated = (not full) and total_bytes > DEFAULT_MAX_SOURCE_BYTES
+    src_out = (
+        src_bytes[:DEFAULT_MAX_SOURCE_BYTES].decode("utf-8", errors="ignore")
+        if src_truncated
+        else source
+    )
 
     diff_lines: list[str] = []
     added = 0
     removed = 0
     diff_truncated = False
     total_diff_lines = 0
+    source_equal = bool(base_source is not None and source == base_source)
+    comparison_complete = True
+    compared_lines: int | None = None
 
     if base_source is not None:
         a_lines = base_source.splitlines()
         b_lines = source.splitlines()
-        # For huge files when not `full`, bound diff computation if files are enormous and unrelated.
+        # For huge files when not `full`, bound diff computation while reporting exact equality & completeness.
         if (not full) and (len(a_lines) + len(b_lines) > 60_000):
-            # Cap lines compared to keep diff latency < 150ms.
+            comparison_complete = False
+            compared_lines = 20_000
             a_cmp = a_lines[:20_000]
             b_cmp = b_lines[:20_000]
         else:
+            comparison_complete = True
+            compared_lines = max(len(a_lines), len(b_lines))
             a_cmp = a_lines
             b_cmp = b_lines
         raw_diff = list(
@@ -558,6 +593,9 @@ def build_diff_payload(
         "base_id": base_id,
         "base_label": base_label,
         "has_base_source": base_source is not None,
+        "source_equal": source_equal,
+        "comparison_complete": comparison_complete,
+        "compared_lines": compared_lines,
         "source": src_out,
         "source_truncated": src_truncated,
         "total_source_bytes": total_bytes,
@@ -972,9 +1010,10 @@ class OfflineRunsProvider(BaseDashboardProvider):
             pareto_ids[tname] = p_ids
             if tname in precomputed_archives:
                 pre_arch = dict(precomputed_archives[tname])
-                # Merge precomputed suggestions + regimes with normalized jobs lookup.
+                # Merge full-pool tag_regime_matrix from loaded jobs while keeping precomputed suggestions.
                 pre_arch.setdefault("merge_suggestions", [])
                 pre_arch.setdefault("pd_pair_suggestions", [])
+                pre_arch["tag_regime_matrix"] = computed_arch["tag_regime_matrix"]
                 archives[tname] = pre_arch
             else:
                 archives[tname] = computed_arch
@@ -1237,8 +1276,10 @@ class LiveJobManagerProvider(BaseDashboardProvider):
         archives: dict[str, dict[str, Any]] = {}
         pareto_ids: dict[str, list[str]] = {}
         for tname in tiers_present:
-            archives[tname] = self.mgr.archive(tier=tname, k=3)
-            _, p_ids = compute_archive_and_pareto(norm_jobs, tier=tname, k=3)
+            live_arch = dict(self.mgr.archive(tier=tname, k=3))
+            comp_arch, p_ids = compute_archive_and_pareto(norm_jobs, tier=tname, k=3)
+            live_arch["tag_regime_matrix"] = comp_arch["tag_regime_matrix"]
+            archives[tname] = live_arch
             pareto_ids[tname] = p_ids
         if len(tiers_present) > 1:
             all_arch, all_p = compute_archive_and_pareto(norm_jobs, tier=None, k=3)
@@ -1443,7 +1484,12 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
         for t in tiers:
             a = self._get("/archive", {"tier": t, "k": 3})
             comp, p_ids = compute_archive_and_pareto(norm_jobs, tier=t, k=3)
-            archives[t] = a if isinstance(a, dict) else comp
+            if isinstance(a, dict):
+                merged_a = dict(a)
+                merged_a["tag_regime_matrix"] = comp["tag_regime_matrix"]
+                archives[t] = merged_a
+            else:
+                archives[t] = comp
             pareto_ids[t] = p_ids
         board = self._get("/board", {"limit": 200}) or []
         micro = self._get("/micro", {"limit": 50}) or []

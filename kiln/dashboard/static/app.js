@@ -75,7 +75,11 @@ const state = {
   drawerDiffCache: new Map(),
   drawerDiffBase: "",
   drawerCodeMode: "diff", // "diff" | "source"
-  // Auto-poll
+  // Async race guards & refresh lifecycle
+  selectEpoch: 0,
+  drawerEpoch: 0,
+  diffEpoch: 0,
+  pollActive: false,
   pollTimer: null,
 };
 
@@ -169,30 +173,45 @@ async function ensureBoardLoaded(runId, { force = false } = {}) {
   return data;
 }
 
-async function selectRun(runId, { forceReload = false } = {}) {
+async function selectRun(runId, { forceReload = false, preserveFilters = false } = {}) {
+  const epoch = ++state.selectEpoch;
   state.activeRunId = runId;
-  state.zoomDomain = null;
-  $("resetZoomBtn").classList.add("hidden");
+  if (!preserveFilters) {
+    state.zoomDomain = null;
+    $("resetZoomBtn").classList.add("hidden");
+  }
   updateHash();
   renderSidebar();
 
   const bundle = await ensureRunLoaded(runId, { force: forceReload });
+  if (epoch !== state.selectEpoch || state.activeRunId !== runId) return;
+
   const tiers = getTierNames(bundle);
+  const prevCurveTier = state.curveTier;
+  const prevLbTier = state.lbTier;
+  const prevArchTier = state.archiveTier;
+  const prevLbAgent = state.lbAgent;
 
   // Sync tier selectors & metric defaults
   populateTierSelect($("curveTierSelect"), tiers, true);
   populateTierSelect($("lbTierFilter"), tiers, true);
   populateTierSelect($("archiveTierSelect"), tiers, false);
-  state.curveTier = "all";
-  state.lbTier = "all";
-  state.archiveTier = tiers.includes("fast") ? "fast" : (tiers[0] || "all");
+
+  state.curveTier = preserveFilters && (prevCurveTier === "all" || tiers.includes(prevCurveTier)) ? prevCurveTier : "all";
+  state.lbTier = preserveFilters && (prevLbTier === "all" || tiers.includes(prevLbTier)) ? prevLbTier : "all";
+  state.archiveTier = preserveFilters && tiers.includes(prevArchTier)
+    ? prevArchTier
+    : (tiers.includes("fast") ? "fast" : (tiers[0] || "all"));
+  $("curveTierSelect").value = state.curveTier;
+  $("lbTierFilter").value = state.lbTier;
   $("archiveTierSelect").value = state.archiveTier;
 
   // Populate leaderboard agent filter
   const agents = [...new Set((bundle.jobs || []).map((j) => j.agent))].sort();
   $("lbAgentFilter").innerHTML = `<option value="">全部 Agent</option>` +
     agents.map((a) => `<option value="${escHtml(a)}">${escHtml(a)}</option>`).join("");
-  state.lbAgent = "";
+  state.lbAgent = preserveFilters && agents.includes(prevLbAgent) ? prevLbAgent : "";
+  $("lbAgentFilter").value = state.lbAgent;
 
   // Adapt metric selector if a Diffusion run is selected (graceful fallback)
   adaptMetricOptions(bundle);
@@ -202,10 +221,38 @@ async function selectRun(runId, { forceReload = false } = {}) {
 
   // Preload board asynchronously
   ensureBoardLoaded(runId, { force: forceReload }).then(() => {
-    if (state.activeRunId === runId && state.activeTab === "process") {
+    if (epoch === state.selectEpoch && state.activeRunId === runId && state.activeTab === "process") {
       renderBoardPanel(runId);
     }
   }).catch(() => {});
+}
+
+async function refreshWorkspace({ clearDiffCache = false } = {}) {
+  const data = await apiFetch("/runs");
+  state.runs = data.runs || [];
+  const anyLive = state.runs.some((r) => r.is_live);
+  $("connectionBadge").innerHTML = anyLive
+    ? `<span class="dot"></span><span>Live + ${state.runs.length} Runs</span>`
+    : `<span class="dot" style="background:var(--accent-cyan);box-shadow:0 0 8px var(--accent-cyan)"></span><span>${state.runs.length} Runs Indexed</span>`;
+
+  if (clearDiffCache) state.drawerDiffCache.clear();
+  const idsToRefresh = new Set();
+  if (state.activeRunId) idsToRefresh.add(state.activeRunId);
+  state.compareRunIds.forEach((id) => idsToRefresh.add(id));
+
+  await Promise.all(
+    [...idsToRefresh].map((id) => ensureRunLoaded(id, { force: true }).catch(() => null))
+  );
+  if (state.activeRunId) {
+    await ensureBoardLoaded(state.activeRunId, { force: true }).catch(() => null);
+  }
+
+  renderSidebar();
+  const activeBundle = state.runCache.get(state.activeRunId);
+  if (activeBundle) {
+    renderHeaderAndKpis(activeBundle);
+    renderActiveTab();
+  }
 }
 
 function getTierNames(bundle) {
@@ -333,6 +380,7 @@ function renderSidebar() {
       } else {
         state.compareRunIds.delete(id);
       }
+      updateHash();
       renderSidebar();
       if (state.activeTab === "curves" || state.activeTab === "config") {
         renderActiveTab();
@@ -389,7 +437,7 @@ function renderHeaderAndKpis(bundle) {
     `;
   }).join("");
 
-  // Compute KPI values
+  // Compute KPI values with accurate denominators & job provenance
   const done = jobs.filter((j) => j.status === "done");
   const bestJob = done.filter((j) => j.speedup != null).sort((a, b) => b.speedup - a.speedup)[0] || null;
   const gainPct = bestJob?.speedup ? ((bestJob.speedup - 1) * 100).toFixed(1) : null;
@@ -398,15 +446,25 @@ function renderHeaderAndKpis(bundle) {
   const bestItl = done.filter((j) => j.itl_p90_ms != null).sort((a, b) => a.itl_p90_ms - b.itl_p90_ms)[0];
   const bestTtft = done.filter((j) => j.ttft_s != null).sort((a, b) => a.ttft_s - b.ttft_s)[0];
   const bestSpecJob = done.filter((j) => j.spec_accept_length != null).sort((a, b) => b.spec_accept_length - a.spec_accept_length)[0];
+  const bestDecodeJob = done.filter((j) => j.decode_tps != null).sort((a, b) => b.decode_tps - a.decode_tps)[0];
+  const bestPrefillJob = done.filter((j) => j.prefill_tps != null).sort((a, b) => b.prefill_tps - a.prefill_tps)[0];
 
-  const passRate = s.loaded_jobs > 0 ? ((s.done_jobs / s.loaded_jobs) * 100).toFixed(0) : "0";
+  const isPartial = Boolean(s.is_partial_snapshot || (s.loaded_jobs < s.total_jobs));
+  const covPct = s.coverage_pct != null ? s.coverage_pct : (s.total_jobs > 0 ? Number(((s.loaded_jobs / s.total_jobs) * 100).toFixed(1)) : 100);
+  const terminalCnt = s.terminal_jobs != null ? s.terminal_jobs : jobs.filter((j) => !["queued", "running", "cancelled"].includes(j.status)).length;
+  const passPct = s.loaded_pass_pct != null ? s.loaded_pass_pct : (terminalCnt > 0 ? Number(((s.done_jobs / terminalCnt) * 100).toFixed(0)) : 0);
+
+  const recChip = (recJob, labelPrefix = "") => {
+    if (!recJob || !bestJob || recJob.id === bestJob.id) return "";
+    return `<button class="job-chip" data-open-job="${escHtml(recJob.id)}" title="极值来源 Job ${escHtml(recJob.id)}">${labelPrefix}${escHtml(recJob.id.slice(0, 6))}</button>`;
+  };
 
   $("kpiGrid").innerHTML = `
     <div class="kpi-card champion">
       <div class="kpi-label"><span>Champion Speedup</span><span>${gainPct ? `+${gainPct}%` : ""}</span></div>
       <div class="kpi-value">${bestJob?.speedup != null ? `${bestJob.speedup.toFixed(3)}×` : "—"}</div>
       <div class="kpi-sub">
-        ${bestJob ? `<button class="job-chip" data-open-job="${escHtml(bestJob.id)}">${escHtml(bestJob.id)}</button><span>${escHtml(bestJob.agent)}</span>` : "暂无已完成候选"}
+        ${bestJob ? `<button class="job-chip" data-open-job="${escHtml(bestJob.id)}">${escHtml(bestJob.id)}</button><span>${escHtml(bestJob.agent)} · ${escHtml(bestJob.tier)}</span>` : "暂无已完成候选"}
       </div>
     </div>
 
@@ -414,8 +472,9 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Peak Decode / Output</span><span>tok/s</span></div>
       <div class="kpi-value">${fmtMetric("decode_tps", s.best_decode_tps)}</div>
       <div class="kpi-sub">
-        ${baseTps ? `<span>Baseline: <strong class="mono">${fmtMetric("baseline_tps", baseTps)}</strong></span>` : ""}
-        ${bestJob?.steady_speedup ? `<span>Steady: <strong class="mono">${bestJob.steady_speedup.toFixed(3)}×</strong></span>` : ""}
+        ${recChip(bestDecodeJob, "Peak ")}
+        ${baseTps ? `<span>Base: <strong class="mono">${fmtMetric("baseline_tps", baseTps)}</strong></span>` : ""}
+        ${bestJob?.steady_speedup ? `<span>Champ Steady: <strong class="mono">${bestJob.steady_speedup.toFixed(3)}×</strong></span>` : ""}
       </div>
     </div>
 
@@ -423,8 +482,9 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Peak Prefill &amp; Latency</span><span>${bestItl ? "ITL P90" : "Prefill"}</span></div>
       <div class="kpi-value">${fmtMetric("prefill_tps", s.best_prefill_tps)}</div>
       <div class="kpi-sub">
-        ${bestItl ? `<span>Best ITL P90: <strong class="mono">${bestItl.itl_p90_ms.toFixed(1)}ms</strong></span>` : ""}
-        ${bestTtft ? `<span>Min TTFT: <strong class="mono">${bestTtft.ttft_s.toFixed(2)}s</strong></span>` : ""}
+        ${recChip(bestPrefillJob, "P ")}
+        ${bestItl ? `<span>ITL P90: <strong class="mono">${bestItl.itl_p90_ms.toFixed(1)}ms</strong></span>` : ""}
+        ${bestTtft ? `<span>TTFT: <strong class="mono">${bestTtft.ttft_s.toFixed(2)}s</strong></span>` : ""}
         ${!bestItl && !bestTtft ? `<span>Prefill Throughput (tok/s)</span>` : ""}
       </div>
     </div>
@@ -433,18 +493,24 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-label"><span>Speculative Efficiency</span><span>${escHtml(topo.speculative?.method || "MTP / Spec")}</span></div>
       <div class="kpi-value">${bestSpecJob ? `τ = ${bestSpecJob.spec_accept_length.toFixed(2)}` : "—"}</div>
       <div class="kpi-sub">
-        ${bestSpecJob?.spec_accept_rate != null ? `<span>Accept Rate: <strong class="mono">${(bestSpecJob.spec_accept_rate * 100).toFixed(1)}%</strong></span>` : "<span>未检测到投机采样指标</span>"}
-        ${bestJob?.t_step_wall_us ? `<span>Step: <strong class="mono">${(bestJob.t_step_wall_us / 1000).toFixed(1)}ms</strong></span>` : ""}
+        ${recChip(bestSpecJob, "τ ")}
+        ${bestSpecJob?.spec_accept_rate != null ? `<span>Rate: <strong class="mono">${(bestSpecJob.spec_accept_rate * 100).toFixed(1)}%</strong></span>` : "<span>未检测到投机采样指标</span>"}
+        ${bestSpecJob?.t_step_wall_us ? `<span>Step: <strong class="mono">${(bestSpecJob.t_step_wall_us / 1000).toFixed(1)}ms</strong></span>` : ""}
       </div>
     </div>
 
     <div class="kpi-card">
-      <div class="kpi-label"><span>Search Funnel</span><span>${passRate}% pass</span></div>
-      <div class="kpi-value">${s.done_jobs} <span style="font-size:13px;font-weight:500;color:var(--text-muted)">/ ${s.total_jobs}</span></div>
+      <div class="kpi-label">
+        <span>${isPartial ? "Archive Coverage" : "Search Pass Rate"}</span>
+        <span>${isPartial ? `${covPct}% indexed` : `${passPct}% pass`}</span>
+      </div>
+      <div class="kpi-value">${isPartial ? s.loaded_jobs : s.done_jobs} <span style="font-size:13px;font-weight:500;color:var(--text-muted)">/ ${s.total_jobs}</span></div>
       <div class="kpi-sub">
+        ${isPartial ? `<span>已归档 ${s.done_jobs} done</span>` : ""}
         <span style="color:var(--accent-cyan)">✓ ${s.certified_jobs} cert</span>
         <span style="color:var(--accent-amber)">★ ${s.ensemble_jobs} merge</span>
         ${s.crashed_jobs ? `<span style="color:var(--accent-rose)">△ ${s.crashed_jobs} crash</span>` : ""}
+        ${s.pending_jobs ? `<span style="color:var(--accent-cyan)">○ ${s.pending_jobs} live</span>` : ""}
       </div>
     </div>
   `;
@@ -708,7 +774,7 @@ function renderArchiveTab(bundle) {
       ...Object.entries(regimes).map(([rk, rv]) => {
         const top = (rv.top || [])[0];
         const bs = top?.bucket_speedups?.[rk];
-        return { key: rk, title: `${rk}`, sub: rv.label || rk, job: top, score: bs ?? top?.speedup };
+        return { key: rk, title: `${rk}`, sub: rv.label || rk, job: bs != null ? top : null, score: bs ?? null };
       }),
     ];
 
@@ -716,15 +782,17 @@ function renderArchiveTab(bundle) {
       <div class="island-card" ${c.job ? `data-open-job="${escHtml(c.job.id)}"` : ""}>
         <div class="island-label">${escHtml(c.title)} · <span class="mono">${escHtml(c.sub)}</span></div>
         <div class="island-val mono">${c.score != null ? `${Number(c.score).toFixed(3)}×` : "—"}</div>
-        <div class="island-meta mono">${c.job ? `${escHtml(c.job.id)} · ${escHtml(c.job.agent)}` : "暂无覆盖"}</div>
+        <div class="island-meta mono">${c.job ? `${escHtml(c.job.id)} · ${escHtml(c.job.agent)}` : "未采集该分桶"}</div>
       </div>
     `).join("");
 
-    // Submodule × Regime Heatmap Matrix
+    // Submodule × Regime Heatmap Matrix (reads full-pool `tag_regime_matrix`, never truncated to top-3)
     const subs = arch.submodules || {};
+    const matrix = arch.tag_regime_matrix || null;
     const regimeKeys = Object.keys(regimes);
     const qTag = state.archiveTagSearch.trim().toLowerCase();
-    const allTagKeys = Object.keys(subs).filter((t) => !qTag || t.toLowerCase().includes(qTag));
+    const tagSourceKeys = matrix ? Object.keys(matrix) : Object.keys(subs);
+    const allTagKeys = tagSourceKeys.filter((t) => !qTag || t.toLowerCase().includes(qTag));
 
     // Sort priority canonical LLM/PD tags first, then by best speedup
     allTagKeys.sort((a, b) => {
@@ -733,8 +801,8 @@ function renderArchiveTab(bundle) {
       if (pa !== -1 && pb !== -1) return pa - pb;
       if (pa !== -1) return -1;
       if (pb !== -1) return 1;
-      const sa = subs[a]?.[0]?.speedup || 0;
-      const sb = subs[b]?.[0]?.speedup || 0;
+      const sa = matrix ? (matrix[a]?.overall?.speedup || 0) : (subs[a]?.[0]?.speedup || 0);
+      const sb = matrix ? (matrix[b]?.overall?.speedup || 0) : (subs[b]?.[0]?.speedup || 0);
       return sb - sa;
     });
     const shownTags = allTagKeys.slice(0, 22);
@@ -749,31 +817,46 @@ function renderArchiveTab(bundle) {
           </thead>
           <tbody>
             ${shownTags.map((tag) => {
+              const rowMeta = matrix?.[tag] || null;
               const pool = subs[tag] || [];
-              const bestOverall = pool[0];
+              const bestOverall = rowMeta ? rowMeta.overall : pool[0];
               const ovVal = bestOverall?.speedup;
+              const elig = rowMeta?.eligible_jobs ?? pool.length;
               const cells = [
                 ovVal != null
-                  ? `<td class="hm-cell" data-open-job="${escHtml(bestOverall.id)}" style="background:${heatColor(ovVal, maxSp)}" title="${escHtml(bestOverall.id)} (${escHtml(bestOverall.agent)})">${ovVal.toFixed(3)}×</td>`
+                  ? `<td class="hm-cell" data-open-job="${escHtml(bestOverall.id)}" data-job-id="${escHtml(bestOverall.id)}" style="background:${heatColor(ovVal, maxSp)}" title="包含 ${escHtml(tag)} 的最高加速候选：${escHtml(bestOverall.id)} (${escHtml(bestOverall.agent)}) · ${elig} jobs">${Number(ovVal).toFixed(3)}×</td>`
                   : `<td class="hm-cell empty">—</td>`,
                 ...regimeKeys.map((rk) => {
-                  // Find best job in this tag's pool that has bucket_speedups[rk]
-                  let bestJ = null;
+                  let bestId = null;
                   let bestV = null;
-                  for (const j of pool) {
-                    const bv = j.bucket_speedups?.[rk];
-                    if (bv != null && (bestV === null || bv > bestV)) {
-                      bestV = bv;
-                      bestJ = j;
+                  let bestAgent = "";
+                  let measured = 0;
+                  if (rowMeta && rowMeta.regimes && rk in rowMeta.regimes) {
+                    const entry = rowMeta.regimes[rk];
+                    if (entry && entry.speedup != null) {
+                      bestId = entry.id;
+                      bestV = Number(entry.speedup);
+                      bestAgent = entry.agent || "";
+                      measured = entry.measured_jobs || 1;
+                    }
+                  } else {
+                    for (const j of pool) {
+                      const bv = j.bucket_speedups?.[rk];
+                      if (bv != null && (bestV === null || bv > bestV)) {
+                        bestV = Number(bv);
+                        bestId = j.id;
+                        bestAgent = j.agent || "";
+                        measured++;
+                      }
                     }
                   }
-                  if (bestJ && bestV != null) {
-                    return `<td class="hm-cell" data-open-job="${escHtml(bestJ.id)}" style="background:${heatColor(bestV, maxSp)}" title="${escHtml(bestJ.id)} · ${rk}=${bestV.toFixed(3)}×">${bestV.toFixed(3)}×</td>`;
+                  if (bestId && bestV != null) {
+                    return `<td class="hm-cell" data-open-job="${escHtml(bestId)}" data-job-id="${escHtml(bestId)}" style="background:${heatColor(bestV, maxSp)}" title="${escHtml(bestId)} (${escHtml(bestAgent)}) · ${rk}=${bestV.toFixed(3)}× (${measured} measured)">${bestV.toFixed(3)}×</td>`;
                   }
                   return `<td class="hm-cell empty">—</td>`;
                 }),
               ];
-              return `<tr><td class="hm-tag-cell">${escHtml(tag)}</td>${cells.join("")}</tr>`;
+              return `<tr><td class="hm-tag-cell">${escHtml(tag)} <span style="color:var(--text-muted);font-weight:400;font-size:10px">(${elig})</span></td>${cells.join("")}</tr>`;
             }).join("")}
           </tbody>
         </table>
@@ -852,7 +935,8 @@ function renderLeaderboardTable(bundle) {
   let rows = (bundle.jobs || []).filter((j) => {
     if (state.lbTier !== "all" && j.tier !== state.lbTier) return false;
     if (state.lbStatus === "done" && j.status !== "done") return false;
-    if (state.lbStatus === "failed" && j.status === "done") return false;
+    if (state.lbStatus === "failed" && !["incorrect", "crashed", "invalid", "invalidated"].includes(j.status)) return false;
+    if (state.lbStatus === "pending" && !["queued", "running"].includes(j.status)) return false;
     if (state.lbAgent && j.agent !== state.lbAgent) return false;
     if (state.lbParetoOnly && !paretoSet.has(j.id)) return false;
     if (state.lbCertifiedOnly && !j.certified) return false;
@@ -1007,6 +1091,8 @@ function renderConfigTab(bundle) {
 
 // ------------------------------------------------------------ Slide-Over Job Inspector Drawer
 async function openJobDrawer(runId, jobId) {
+  const epoch = ++state.drawerEpoch;
+  state.diffEpoch++;
   state.drawerOpen = true;
   state.drawerRunId = runId;
   state.drawerJobId = jobId;
@@ -1025,18 +1111,22 @@ async function openJobDrawer(runId, jobId) {
 
   try {
     const detail = await apiFetch(`/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(jobId)}`);
-    if (state.drawerJobId !== jobId || state.drawerRunId !== runId) return;
+    if (epoch !== state.drawerEpoch || !state.drawerOpen || state.drawerJobId !== jobId || state.drawerRunId !== runId) return;
     state.drawerDetail = detail;
     renderDrawerHeader(detail);
     renderDrawerBody();
   } catch (err) {
+    if (epoch !== state.drawerEpoch || !state.drawerOpen) return;
     $("drawerBody").innerHTML = `<div class="error-box">加载失败: ${escHtml(err.message)}</div>`;
   }
 }
 
 function closeJobDrawer() {
+  state.drawerEpoch++;
+  state.diffEpoch++;
   state.drawerOpen = false;
   state.drawerJobId = null;
+  state.drawerRunId = null;
   $("drawerBackdrop").classList.add("hidden");
   $("inspectorDrawer").classList.remove("open");
   $("inspectorDrawer").setAttribute("aria-hidden", "true");
@@ -1074,7 +1164,11 @@ function renderDrawerBody() {
   } else if (state.drawerTab === "patches") {
     renderDrawerPatches(body, detail);
   } else if (state.drawerTab === "diff") {
-    renderDrawerDiff(body, detail);
+    renderDrawerDiff(body, detail).catch((err) => {
+      if (state.drawerOpen && state.drawerTab === "diff") {
+        body.innerHTML = `<div class="error-box">加载 Diff 失败: ${escHtml(err.message)}</div>`;
+      }
+    });
   }
 }
 
@@ -1228,14 +1322,15 @@ function renderDrawerProfiler(body, detail) {
 
   parts.push(`
     <div class="drawer-section">
-      <h4>Roofline &amp; HBM 带宽诊断</h4>
+      <h4>Roofline &amp; HBM 带宽诊断 <span class="micro-tag" style="margin-left:6px;text-transform:none">模型活跃权重估算</span></h4>
       <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;">
-        <span>Decode HBM 带宽利用率</span>
+        <span>Decode 有效 HBM 带宽利用率</span>
         <strong class="mono">${achHbm != null ? `${achHbm.toFixed(0)} / ${peakHbm?.toFixed(0) || "?"} GB/s (${hbmPct?.toFixed(1) || "?"}%)` : `Peak ${peakHbm?.toFixed(0) || "—"} GB/s`}</strong>
       </div>
-      <div class="bar-track" style="height:10px;margin-bottom:10px;">
+      <div class="bar-track" style="height:10px;margin-bottom:8px;">
         <div class="bar-fill" style="width:${Math.min(100, hbmPct || 0)}%;background:linear-gradient(90deg,#06b6d4,#10b981)"></div>
       </div>
+      <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">依据：每 Rank 活跃权重字节 × Decode Step/s（非 NCU 硬件 DRAM 计数器实测）</div>
       ${flags.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px;">${flags.map((f) => `<span class="badge rose">${escHtml(f)}</span>`).join("")}</div>` : ""}
       ${hints.length ? `<ul style="margin:0;padding-left:18px;font-size:12px;color:var(--text-secondary)">${hints.map((h) => `<li>${escHtml(h)}</li>`).join("")}</ul>` : ""}
     </div>
@@ -1248,14 +1343,18 @@ function renderDrawerProfiler(body, detail) {
     const fKern = sc.f_kernel;
     const fEng = sc.f_engine;
     const focus = sc.primary_direction || sc.focus;
+    const tauInfo = sc.tau != null && sc.tau_best != null ? ` (${Number(sc.tau).toFixed(2)}→${Number(sc.tau_best).toFixed(1)})` : "";
     parts.push(`
       <div class="drawer-section">
-        <h4>Speculative Ceiling 加速上限分解 ${focus ? `<span class="badge amber" style="margin-left:6px">Focus: ${escHtml(focus)}</span>` : ""}</h4>
+        <h4>Speculative Ceiling 理论加速上限分解 ${focus ? `<span class="badge amber" style="margin-left:6px">Focus: ${escHtml(focus)}</span>` : ""}</h4>
+        <div class="mono" style="font-size:11px;color:var(--text-secondary);margin-bottom:8px;">
+          F_ceiling = F_τ × F_kernel × F_engine · 基于当前 Batch 与 90% HBM 峰值假设（非单轮直接兑现收益）
+        </div>
         <div class="metric-grid-4">
-          <div class="mini-metric"><div class="mini-metric-k">F_ceiling (总上限)</div><div class="mini-metric-v mono" style="color:var(--accent-amber)">${fCeil != null ? `${Number(fCeil).toFixed(2)}×` : "—"}</div></div>
-          <div class="mini-metric"><div class="mini-metric-k">F_tau (接受率空间)</div><div class="mini-metric-v mono">${fTau != null ? `${Number(fTau).toFixed(2)}×` : "—"}</div></div>
-          <div class="mini-metric"><div class="mini-metric-k">F_kernel (算子空间)</div><div class="mini-metric-v mono">${fKern != null ? `${Number(fKern).toFixed(2)}×` : "—"}</div></div>
-          <div class="mini-metric"><div class="mini-metric-k">F_engine (气泡/框架)</div><div class="mini-metric-v mono">${fEng != null ? `${Number(fEng).toFixed(2)}×` : "—"}</div></div>
+          <div class="mini-metric"><div class="mini-metric-k">F_ceiling (理论上限)</div><div class="mini-metric-v mono" style="color:var(--accent-amber)">${fCeil != null ? `${Number(fCeil).toFixed(2)}×` : "—"}</div></div>
+          <div class="mini-metric"><div class="mini-metric-k">F_τ (每步接受长度${escHtml(tauInfo)})</div><div class="mini-metric-v mono">${fTau != null ? `${Number(fTau).toFixed(2)}×` : "—"}</div></div>
+          <div class="mini-metric"><div class="mini-metric-k">F_kernel (算子带宽空间)</div><div class="mini-metric-v mono">${fKern != null ? `${Number(fKern).toFixed(2)}×` : "—"}</div></div>
+          <div class="mini-metric"><div class="mini-metric-k">F_engine (气泡/框架空间)</div><div class="mini-metric-v mono">${fEng != null ? `${Number(fEng).toFixed(2)}×` : "—"}</div></div>
         </div>
       </div>
     `);
@@ -1278,12 +1377,12 @@ function renderDrawerProfiler(body, detail) {
     `);
   }
 
-  // Top Kernels Table
+  // Top Kernels Table (with click-to-copy full template kernel name)
   if (pkr?.kernels?.length) {
     const catColors = { moe: "#f59e0b", attention_mla: "#06b6d4", gemm_gemv: "#10b981", comm: "#a855f7", other: "#64748b" };
     parts.push(`
       <div class="drawer-section">
-        <h4>Top CUDA Kernels (${pkr.kernels.length})</h4>
+        <h4>Top CUDA Kernels (${pkr.kernels.length}) <span style="font-weight:400;text-transform:none;color:var(--text-muted)">· 点击算子名复制</span></h4>
         ${pkr.kernels.map((k) => {
           const col = catColors[k.category] || "#64748b";
           return `
@@ -1291,7 +1390,7 @@ function renderDrawerProfiler(body, detail) {
               <strong class="mono" style="color:${col}">${k.pct.toFixed(1)}%</strong>
               <span class="mono">${k.ms.toFixed(2)}ms</span>
               <span class="micro-tag" style="border-color:${col};color:${col}">${escHtml(k.category)}</span>
-              <span class="kernel-name" title="${escHtml(k.name)} (x${k.launches})">${escHtml(k.name)} <span style="color:var(--text-muted)">×${k.launches}</span></span>
+              <span class="kernel-name copyable-kernel" data-copy="${escHtml(k.name)}" title="点击复制完整名称：${escHtml(k.name)} (×${k.launches})" style="cursor:pointer">${escHtml(k.name)} <span style="color:var(--text-muted)">×${k.launches}</span></span>
             </div>
           `;
         }).join("")}
@@ -1303,16 +1402,19 @@ function renderDrawerProfiler(body, detail) {
   if (pkr?.trace_diff?.deltas?.length) {
     parts.push(`
       <div class="drawer-section">
-        <h4>Trace Diff vs Baseline</h4>
+        <h4>Trace Diff vs Baseline <span style="font-weight:400;text-transform:none;color:var(--text-muted)">· 并发流下耗时不可直接线性相加</span></h4>
         <div class="mono" style="font-size:11px;color:var(--text-secondary);margin-bottom:8px;">${escHtml(pkr.trace_diff.header || "")}</div>
         ${pkr.trace_diff.deltas.map((d) => {
           const good = d.delta_ms < 0;
-          const col = good ? "var(--accent-emerald)" : "var(--accent-rose)";
+          const neutral = Math.abs(d.delta_ms) < 0.005;
+          const col = neutral ? "var(--text-secondary)" : (good ? "var(--accent-emerald)" : "var(--accent-rose)");
+          const lDelta = d.delta_launches ? `${d.delta_launches > 0 ? "+" : ""}${d.delta_launches}` : "0";
           return `
-            <div style="display:grid;grid-template-columns:78px 78px minmax(0,1fr);gap:8px;padding:4px 0;border-bottom:1px solid var(--border);font-size:11.5px;align-items:center;">
+            <div style="display:grid;grid-template-columns:76px 66px 76px minmax(0,1fr);gap:8px;padding:4px 0;border-bottom:1px solid var(--border);font-size:11.5px;align-items:center;">
               <strong class="mono" style="color:${col}">${d.delta_ms > 0 ? "+" : ""}${d.delta_ms.toFixed(2)}ms</strong>
+              <span class="mono" style="color:var(--text-muted);font-size:10.5px" title="Launch 次数变化">${lDelta}x</span>
               <span class="micro-tag" style="color:${col}">${escHtml(d.kind)}</span>
-              <span class="kernel-name" title="${escHtml(d.name)}">${escHtml(d.name)}</span>
+              <span class="kernel-name copyable-kernel" data-copy="${escHtml(d.name)}" title="点击复制：${escHtml(d.name)}" style="cursor:pointer">${escHtml(d.name)}</span>
             </div>
           `;
         }).join("")}
@@ -1330,12 +1432,23 @@ function renderDrawerProfiler(body, detail) {
   }
 
   body.innerHTML = parts.join("");
+  body.querySelectorAll(".copyable-kernel").forEach((el) => {
+    el.addEventListener("click", () => {
+      const txt = el.getAttribute("data-copy") || "";
+      if (navigator.clipboard && txt) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+        const old = el.style.color;
+        el.style.color = "var(--accent-cyan)";
+        setTimeout(() => { el.style.color = old; }, 450);
+      }
+    });
+  });
 }
 
 function renderDrawerPatches(body, detail) {
   const pi = detail.patch_inspection;
   if (!pi) {
-    body.innerHTML = `<div class="empty-state">该候选未在本地归档 `.py` 源码文件，无法执行 <code>@kiln_patch</code> 静态解析。</div>`;
+    body.innerHTML = `<div class="empty-state">该候选未在本地归档 <code>.py</code> 源码文件，无法执行 <code>@kiln_patch</code> 静态解析。</div>`;
     return;
   }
 
@@ -1380,7 +1493,7 @@ function renderDrawerPatches(body, detail) {
 
 async function renderDrawerDiff(body, detail, { full = false } = {}) {
   if (!detail.has_source) {
-    body.innerHTML = `<div class="empty-state">该候选未在本地归档 `.py` 源码文件。</div>`;
+    body.innerHTML = `<div class="empty-state">该候选未在本地归档 <code>.py</code> 源码文件。</div>`;
     return;
   }
 
@@ -1390,22 +1503,37 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
     state.drawerDiffBase = firstWithSrc ? firstWithSrc.id : "baseline";
   }
 
-  const cacheKey = `${state.drawerRunId}:${state.drawerJobId}:${state.drawerDiffBase}:${full ? "full" : "trim"}`;
+  const ctx = {
+    epoch: ++state.diffEpoch,
+    runId: state.drawerRunId,
+    jobId: state.drawerJobId,
+    baseId: state.drawerDiffBase,
+    full,
+  };
+  const isStillValid = () =>
+    state.drawerOpen &&
+    state.drawerTab === "diff" &&
+    state.drawerRunId === ctx.runId &&
+    state.drawerJobId === ctx.jobId &&
+    state.diffEpoch === ctx.epoch;
+
+  const cacheKey = `${ctx.runId}:${ctx.jobId}:${ctx.baseId}:${ctx.full ? "full" : "trim"}`;
   body.innerHTML = `<div class="empty-state">正在计算 Unified Diff...</div>`;
 
   let payload = state.drawerDiffCache.get(cacheKey);
   if (!payload) {
     payload = await apiFetch(
-      `/runs/${encodeURIComponent(state.drawerRunId)}/jobs/${encodeURIComponent(state.drawerJobId)}/diff?base_id=${encodeURIComponent(state.drawerDiffBase)}&full=${full}`
+      `/runs/${encodeURIComponent(ctx.runId)}/jobs/${encodeURIComponent(ctx.jobId)}/diff?base_id=${encodeURIComponent(ctx.baseId)}&full=${ctx.full}`
     );
     state.drawerDiffCache.set(cacheKey, payload);
   }
+  if (!isStillValid()) return;
 
   const toolbar = `
     <div class="diff-toolbar">
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
         <select id="drawerBaseSelect" class="ctrl-select sm">
-          ${bases.map((b) => `<option value="${escHtml(b.id)}" ${b.id === state.drawerDiffBase ? "selected" : ""}>${escHtml(b.label)}${b.has_source ? "" : " (无本地源码)"}</option>`).join("")}
+          ${bases.map((b) => `<option value="${escHtml(b.id)}" ${b.id === ctx.baseId ? "selected" : ""}>${escHtml(b.label)}${b.has_source ? "" : " (无本地源码)"}</option>`).join("")}
         </select>
         <div class="seg-control" id="drawerCodeModeToggle">
           <button class="seg-btn ${state.drawerCodeMode === "diff" ? "active" : ""}" data-cmode="diff">Unified Diff</button>
@@ -1424,8 +1552,21 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
     if (!payload.has_base_source) {
       viewerHtml = `<div class="empty-state-sm">所选基线 (${escHtml(payload.base_label)}) 本地无源码文件，请切换其他基线或切到「完整源码」查看。</div>`;
     } else if (!payload.diff_lines.length) {
-      viewerHtml = `<div class="empty-state-sm">与基线 ${escHtml(payload.base_label)} 源码完全一致（0 差异）。</div>`;
+      if (payload.source_equal === false || payload.comparison_complete === false) {
+        const cmpN = payload.compared_lines || 20000;
+        viewerHtml = `
+          <div class="empty-state-sm">
+            <div>前 <strong>${cmpN.toLocaleString()}</strong> 行与 ${escHtml(payload.base_label)} 相同，但<strong>全文存在改动</strong>（大文件快速预览仅比对前缀）。</div>
+            <div style="margin-top:10px;"><button class="btn-ghost" id="loadFullDiffBtn">计算完整 Diff</button></div>
+          </div>
+        `;
+      } else {
+        viewerHtml = `<div class="empty-state-sm">与基线 ${escHtml(payload.base_label)} 源码完全一致（0 差异）。</div>`;
+      }
     } else {
+      const partialNote = payload.comparison_complete === false
+        ? `（仅比对前 ${(payload.compared_lines || 20000).toLocaleString()} 行）`
+        : "";
       viewerHtml = `
         <div class="diff-viewer">
           ${payload.diff_lines.map((ln, idx) => {
@@ -1433,7 +1574,7 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
             return `<div class="diff-line ${cls}"><span class="diff-ln">${idx + 1}</span><span>${escHtml(ln)}</span></div>`;
           }).join("")}
         </div>
-        ${payload.diff_truncated ? `<div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--text-muted)"><span>已截断显示前 ${payload.diff_lines.length} / ${payload.total_diff_lines} 行以保证流畅渲染</span><button class="btn-ghost" id="loadFullDiffBtn">加载完整 Diff</button></div>` : ""}
+        ${(payload.diff_truncated || payload.comparison_complete === false) ? `<div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--text-muted)"><span>已显示 ${payload.diff_lines.length} / ${payload.total_diff_lines} 行 ${partialNote}</span><button class="btn-ghost" id="loadFullDiffBtn">加载完整 Diff</button></div>` : ""}
       `;
     }
   } else {
@@ -1450,16 +1591,16 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
 
   body.querySelector("#drawerBaseSelect")?.addEventListener("change", (ev) => {
     state.drawerDiffBase = ev.target.value;
-    renderDrawerDiff(body, detail);
+    renderDrawerDiff(body, detail).catch(() => {});
   });
   body.querySelectorAll("[data-cmode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.drawerCodeMode = btn.getAttribute("data-cmode");
-      renderDrawerDiff(body, detail, { full });
+      renderDrawerDiff(body, detail, { full }).catch(() => {});
     });
   });
   body.querySelector("#loadFullDiffBtn")?.addEventListener("click", () => {
-    renderDrawerDiff(body, detail, { full: true });
+    renderDrawerDiff(body, detail, { full: true }).catch(() => {});
   });
 }
 
@@ -1478,20 +1619,41 @@ function parseHash() {
 function updateHash() {
   const parts = [];
   if (state.activeRunId) parts.push(`run=${encodeURIComponent(state.activeRunId)}`);
+  if (state.compareRunIds.size > 0) {
+    parts.push(`compare=${encodeURIComponent([...state.compareRunIds].join(","))}`);
+  }
   if (state.activeTab) parts.push(`tab=${encodeURIComponent(state.activeTab)}`);
-  if (state.drawerOpen && state.drawerJobId) parts.push(`job=${encodeURIComponent(state.drawerJobId)}`);
+  if (state.drawerOpen && state.drawerJobId) {
+    if (state.drawerRunId && state.drawerRunId !== state.activeRunId) {
+      parts.push(`jobRun=${encodeURIComponent(state.drawerRunId)}`);
+    }
+    parts.push(`job=${encodeURIComponent(state.drawerJobId)}`);
+    if (state.drawerTab && state.drawerTab !== "overview") {
+      parts.push(`dtab=${encodeURIComponent(state.drawerTab)}`);
+    }
+  }
   const next = `#${parts.join("&")}`;
   if (location.hash !== next) history.replaceState(null, "", next);
 }
 
 // ------------------------------------------------------------ Event Wiring
+function scheduleNextPoll() {
+  if (!state.pollActive) return;
+  state.pollTimer = setTimeout(async () => {
+    if (!state.pollActive) return;
+    try {
+      await refreshWorkspace({ clearDiffCache: false });
+    } catch {
+      // Keep current rendered data on transient poll failure.
+    }
+    scheduleNextPoll();
+  }, 5000);
+}
+
 function bindEvents() {
   $("themeToggleBtn").addEventListener("click", toggleTheme);
   $("refreshBtn").addEventListener("click", () => {
-    state.runCache.clear();
-    state.boardCache.clear();
-    state.drawerDiffCache.clear();
-    loadRunsList({ preserveSelection: true });
+    refreshWorkspace({ clearDiffCache: true }).catch(() => {});
   });
 
   $("runSearchInput").addEventListener("input", (ev) => {
@@ -1510,19 +1672,15 @@ function bindEvents() {
 
   $("clearCompareBtn").addEventListener("click", () => {
     state.compareRunIds.clear();
+    updateHash();
     renderSidebar();
     renderActiveTab();
   });
 
   $("autoPollToggle").addEventListener("change", (ev) => {
-    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
-    if (ev.target.checked) {
-      state.pollTimer = setInterval(() => {
-        if (!state.activeRunId) return;
-        state.runCache.delete(state.activeRunId);
-        loadRunsList({ preserveSelection: true }).catch(() => {});
-      }, 5000);
-    }
+    state.pollActive = ev.target.checked;
+    if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
+    if (state.pollActive) scheduleNextPoll();
   });
 
   // Main Tabs
@@ -1619,6 +1777,7 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       state.drawerTab = btn.getAttribute("data-dtab");
       $("drawerTabs").querySelectorAll(".dtab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      updateHash();
       renderDrawerBody();
     });
   });
@@ -1659,11 +1818,26 @@ async function boot() {
     $("mainTabBar").querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === h.tab));
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${h.tab}`));
   }
+  if (h.dtab && ["overview", "profiler", "patches", "diff"].includes(h.dtab)) {
+    state.drawerTab = h.dtab;
+    $("drawerTabs").querySelectorAll(".dtab-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("data-dtab") === h.dtab));
+  }
 
   try {
     await loadRunsList({ preserveSelection: false });
-    if (h.job && state.activeRunId) {
-      openJobDrawer(state.activeRunId, h.job);
+    if (h.compare) {
+      const ids = h.compare.split(",").filter((id) => state.runs.some((r) => r.id === id));
+      for (const id of ids) {
+        state.compareRunIds.add(id);
+        await ensureRunLoaded(id).catch(() => null);
+      }
+      if (ids.length) {
+        renderSidebar();
+        renderActiveTab();
+      }
+    }
+    if (h.job && (h.jobRun || state.activeRunId)) {
+      openJobDrawer(h.jobRun || state.activeRunId, h.job);
     }
   } catch (err) {
     if (!String(err.message).includes("401")) {

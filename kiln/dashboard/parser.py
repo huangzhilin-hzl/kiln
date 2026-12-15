@@ -742,12 +742,63 @@ def compute_archive_and_pareto(
 
     all_tags = sorted({t for j in done for t in (j.get("tags") or ()) if isinstance(t, str)})
     submodules: dict[str, list[dict[str, Any]]] = {}
+
+    # Collect all regime keys (canonical LLM regimes + any dynamic bucket keys present in jobs).
+    regime_keys = list(LLM_REGIME_LABELS.keys())
+    for j in done:
+        bs = j.get("bucket_speedups")
+        if isinstance(bs, dict):
+            for rk in bs:
+                if str(rk) not in regime_keys:
+                    regime_keys.append(str(rk))
+
+    tag_regime_matrix: dict[str, dict[str, Any]] = {}
     for tag in all_tags:
         pool = [j for j in done if tag in (j.get("tags") or ())]
         top_t = _top_by(pool, "speedup")
         if top_t:
             island_leaders.setdefault(top_t[0]["id"], []).append(f"submodule:{tag}")
         submodules[tag] = top_t
+
+        # Full-pool (tag, regime) specialist winners (never truncated to Overall top-k).
+        ov_top = top_t[0] if top_t else None
+        reg_map: dict[str, dict[str, Any] | None] = {}
+        for rkey in regime_keys:
+            best_j: dict[str, Any] | None = None
+            best_v: float | None = None
+            measured = 0
+            for j in pool:
+                bs = j.get("bucket_speedups")
+                val = _safe_float(bs.get(rkey)) if isinstance(bs, dict) else None
+                if val is not None:
+                    measured += 1
+                    if best_v is None or val > best_v:
+                        best_v = val
+                        best_j = j
+            if best_j is not None and best_v is not None:
+                reg_map[rkey] = {
+                    "id": best_j["id"],
+                    "agent": best_j.get("agent"),
+                    "speedup": round(best_v, 4),
+                    "overall_speedup": _safe_float(best_j.get("speedup")),
+                    "measured_jobs": measured,
+                }
+            else:
+                reg_map[rkey] = None
+
+        tag_regime_matrix[tag] = {
+            "eligible_jobs": len(pool),
+            "overall": (
+                {
+                    "id": ov_top["id"],
+                    "agent": ov_top.get("agent"),
+                    "speedup": round(_safe_float(ov_top.get("speedup")) or 0.0, 4),
+                }
+                if ov_top is not None and _safe_float(ov_top.get("speedup")) is not None
+                else None
+            ),
+            "regimes": reg_map,
+        }
 
     stepping_stones: list[dict[str, Any]] = []
     for jid, islands in island_leaders.items():
@@ -765,6 +816,7 @@ def compute_archive_and_pareto(
         "overall": overall,
         "regimes": regimes,
         "submodules": submodules,
+        "tag_regime_matrix": tag_regime_matrix,
         "stepping_stones": stepping_stones[:24],
         "merge_suggestions": [],
         "pd_pair_suggestions": [],

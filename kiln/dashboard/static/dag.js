@@ -20,9 +20,14 @@ export function renderLineageDag({
   mode = "critical", // "critical" | "all"
   onSelectJob = null,
 }) {
+  // Abort previous pan/zoom global listeners cleanly on re-render.
+  host._kilnAbort?.abort();
+  host._kilnAbort = new AbortController();
+  const { signal } = host._kilnAbort;
+
   if (!jobs || !jobs.length) {
     host.innerHTML = `<div class="empty-state">当前 Run 暂无候选谱系数据。</div>`;
-    return { fit: () => {} };
+    return { fit: () => {}, destroy: () => host._kilnAbort?.abort() };
   }
 
   const byId = new Map(jobs.map((j) => [j.id, j]));
@@ -240,8 +245,8 @@ export function renderLineageDag({
     lastX = ev.clientX;
     lastY = ev.clientY;
     applyTransform();
-  });
-  window.addEventListener("mouseup", () => { dragging = false; });
+  }, { signal });
+  window.addEventListener("mouseup", () => { dragging = false; }, { signal });
   svg.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     const factor = ev.deltaY < 0 ? 1.12 : 0.89;
@@ -299,5 +304,5 @@ export function renderLineageDag({
     });
   });
 
-  return { fit };
+  return { fit, destroy: () => host._kilnAbort?.abort() };
 }

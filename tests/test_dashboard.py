@@ -290,3 +290,54 @@ def test_dashboard_cli_allows_public_bind_without_token_and_honors_optional_toke
     assert c_auth.get("/api/dashboard/runs").status_code == 401
     assert c_auth.get("/api/dashboard/runs", headers={"Authorization": "Bearer optional-secret"}).status_code == 200
 
+
+def test_p0_tag_regime_matrix_diff_completeness_and_partial_coverage():
+    from kiln.dashboard.loader import build_diff_payload, summarize_run
+
+    # 1. P0-09: 4th-place overall job leads prefill_large -> must win tag_regime_matrix!
+    jobs = [
+        {"id": "j1", "tier": "fast", "agent": "a1", "status": "done", "speedup": 1.25, "tags": ["gemv"], "bucket_speedups": {"decode_mid": 1.25, "prefill_large": 1.10}},
+        {"id": "j2", "tier": "fast", "agent": "a2", "status": "done", "speedup": 1.22, "tags": ["gemv"], "bucket_speedups": {"decode_mid": 1.22, "prefill_large": 1.15}},
+        {"id": "j3", "tier": "fast", "agent": "a3", "status": "done", "speedup": 1.20, "tags": ["gemv"], "bucket_speedups": {"decode_mid": 1.20, "prefill_large": 1.20}},
+        {"id": "j4", "tier": "fast", "agent": "a4", "status": "done", "speedup": 1.12, "tags": ["gemv"], "bucket_speedups": {"decode_mid": 1.12, "prefill_large": 2.36}},
+    ]
+    arch, _ = compute_archive_and_pareto(jobs, tier="fast", k=3)
+    # submodules["gemv"] only has top 3 overall, while tag_regime_matrix finds j4 (2.36x)!
+    assert len(arch["submodules"]["gemv"]) == 3
+    prefill_win = arch["tag_regime_matrix"]["gemv"]["regimes"]["prefill_large"]
+    assert prefill_win["id"] == "j4" and prefill_win["speedup"] == pytest.approx(2.36)
+    assert arch["tag_regime_matrix"]["gemv"]["regimes"]["decode_small"] is None
+
+    # 2. P0-02: >60k combined lines with identical first 20k lines and change at line 25,000 must NOT claim source_equal!
+    prefix = "\n".join(f"# line {i}" for i in range(31_000))
+    base_src = prefix + "\nVAL = 1\n"
+    cand_src = prefix + "\nVAL = 2\n"
+    trim_diff = build_diff_payload(job_id="c1", source=cand_src, base_id="b1", base_label="b1", base_source=base_src, full=False)
+    assert trim_diff["source_equal"] is False
+    assert trim_diff["comparison_complete"] is False
+    assert trim_diff["compared_lines"] == 20_000
+    assert trim_diff["diff_lines"] == []
+
+    full_diff = build_diff_payload(job_id="c1", source=cand_src, base_id="b1", base_label="b1", base_source=base_src, full=True)
+    assert full_diff["comparison_complete"] is True
+    assert full_diff["source_equal"] is False
+    assert full_diff["added_lines"] >= 1
+
+    # 3. P0-06: partial snapshot coverage_pct vs total_jobs denominator
+    summary = summarize_run(
+        "partial-run",
+        is_live=False,
+        topology={"workload_kind": "llm", "tiers": [{"name": "fast"}]},
+        jobs=jobs,
+        status={"jobs": 100},
+        updated_at=time.time(),
+    )
+    assert summary["is_partial_snapshot"] is True
+    assert summary["coverage_pct"] == pytest.approx(4.0)
+    assert summary["loaded_jobs"] == 4 and summary["total_jobs"] == 100
+
+    # 4. P0-01: guard against unescaped `.py` backticks inside app.js template literals
+    app_js = Path("kiln/dashboard/static/app.js").read_text(encoding="utf-8")
+    assert "`.py`" not in app_js
+
+

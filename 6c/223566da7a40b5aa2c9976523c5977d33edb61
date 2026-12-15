@@ -1,0 +1,14 @@
+tests/test_dashboard.py
+  h_7339bf36ecd0bc 254-292
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6c223566da7a40b5aa2c9976523c5977d33edb61",
+  "prompts": {},
+  "humans": {
+    "h_7339bf36ecd0bc": {
+      "author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}

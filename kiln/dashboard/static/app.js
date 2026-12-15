@@ -1265,12 +1265,26 @@ function renderDrawerProfiler(body, detail) {
   const rg = pkr?.roofline_gap || null;
   const sc = rf?.spec_ceiling || pkr?.spec_ceiling || null;
 
-  if (!rf && !pkr) {
-    body.innerHTML = `<div class="empty-state">该 Job 未采集 Roofline 或 CUPTI Kernel Trace 报表（通常仅在 <code>trace_kernels: true</code> 或提升候选上触发）。</div>`;
-    return;
-  }
-
   const parts = [];
+  if (!detail.kernel_report && !pkr?.kernels?.length) {
+    const screen = j.extra?.screening;
+    const tier = state.runCache.get(state.drawerRunId)?.config?.tiers?.find(t => t.name === j.tier);
+    const reasons = [];
+    if (screen?.promoted === false && screen.stage === 1) {
+      const score = Number.isFinite(screen.stage1_speedup) && Number.isFinite(screen.threshold)
+        ? `（加速比 ${screen.stage1_speedup.toFixed(4)}×，晋级门槛 ${screen.threshold.toFixed(2)}×）` : "";
+      reasons.push(`本次任务只完成了初筛${score}。`);
+    }
+    if (tier?.trace_kernels === false && !screen?.forced_trace) {
+      reasons.push(`${j.tier} 层级关闭了逐任务追踪。`);
+    }
+    if (!reasons.length) reasons.push("现有任务记录没有包含逐个内核的耗时报告。");
+    if (!rf && !rg && !sc) reasons.push("记录中也没有 Roofline 数据。");
+    parts.push(`<div class="drawer-section">
+      <strong>${screen?.traced === false ? "未采集 Kernel Trace" : "没有可用的 Kernel Trace"}</strong>
+      <p class="review-muted">${escHtml(reasons.join(" "))}</p>
+    </div>`);
+  }
 
   // Roofline & HBM Gauge
   const achHbm = rf?.achieved_decode_hbm_gbps ?? rg?.achieved_hbm_gbps;
@@ -1279,17 +1293,18 @@ function renderDrawerProfiler(body, detail) {
   const flags = [...new Set([...(rf?.bottleneck_flags || []), ...(rg?.flags || [])])];
   const hints = [...new Set([...(rf?.hints || []), ...(pkr?.hints || [])])];
 
-  parts.push(`
+  if (rf || rg) parts.push(`
     <div class="drawer-section">
       <h4>Roofline &amp; HBM 带宽诊断 <span class="micro-tag" style="margin-left:6px;text-transform:none">模型活跃权重估算</span></h4>
       <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;">
-        <span>Decode 有效 HBM 带宽利用率</span>
+        <span>${hbmPct == null ? "HBM 峰值带宽" : "Decode 有效 HBM 带宽利用率"}</span>
         <strong class="mono">${achHbm != null ? `${achHbm.toFixed(0)} / ${peakHbm?.toFixed(0) || "?"} GB/s (${hbmPct?.toFixed(1) || "?"}%)` : `Peak ${peakHbm?.toFixed(0) || "—"} GB/s`}</strong>
       </div>
-      <div class="bar-track" style="height:10px;margin-bottom:8px;">
-        <div class="bar-fill" style="width:${Math.min(100, hbmPct || 0)}%;background:linear-gradient(90deg,#06b6d4,#10b981)"></div>
-      </div>
-      <div style="font-size:11px;color:var(--text-muted);margin-bottom:8px;">依据：每 Rank 活跃权重字节 × Decode Step/s（非 NCU 硬件 DRAM 计数器实测）</div>
+      ${hbmPct == null ? `<p class="review-muted">本次评测没有 HBM 利用率估算值。</p>` : `
+        <div class="bar-track" style="height:10px;margin-bottom:8px;">
+          <div class="bar-fill" style="width:${Math.min(100, hbmPct)}%;background:linear-gradient(90deg,#06b6d4,#10b981)"></div>
+        </div>
+        <p class="review-muted">带宽根据每个 Rank 的活跃权重字节数与 Decode 每秒步数估算。</p>`}
       ${flags.length ? `<div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px;">${flags.map((f) => `<span class="badge rose">${escHtml(f)}</span>`).join("")}</div>` : ""}
       ${hints.length ? `<ul style="margin:0;padding-left:18px;font-size:12px;color:var(--text-secondary)">${hints.map((h) => `<li>${escHtml(h)}</li>`).join("")}</ul>` : ""}
     </div>
@@ -1407,7 +1422,12 @@ function renderDrawerProfiler(body, detail) {
 function renderDrawerPatches(body, detail) {
   const pi = detail.patch_inspection;
   if (!pi) {
-    body.innerHTML = `<div class="empty-state">该候选未在本地归档 <code>.py</code> 源码文件，无法执行 <code>@kiln_patch</code> 静态解析。</div>`;
+    const names = detail.recorded_patch_names || [];
+    body.innerHTML = names.length ? `<div class="drawer-section">
+      <h4>提交记录中的补丁（${names.length}）</h4>
+      ${names.map(name => `<div class="mono">${escHtml(name)}</div>`).join("")}
+      <p class="review-muted">名称来自提交时的 AST 记录。未找到匹配的源码，无法核对作用阶段和目标函数。</p>
+    </div>` : `<div class="empty-state">未找到匹配的源码或已记录的补丁名称。</div>`;
     return;
   }
 
@@ -1430,6 +1450,7 @@ function renderDrawerPatches(body, detail) {
     ` : ""}
     <div class="drawer-section">
       <h4>Patch 清单 (${patches.length})</h4>
+      ${sourceMatchLabel(detail)}
       ${patches.length ? `
         <div class="table-scroll" style="max-height:420px">
           <table class="data-table config-diff-table">
@@ -1450,9 +1471,17 @@ function renderDrawerPatches(body, detail) {
   `;
 }
 
+function sourceMatchLabel(detail) {
+  const label = {
+    sha256: "源码与本次提交的 SHA-256 一致",
+    job_id: "根据完整任务 ID 匹配了本地副本，提交记录中没有 SHA-256",
+  }[detail.source_match];
+  return label ? `<div class="review-footnote" style="margin:0 0 10px">${label}</div>` : "";
+}
+
 async function renderDrawerDiff(body, detail, { full = false } = {}) {
   if (!detail.has_source) {
-    body.innerHTML = `<div class="empty-state">该候选未在本地归档 <code>.py</code> 源码文件。</div>`;
+    body.innerHTML = `<div class="empty-state">未找到与本次提交匹配的本地源码，无法生成 Diff。</div>`;
     return;
   }
 
@@ -1460,6 +1489,7 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
   if (!state.drawerDiffBase) {
     const firstWithSrc = bases.find((b) => b.has_source);
     state.drawerDiffBase = firstWithSrc ? firstWithSrc.id : "baseline";
+    if (!firstWithSrc) state.drawerCodeMode = "source";
   }
 
   const ctx = {
@@ -1546,7 +1576,7 @@ async function renderDrawerDiff(body, detail, { full = false } = {}) {
     `;
   }
 
-  body.innerHTML = `<div class="drawer-section">${toolbar}${viewerHtml}</div>`;
+  body.innerHTML = `<div class="drawer-section">${toolbar}${sourceMatchLabel(detail)}${viewerHtml}</div>`;
 
   body.querySelector("#drawerBaseSelect")?.addEventListener("change", (ev) => {
     state.drawerDiffBase = ev.target.value;

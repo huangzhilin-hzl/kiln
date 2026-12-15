@@ -17,7 +17,7 @@ import yaml
 
 from kiln.patches import inspect_candidate_source
 
-from .job_records import read_agent_jobs
+from .job_records import AgentSources, read_agent_jobs
 from .parser import (
     JID_HMS_RE,
     build_job_comparison,
@@ -1212,9 +1212,23 @@ class OfflineRunsProvider(BaseDashboardProvider):
                 raw_jobs[jid] = record
                 jobs[jid] = normalize_job(record, has_source=jid in bundle["source_map"])
             bundle["detail_records"] = {
-                "jobs_by_id": jobs, "raw_jobs": raw_jobs,
+                "jobs_by_id": jobs, "raw_jobs": raw_jobs, "agent_sources": AgentSources(directory),
             }
         return {**bundle, **bundle["detail_records"]}
+
+    def _with_agent_sources(self, b: dict, job_id: str, base_id: str | None = None) -> dict:
+        jobs, records = b["jobs_by_id"], b["raw_jobs"]
+        sources = dict(b["source_map"])
+        matches = {}
+        # Verify only the selected file and its possible diff bases, on demand.
+        for jid in dict.fromkeys((job_id, base_id, *jobs.get(job_id, {}).get("parent_ids", []))):
+            if jid not in records or jid in sources:
+                continue
+            path = b["agent_sources"].find(jid, records[jid].get("source_sha256"))
+            if path is not None:
+                sources[jid] = path
+                matches[jid] = "sha256" if records[jid].get("source_sha256") else "job_id"
+        return {**b, "source_map": sources, "source_matches": matches}
 
     def get_job_detail(self, run_id: str, job_id: str) -> dict[str, Any] | None:
         d = self.runs_dir / run_id
@@ -1223,7 +1237,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
         b = self._load_run_bundle(d)
         if b is None:
             return None
-        b = self._detail_bundle(b, d)
+        b = self._with_agent_sources(self._detail_bundle(b, d), job_id)
         if job_id not in b["jobs_by_id"]:
             return None
         norm = b["jobs_by_id"][job_id]
@@ -1233,6 +1247,8 @@ class OfflineRunsProvider(BaseDashboardProvider):
         lineage = compute_lineage(b["jobs_by_id"], job_id)
 
         src_path = b["source_map"].get(job_id)
+        hashes = raw.get("func_ast_hashes")
+        patch_names = [name[6:] for name in hashes if name.startswith("patch:")] if isinstance(hashes, dict) else []
         patch_inspection: dict[str, Any] | None = None
         source_bytes = 0
         if src_path is not None and src_path.is_file():
@@ -1266,6 +1282,8 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "parsed_kernel_report": parsed_kr,
             "lineage": lineage,
             "patch_inspection": patch_inspection,
+            "recorded_patch_names": patch_names,
+            "source_match": b["source_matches"].get(job_id),
             "has_source": src_path is not None,
             "source_bytes": source_bytes,
             "diff_bases": diff_bases,
@@ -1280,7 +1298,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
         b = self._load_run_bundle(d)
         if b is None:
             return None
-        b = self._detail_bundle(b, d)
+        b = self._with_agent_sources(self._detail_bundle(b, d), job_id, base_id)
         if job_id not in b["jobs_by_id"]:
             return None
         norm = b["jobs_by_id"][job_id]

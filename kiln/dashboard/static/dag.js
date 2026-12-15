@@ -2,6 +2,22 @@
 
 import { escHtml } from "./charts.js";
 
+function recoveryLabel(job, outsideView) {
+  const fromLog = job.recovery_type === "log_summary";
+  const source = fromLog ? "日志摘要" : "任务文件";
+  const upstream = job.parent_ids_known === false ? "上游未知" : `父节点 ${job.parent_ids?.length || 0} 个`;
+  const status = { invalidated: "已失效", incorrect: "结果错误", crashed: "已崩溃", cancelled: "已取消" };
+  // A historical speedup can still be present after invalidation.
+  const value = job.status === "done" && job.speedup != null
+    ? `${job.speedup_rounded ? "≈" : ""}${Number(job.speedup).toFixed(3)}×`
+    : (status[job.status] || "无成绩");
+  let sub = `${job.agent} · ${fromLog ? "日志摘要" : "已恢复"}`;
+  if (job.parent_ids_known === false) sub = `${source} · 上游未知`;
+  if (outsideView) sub = `视角外 · ${source}`;
+  const tooltip = `${job.id} · ${job.agent} · 从${source}恢复 · ${upstream} · ${value} (${job.status}) · 仅用于谱系`;
+  return { value, sub, tooltip };
+}
+
 function nodeAccent(job) {
   if (!job || job.id === "__baseline__") {
     return { border: "var(--text-muted)", fill: "rgba(100,116,139,0.14)", text: "var(--text-secondary)" };
@@ -35,10 +51,12 @@ export function renderLineageDag({
   host,
   runId,
   jobs,
+  lineageJobs = [],
   mode = "champion", // "champion" | "critical" | "all"
   expandedNodes = new Set(), // node IDs whose folded ensemble parents were expanded
   initialTransform = null, // { scale, tx, ty } | null
   selectedJobId = null,
+  focusJobId = null,
   onSelectJob = null,
   onToggleExpand = null,
 }) {
@@ -50,6 +68,7 @@ export function renderLineageDag({
     host.innerHTML = `<div class="empty-state">当前 Run 暂无候选谱系数据。</div>`;
     return {
       fit: () => {},
+      focusJob: () => false,
       zoomIn: () => {},
       zoomOut: () => {},
       getTransform: () => null,
@@ -59,6 +78,22 @@ export function renderLineageDag({
 
   const byId = new Map(jobs.map((j) => [j.id, j]));
   const totalJobs = jobs.length;
+  // Only traversal uses the expanded index. Rankings and the recent-job cap use jobs.
+  const recoveredIds = new Set();
+  for (const j of lineageJobs) {
+    if (byId.has(j.id)) continue;
+    byId.set(j.id, j);
+    recoveredIds.add(j.id);
+  }
+  const focusIds = [];
+  if (focusJobId && byId.has(focusJobId)) {
+    focusIds.push(focusJobId);
+    // Widely reused parents can have dozens of children. Keep focused views compact.
+    for (const j of byId.values()) {
+      if (j.parent_ids?.includes(focusJobId)) focusIds.push(j.id);
+      if (mode !== "all" && focusIds.length === 5) break;
+    }
+  }
 
   // Determine active real job IDs based on mode.
   const activeSet = new Set();
@@ -67,8 +102,8 @@ export function renderLineageDag({
 
   if (mode === "champion") {
     const done = jobs.filter((j) => j.status === "done" && j.speedup != null).sort((a, b) => b.speedup - a.speedup);
-    const roots = [];
-    if (selectedJobId && byId.has(selectedJobId)) roots.push(selectedJobId);
+    const roots = [...focusIds];
+    if (selectedJobId && byId.has(selectedJobId) && !roots.includes(selectedJobId)) roots.push(selectedJobId);
     done.slice(0, 3).forEach((j) => {
       if (!roots.includes(j.id)) roots.push(j.id);
     });
@@ -87,7 +122,8 @@ export function renderLineageDag({
       const expanded = expandedNodes.has(id);
       const keepCount = expanded ? pids.length : 4;
       const kept = pids.slice(0, keepCount);
-      const hidden = pids.slice(keepCount);
+      // The focus is already a root. Keep its link visible even beyond the first four.
+      const hidden = pids.slice(keepCount).filter((pid) => pid !== focusJobId);
       if (hidden.length) foldedParentsByNode.set(id, hidden);
       kept.forEach((pid) => {
         if (byId.has(pid) && !activeSet.has(pid)) queue.push({ id: pid, hop: hop + 1 });
@@ -95,7 +131,7 @@ export function renderLineageDag({
     }
   } else if (mode === "critical" && jobs.length > 36) {
     const done = jobs.filter((j) => j.status === "done" && j.speedup != null);
-    const seeds = new Set();
+    const seeds = new Set(focusIds);
     if (selectedJobId && byId.has(selectedJobId)) seeds.add(selectedJobId);
     done.sort((a, b) => b.speedup - a.speedup).slice(0, 10).forEach((j) => seeds.add(j.id));
     done.filter((j) => j.is_ensemble).sort((a, b) => b.speedup - a.speedup).slice(0, 8).forEach((j) => seeds.add(j.id));
@@ -111,11 +147,28 @@ export function renderLineageDag({
         if (byId.has(pid) && !activeSet.has(pid)) queue.push(pid);
       }
     }
-    if (activeSet.size < 8) jobs.slice(-24).forEach((j) => activeSet.add(j.id));
+    if (jobs.filter((j) => activeSet.has(j.id)).length < 8) jobs.slice(-24).forEach((j) => activeSet.add(j.id));
   } else {
     const cap = 180;
     truncatedAll = jobs.length > cap;
     jobs.slice(-cap).forEach((j) => activeSet.add(j.id));
+    // A recovered branch may only be referenced by jobs older than the recent slice.
+    if (truncatedAll && recoveredIds.size) {
+      for (const job of jobs.slice(0, -cap)) {
+        if (job.parent_ids?.some(pid => recoveredIds.has(pid))) activeSet.add(job.id);
+      }
+    }
+    focusIds.forEach((id) => activeSet.add(id));
+  }
+
+  // The recent slice and critical fallback can introduce additional parent chains.
+  // Set iteration visits newly added IDs and terminates even on cyclic references.
+  if (mode !== "champion" && recoveredIds.size) {
+    for (const id of activeSet) {
+      for (const pid of byId.get(id).parent_ids || []) {
+        if (recoveredIds.has(pid)) activeSet.add(pid);
+      }
+    }
   }
 
   // Build nodes map with honest root / ghost / folded-parent semantics (NEVER falsely connect to Baseline).
@@ -144,6 +197,7 @@ export function renderLineageDag({
     const foldedSet = new Set(folded);
 
     if (!rawParents.length) {
+      if (job.parent_ids_known === false) return;
       // Genuine root candidate with no declared parents -> connect to Baseline.
       needsBaseline = true;
       ensureAdj("__baseline__");
@@ -233,6 +287,11 @@ export function renderLineageDag({
   }
   nodes.forEach((_, id) => getDepth(id));
 
+  // A parent used in an ensemble can sit many columns away from every child.
+  // On explicit navigation only, place it just before its nearest child.
+  const focusChild = [...(childrenOf.get(focusJobId) || [])].sort((a, b) => depth.get(a) - depth.get(b))[0];
+  if (focusChild) depth.set(focusJobId, Math.max(depth.get(focusJobId), depth.get(focusChild) - 1));
+
   // Group into layers & minimize crossings via barycenter ordering.
   const layers = new Map();
   nodes.forEach((_, id) => {
@@ -255,11 +314,18 @@ export function renderLineageDag({
         return Number(nodes.get(b)?.speedup || 0) - Number(nodes.get(a)?.speedup || 0);
       });
     }
+    if (focusChild) {
+      const anchor = ids.findIndex((id) => id === focusJobId || id === focusChild);
+      if (anchor >= 0) {
+        const [id] = ids.splice(anchor, 1);
+        ids.splice(Math.ceil(ids.length / 2), 0, id);
+      }
+    }
     ids.forEach((id, idx) => yOrder.set(id, idx));
   });
 
   // Assign coordinates
-  const nodeW = 156;
+  const nodeW = recoveredIds.size ? 168 : 156;
   const nodeH = 56;
   const colGap = 218;
   const rowGap = 72;
@@ -299,21 +365,23 @@ export function renderLineageDag({
     const p = pos.get(id);
     const acc = nodeAccent(job);
     const isSel = selectedJobId && id === selectedJobId;
+    const refId = job._ghost ? job._refId : id;
+    const recovered = recoveredIds.has(refId) ? recoveryLabel(byId.get(refId), job._ghost) : null;
     const title = id === "__baseline__"
       ? "Baseline"
       : (job._ghost ? job._refId.slice(0, 13) : (job._folded ? `+${job._count} parents` : id.slice(0, 13)));
-    const spText = id === "__baseline__"
-      ? "1.000×"
-      : (job._folded ? "展开" : (job.speedup != null ? `${Number(job.speedup).toFixed(3)}×` : (job._ghost ? "missing" : job.status)));
-    const sub = id === "__baseline__" ? "Reference" : (job._ghost || job._folded ? job.agent : `${job.agent} · ${job.tier}`);
-    const flags = `${job.is_ensemble ? "★" : ""}${job.certified ? "✓" : ""}`;
+    const spText = recovered?.value ?? (job._folded ? "展开" : (job.speedup != null ? `${Number(job.speedup).toFixed(3)}×` : (job._ghost ? "missing" : job.status)));
+    const sub = recovered?.sub ?? (id === "__baseline__" || job._ghost || job._folded ? job.agent : `${job.agent} · ${job.tier}`);
+    const flags = `${job.is_ensemble ? "★" : ""}${job.certified && (!recovered || job.status === "done") ? "✓" : ""}`;
     const dashAttr = acc.dashed ? `stroke-dasharray="4 3"` : "";
     const strokeW = isSel ? 2.6 : (job.is_ensemble ? 2 : 1.4);
     const strokeCol = isSel ? "var(--accent-cyan)" : acc.border;
     return `
-      <g class="dag-node ${isSel ? "selected" : ""}" data-id="${escHtml(id)}" transform="translate(${p.x},${p.y})">
+      <g class="dag-node ${isSel ? "selected" : ""}${recovered ? " recovered" : ""}" data-id="${escHtml(id)}" transform="translate(${p.x},${p.y})">
         <rect width="${nodeW}" height="${nodeH}" rx="9" fill="var(--bg-panel)" stroke="${strokeCol}" stroke-width="${strokeW}" ${dashAttr} />
         <rect width="${nodeW}" height="${nodeH}" rx="9" fill="${acc.fill}" />
+        ${recovered ? `<title>${escHtml(recovered.tooltip)}</title>
+          <rect x="3" y="7" width="3" height="${nodeH - 14}" rx="1.5" fill="var(--accent-violet-text)" />` : ""}
         <text class="dag-lbl-id" x="10" y="21" fill="var(--text-primary)" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700">${escHtml(title)}</text>
         <text class="dag-lbl-sp" x="${nodeW - 10}" y="21" text-anchor="end" fill="${acc.text}" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700">${escHtml(spText)}</text>
         <text class="dag-lbl-sub" x="10" y="40" fill="var(--text-secondary)" font-size="10.5">${escHtml(sub.slice(0, 19))}</text>
@@ -322,10 +390,13 @@ export function renderLineageDag({
     `;
   }).join("");
 
-  const realDisplayed = realIds.length;
-  const shownNote = truncatedAll
-    ? `已展示最近 ${realDisplayed} / ${totalJobs} 个候选`
-    : `${realDisplayed} / ${totalJobs} jobs · ${edges.length} edges (${edges.filter((e) => e.isMerge).length} merge)`;
+  const recoveredDisplayed = realIds.filter((id) => recoveredIds.has(id)).length;
+  const realDisplayed = realIds.length - recoveredDisplayed;
+  const shownNote = recoveredDisplayed
+    ? `快照 ${realDisplayed} / ${totalJobs} · 恢复 ${recoveredDisplayed} 个父节点 · ${edges.length} 条连线`
+    : truncatedAll
+      ? `已展示最近 ${realDisplayed} / ${totalJobs} 个候选`
+      : `${realDisplayed} / ${totalJobs} jobs · ${edges.length} edges (${edges.filter((e) => e.isMerge).length} merge)`;
 
   host.innerHTML = `
     <svg class="kiln-svg" id="lineageSvg" xmlns="http://www.w3.org/2000/svg">
@@ -359,6 +430,15 @@ export function renderLineageDag({
     tx = (cw - graphW * scale) / 2;
     ty = (ch - graphH * scale) / 2;
     applyTransform();
+  };
+  const focusJob = (id) => {
+    const point = pos.get(id);
+    if (!point) return false;
+    scale = Math.max(1.1, scale);
+    tx = (host.clientWidth || 720) / 2 - (point.x + nodeW / 2) * scale;
+    ty = (host.clientHeight || 420) / 2 - (point.y + nodeH / 2) * scale;
+    applyTransform();
+    return true;
   };
 
   if (initialTransform && Number.isFinite(initialTransform.scale)) {
@@ -397,7 +477,7 @@ export function renderLineageDag({
   host.addEventListener("mouseleave", () => {
     wheelArmed = false;
     if (wheelHint) wheelHint.textContent = "拖拽平移 · Ctrl/⌘+滚轮或点击画布激活缩放";
-  });
+  }, { signal });
   window.addEventListener("mousemove", (ev) => {
     if (!dragging) return;
     tx += ev.clientX - lastX;
@@ -475,6 +555,7 @@ export function renderLineageDag({
 
   return {
     fit,
+    focusJob,
     zoomIn: () => zoomAtCenter(1.22),
     zoomOut: () => zoomAtCenter(0.82),
     getTransform: () => ({ scale, tx, ty }),

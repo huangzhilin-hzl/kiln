@@ -49,6 +49,7 @@ const state = {
   lastFocusEl: null,
   // Process tab
   dagMode: "champion",
+  dagFocusId: null,
   dagExpandedNodes: new Set(),
   dagTransform: null,
   dagRunId: null,
@@ -213,6 +214,8 @@ async function selectRun(runId, { forceReload = false, preserveFilters = false }
     state.hiddenSeries.clear();
     syncZoomButtons();
     state.dagExpandedNodes.clear();
+    const hash = parseHash();
+    state.dagFocusId = hash.run === runId && hash.tab === "process" ? hash.focus || null : null;
     state.dagTransform = null;
     state.dagRunId = null;
   }
@@ -702,6 +705,21 @@ function renderCurvesTab(bundle) {
 // ------------------------------------------------------------ Tab 2: Process, Lineage & Board
 function renderProcessTab(bundle) {
   const runId = bundle.summary.id;
+  const lineageJobs = bundle.lineage_jobs || [];
+  const picker = $("dagRecoverySelect");
+  picker.hidden = !lineageJobs.length;
+  $("dagRecoveryLegend").hidden = picker.hidden;
+  $("dagGestureHint").hidden = !picker.hidden;
+  if (state.dagFocusId && !lineageJobs.some(j => j.id === state.dagFocusId)) {
+    state.dagFocusId = null;
+    updateHash();
+  }
+  if (lineageJobs.length) {
+    const options = [...lineageJobs].sort((a, b) => a.id.localeCompare(b.id)).map(j =>
+      new Option(`${j.id} · ${j.agent}${j.status === "done" ? "" : " · " + j.status}`, j.id));
+    picker.replaceChildren(new Option(`定位已恢复节点（${lineageJobs.length}）`, ""), ...options);
+    picker.value = state.dagFocusId || "";
+  }
   const preserveTransform = state.dagRunId === runId
     ? (state.dagHandle?.getTransform?.() || state.dagTransform)
     : null;
@@ -712,10 +730,12 @@ function renderProcessTab(bundle) {
     host: $("lineageDagHost"),
     runId,
     jobs: bundle.jobs || [],
+    lineageJobs,
+    focusJobId: state.dagFocusId,
     mode: state.dagMode,
     expandedNodes: state.dagExpandedNodes,
     initialTransform: preserveTransform,
-    selectedJobId: state.drawerOpen && state.drawerRunId === runId ? state.drawerJobId : null,
+    selectedJobId: state.drawerOpen && state.drawerRunId === runId ? state.drawerJobId : state.dagFocusId,
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
     onToggleExpand: (nodeId) => {
       state.dagTransform = state.dagHandle?.getTransform?.() || null;
@@ -723,6 +743,7 @@ function renderProcessTab(bundle) {
       renderProcessTab(bundle);
     },
   });
+  if (state.dagFocusId && !preserveTransform) state.dagHandle.focusJob(state.dagFocusId);
 
   renderSwimlanesChart({
     host: $("swimlanesHost"),
@@ -1224,6 +1245,7 @@ function renderDrawerHeader(detail) {
   $("drawerBadges").innerHTML = `
     <span class="status-badge status-${escHtml(j.status)}">${escHtml(j.status)}</span>
     <span>${escHtml(j.tier)}</span>
+    ${j.lineage_recovered ? `<span class="badge violet">${j.recovery_type === "log_summary" ? "日志恢复" : "快照恢复"}</span>` : ""}
     ${j.certified ? `<span class="drawer-cert">✓ 认证 ×${j.certified_count}</span>` : ""}
   `;
   const model = prof?.short_model && prof.reasoning_effort
@@ -1612,6 +1634,7 @@ function updateHash() {
     parts.push(`compare=${encodeURIComponent([...state.compareRunIds].join(","))}`);
   }
   if (state.activeTab) parts.push(`tab=${encodeURIComponent(state.activeTab)}`);
+  if (state.activeTab === "process" && state.dagFocusId) parts.push(`focus=${encodeURIComponent(state.dagFocusId)}`);
   if (state.drawerOpen && state.drawerJobId) {
     if (state.drawerRunId && state.drawerRunId !== state.activeRunId) {
       parts.push(`jobRun=${encodeURIComponent(state.drawerRunId)}`);
@@ -1768,6 +1791,13 @@ function bindEvents() {
   $("paretoYSelect").addEventListener("change", (ev) => { state.paretoY = ev.target.value; renderActiveTab(); });
 
   // Process controls
+  $("dagRecoverySelect").addEventListener("change", (event) => {
+    state.dagFocusId = event.target.value || null;
+    state.dagHandle = null;
+    state.dagTransform = null;
+    updateHash();
+    renderActiveTab();
+  });
   $("dagModeToggle").querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       $("dagModeToggle").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));

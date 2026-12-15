@@ -177,6 +177,21 @@ function diagnostics(detail) {
     + (gate?.detail ? prose(gate.detail) : "") + certs);
 }
 
+function recoverySummary(job) {
+  if (!job.lineage_recovered) return "";
+  const source = job.recovery_type === "log_summary" ? "日志摘要" : "单任务快照";
+  const location = ref => ref ? `<span class="mono">${escHtml(ref.path)}:${escHtml(ref.line)}</span>` : "";
+  const notes = ["仅用于追溯谱系，未计入排行榜和运行统计。"];
+  if (job.parent_ids_known === false) notes.push("上游父节点未知。");
+  if (job.speedup_rounded) notes.push("日志中的加速比已取近似值。");
+  return `<section>
+    <h3>恢复来源 · ${source}</h3>
+    ${job.recovery_evidence ? `<p class="review-muted">${location(job.recovery_evidence)}</p>` : ""}
+    <p class="review-text">${notes.join("")}</p>
+    ${job.status === "invalidated" ? `<p class="review-text is-worse">该任务的评测结果已失效。${location(job.invalidation_evidence)}</p>` : ""}
+  </section>`;
+}
+
 function provenance(detail, runId) {
   const { job: j, lineage } = detail;
   const links = (title, items) => items?.length ? `<div class="review-links">${title}
@@ -226,15 +241,16 @@ export function renderDrawerOverview(body, detail, runId, openJob) {
   const validation = proposal.validation;
   const showParents = parents.length > 0 && job.status === "done";
   body.innerHTML = `<article class="job-review">
-    <section>
+    ${recoverySummary(job)}
+    ${!job.lineage_recovered || proposal.motivation || proposal.evidence?.length || proposal.prior_reference ? `<section>
       <h3>优化动机 ${reason && evidence ? `<button class="link-btn" data-show-records>${reason} ↗</button>` : ""}</h3>
       ${proposal.motivation ? prose(proposal.motivation) : ""}
       ${rationale(proposal, job)}
-    </section>
-    <section>
+    </section>` : ""}
+    ${!job.lineage_recovered || plan ? `<section>
       <h3>优化方案</h3>
       ${prose(plan, "本次提交没有方案说明。")}
-    </section>
+    </section>` : ""}
     <section>
       <div class="review-heading">
         <h3>优化前后对比</h3>

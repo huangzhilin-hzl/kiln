@@ -247,7 +247,7 @@
             <div class="card-header wrap">
               <div>
                 <h2 class="card-title">候选演化谱系与 Ensemble 合流图 · Lineage DAG</h2>
-                <span class="card-subtitle">默认聚焦冠军及近 3 跳谱系 · 拖拽平移 · Ctrl/⌘+滚轮或点击画布激活缩放 · 点击节点下钻</span>
+                <span class="card-subtitle">默认聚焦冠军近 3 跳谱系<span id="dagRecoveryLegend" hidden>紫色标记为恢复节点，仅用于追溯</span><span id="dagGestureHint"> · 拖拽平移 · Ctrl/⌘+滚轮缩放</span></span>
               </div>
               <div class="chart-toolbar">
                 <div class="seg-control" id="dagModeToggle">
@@ -255,6 +255,7 @@
                   <button class="seg-btn" data-mode="critical">关键路径</button>
                   <button class="seg-btn" data-mode="all">全部已加载</button>
                 </div>
+                <select id="dagRecoverySelect" class="ctrl-select" hidden aria-label="定位已恢复节点" title="恢复的节点仅用于追溯谱系，不计入排行榜"></select>
                 <button class="icon-btn" id="dagZoomOutBtn" title="缩小谱系图" aria-label="Zoom out">−</button>
                 <button class="icon-btn" id="dagZoomInBtn" title="放大谱系图" aria-label="Zoom in">+</button>
                 <button class="btn-ghost" id="dagFitBtn">自适应视图</button>

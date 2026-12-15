@@ -998,6 +998,18 @@ svg.kiln-svg { width: 100%; height: 100%; display: block; overflow: visible; }
 }
 
 /* Lineage DAG */
+#dagRecoveryLegend {
+  margin-left: 12px;
+  padding-left: 7px;
+  border-left: 3px solid var(--accent-violet-text);
+  color: var(--text-secondary);
+}
+#dagRecoverySelect { width: 183px; }
+/* Keep the inspector above a maximized graph, including when docked. */
+#panel-process .panel-card.stage-maximized { z-index: 25; }
+@media (min-width: 1200px) {
+  .inspector-docked #panel-process .panel-card.stage-maximized { right: 494px; }
+}
 .dag-stage {
   height: clamp(420px, 56vh, 760px);
   border-radius: 10px;

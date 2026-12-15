@@ -186,8 +186,10 @@ export function renderEvolutionChart({
   showVariance = true,
   showFailedRail = true,
   zoomDomain = null, // [x0, x1] | null
+  selectedJobId = null,
   onZoomChange = null,
   onSelectJob = null,
+  onHoverJob = null,
 }) {
   // Always abort previous window listeners before re-rendering.
   host._kilnAbort?.abort();
@@ -448,7 +450,7 @@ export function renderEvolutionChart({
     });
   }
 
-  // Scatter glyphs
+  // Scatter glyphs (wrapped with transparent r=10 hit targets for dense cluster precision)
   allValid.forEach((pt, idx) => {
     if (pt.x < xMin - 0.001 || pt.x > xMax + 0.001) return;
     const cx = sx(pt.x);
@@ -457,35 +459,45 @@ export function renderEvolutionChart({
     const isSlow = pt.job.tier === "slow";
     const isEns = pt.job.is_ensemble;
     const isCert = pt.job.certified;
+    const isSel = selectedJobId && pt.job.id === selectedJobId;
+    const jidAttr = escHtml(pt.job.id);
 
-    if (isCert) {
-      svgParts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isEns ? 9.5 : 7.5}" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-opacity="0.85" pointer-events="none" />`);
+    const gInner = [];
+    gInner.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="10" fill="transparent" />`);
+    if (isSel) {
+      gInner.push(`<circle class="plot-selected-ring" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="11" fill="none" stroke="var(--accent-cyan)" stroke-width="2" pointer-events="none" />`);
     }
-
+    if (isCert) {
+      gInner.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isEns ? 9.5 : 7.5}" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-opacity="0.85" pointer-events="none" />`);
+    }
     if (isEns) {
-      svgParts.push(`<path class="plot-point" data-pidx="${idx}" data-kind="valid" d="${starPath(cx, cy, 7.2, 3.3)}" fill="${col}" stroke="#080c14" stroke-width="1" opacity="0.95" />`);
+      gInner.push(`<path class="plot-glyph" d="${starPath(cx, cy, 7.2, 3.3)}" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="1" opacity="0.95" />`);
     } else if (isSlow) {
       const r = 5.4;
-      svgParts.push(`<polygon class="plot-point" data-pidx="${idx}" data-kind="valid" points="${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}" fill="${col}" stroke="#080c14" stroke-width="1" opacity="0.92" />`);
+      gInner.push(`<polygon class="plot-glyph" points="${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="1" opacity="0.92" />`);
     } else {
-      svgParts.push(`<circle class="plot-point" data-pidx="${idx}" data-kind="valid" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.3" fill="${col}" stroke="#080c14" stroke-width="0.9" opacity="0.82" />`);
+      gInner.push(`<circle class="plot-glyph" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.3" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="0.9" opacity="0.72" />`);
     }
+    svgParts.push(`<g class="plot-point ${isSel ? "is-selected" : ""}" data-pidx="${idx}" data-kind="valid" data-job-id="${jidAttr}">${gInner.join("")}</g>`);
   });
 
-  // Event rail glyphs (incorrect / crashed / pending)
+  // Event rail glyphs (incorrect / crashed / pending) with generous r=9 hit targets
   allRail.forEach((pt, idx) => {
     if (pt.x < xMin - 0.001 || pt.x > xMax + 0.001) return;
     const cx = sx(pt.x);
     const cy = railCenterY;
+    const jidAttr = escHtml(pt.job.id);
+    let glyph = "";
     if (pt.outcome === "incorrect") {
       const r = 3.6;
-      svgParts.push(`<path class="plot-point" data-pidx="${idx}" data-kind="failed" d="M${cx - r},${cy - r} L${cx + r},${cy + r} M${cx + r},${cy - r} L${cx - r},${cy + r}" stroke="#f97316" stroke-width="1.7" opacity="0.85" />`);
+      glyph = `<path class="plot-glyph" d="M${cx - r},${cy - r} L${cx + r},${cy + r} M${cx + r},${cy - r} L${cx - r},${cy + r}" stroke="#f97316" stroke-width="1.7" opacity="0.85" />`;
     } else if (pt.outcome === "pending") {
-      svgParts.push(`<circle class="plot-point" data-pidx="${idx}" data-kind="failed" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.8" fill="none" stroke="#38bdf8" stroke-width="1.7" opacity="0.9" />`);
+      glyph = `<circle class="plot-glyph" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.8" fill="none" stroke="#38bdf8" stroke-width="1.7" opacity="0.9" />`;
     } else {
       const r = 4.1;
-      svgParts.push(`<polygon class="plot-point" data-pidx="${idx}" data-kind="failed" points="${cx},${cy - r} ${cx + r},${cy + r} ${cx - r},${cy + r}" fill="#f43f5e" opacity="0.78" />`);
+      glyph = `<polygon class="plot-glyph" points="${cx},${cy - r} ${cx + r},${cy + r} ${cx - r},${cy + r}" fill="#f43f5e" opacity="0.78" />`;
     }
+    svgParts.push(`<g class="plot-point" data-pidx="${idx}" data-kind="failed" data-job-id="${jidAttr}"><circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="9" fill="transparent" />${glyph}</g>`);
   });
 
   // Crosshair & brush selection overlay
@@ -512,6 +524,7 @@ export function renderEvolutionChart({
       crossX.setAttribute("x2", px);
       crossX.setAttribute("visibility", "visible");
       positionTooltip(tooltipEl, ev, jobTooltipHtml(pt.job, isCompare ? pt.runLabel : null, metricKey));
+      onHoverJob?.(pt.job.id);
     });
     el.addEventListener("mousemove", (ev) => {
       positionTooltip(tooltipEl, ev, jobTooltipHtml(pt.job, isCompare ? pt.runLabel : null, metricKey));
@@ -519,6 +532,7 @@ export function renderEvolutionChart({
     el.addEventListener("mouseleave", () => {
       crossX.setAttribute("visibility", "hidden");
       hideTooltip(tooltipEl);
+      onHoverJob?.(null);
     });
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -527,11 +541,15 @@ export function renderEvolutionChart({
     });
   });
 
-  // Brush-to-zoom on drag (scoped cleanly via AbortController signal — zero window listener leaks)
+  // Brush-to-zoom on drag + double-click to reset (scoped cleanly via AbortController signal)
   if (onZoomChange) {
     let dragStart = null;
+    svg.addEventListener("dblclick", (ev) => {
+      if (ev.target.closest(".plot-point")) return;
+      if (zoomDomain) onZoomChange(null);
+    });
     svg.addEventListener("mousedown", (ev) => {
-      if (ev.target.classList.contains("plot-point")) return;
+      if (ev.target.closest(".plot-point")) return;
       const rect = svg.getBoundingClientRect();
       const lx = ((ev.clientX - rect.left) / rect.width) * width;
       if (lx < pad.left || lx > pad.left + plotW) return;

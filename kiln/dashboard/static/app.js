@@ -43,10 +43,14 @@ const state = {
   showVariance: true,
   showFailedRail: true,
   zoomDomain: null,
+  zoomHistory: [],
   paretoX: "decode_tps",
   paretoY: "prefill_tps",
   // Process tab
-  dagMode: "critical",
+  dagMode: "champion",
+  dagExpandedNodes: new Set(),
+  dagTransform: null,
+  dagRunId: null,
   dagHandle: null,
   swimlaneGroup: "agent",
   boardAgent: "",
@@ -54,6 +58,8 @@ const state = {
   // Archive & Leaderboard tab
   archiveTier: "fast",
   archiveTagSearch: "",
+  hmScaleMode: "col", // "col" | "global"
+  hmShowAllTags: false,
   lbTier: "all",
   lbStatus: "done",
   lbAgent: "",
@@ -68,6 +74,8 @@ const state = {
   configDiffOnly: false,
   // Drawer
   drawerOpen: false,
+  drawerDocked: false,
+  drawerNavList: [], // [{ runId, jobId }]
   drawerRunId: null,
   drawerJobId: null,
   drawerTab: "overview",
@@ -178,7 +186,12 @@ async function selectRun(runId, { forceReload = false, preserveFilters = false }
   state.activeRunId = runId;
   if (!preserveFilters) {
     state.zoomDomain = null;
-    $("resetZoomBtn").classList.add("hidden");
+    state.zoomHistory = [];
+    syncZoomButtons();
+    state.dagExpandedNodes.clear();
+    state.dagTransform = null;
+    state.dagRunId = null;
+    state.hmShowAllTags = false;
   }
   updateHash();
   renderSidebar();
@@ -537,6 +550,12 @@ function renderActiveTab() {
 }
 
 // ------------------------------------------------------------ Tab 1: Performance Curves
+function syncZoomButtons() {
+  const hasZoom = Boolean(state.zoomDomain);
+  $("resetZoomBtn")?.classList.toggle("hidden", !hasZoom);
+  $("undoZoomBtn")?.classList.toggle("hidden", state.zoomHistory.length === 0);
+}
+
 function filterJobsByTier(jobs, tier) {
   if (!tier || tier === "all") return jobs;
   return jobs.filter((j) => j.tier === tier);
@@ -561,9 +580,10 @@ function renderCurvesTab(bundle) {
   });
 
   $("evolutionSubtitle").textContent = seriesList.length > 1
-    ? `多实验叠加对比模式 (${seriesList.length} Runs) · 拖拽可局部放大 · 点击散点打开详情`
-    : `点击任意试错点展开单 Job 深度归因与代码 Diff · 拖拽图表可局部缩放`;
+    ? `多实验叠加对比模式 (${seriesList.length} Runs) · 拖拽可局部放大 · 双击画布重置 · 点击散点打开详情`
+    : `点击任意试错点展开单 Job 深度归因与代码 Diff · 拖拽图表可局部缩放 · 双击重置`;
 
+  syncZoomButtons();
   renderEvolutionChart({
     host: $("evolutionChartHost"),
     legendHost: $("evolutionLegend"),
@@ -575,9 +595,16 @@ function renderCurvesTab(bundle) {
     showVariance: state.showVariance,
     showFailedRail: state.showFailedRail,
     zoomDomain: state.zoomDomain,
+    selectedJobId: state.drawerOpen && state.drawerRunId === bundle.summary.id ? state.drawerJobId : null,
     onZoomChange: (dom) => {
-      state.zoomDomain = dom;
-      $("resetZoomBtn").classList.remove("hidden");
+      if (dom === null) {
+        state.zoomDomain = null;
+        state.zoomHistory = [];
+      } else {
+        state.zoomHistory.push(state.zoomDomain);
+        state.zoomDomain = dom;
+      }
+      syncZoomButtons();
       renderCurvesTab(bundle);
     },
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
@@ -615,12 +642,27 @@ function renderCurvesTab(bundle) {
 
 // ------------------------------------------------------------ Tab 2: Process, Lineage & Board
 function renderProcessTab(bundle) {
+  const runId = bundle.summary.id;
+  const preserveTransform = state.dagRunId === runId
+    ? (state.dagHandle?.getTransform?.() || state.dagTransform)
+    : null;
+  state.dagRunId = runId;
+  state.dagTransform = preserveTransform;
+
   state.dagHandle = renderLineageDag({
     host: $("lineageDagHost"),
-    runId: bundle.summary.id,
+    runId,
     jobs: bundle.jobs || [],
     mode: state.dagMode,
+    expandedNodes: state.dagExpandedNodes,
+    initialTransform: preserveTransform,
+    selectedJobId: state.drawerOpen && state.drawerRunId === runId ? state.drawerJobId : null,
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
+    onToggleExpand: (nodeId) => {
+      state.dagTransform = state.dagHandle?.getTransform?.() || null;
+      state.dagExpandedNodes.add(nodeId);
+      renderProcessTab(bundle);
+    },
   });
 
   renderSwimlanesChart({
@@ -742,13 +784,21 @@ function renderBoardPanel(runId) {
 }
 
 // ------------------------------------------------------------ Tab 3: Archive Heatmap & Leaderboard
-function heatColor(speedup, maxSp) {
+function heatColorDiverging(speedup, colMin, colMax, globalMax, mode = "col") {
   if (!speedup || speedup <= 0) return "transparent";
-  if (speedup < 1.0) return "rgba(244, 63, 94, 0.24)";
-  const denom = Math.max(0.08, (maxSp || 1.25) - 1.0);
-  const ratio = Math.min(1, Math.max(0, (speedup - 1.0) / denom));
-  if (ratio > 0.72) return `rgba(245, 158, 11, ${(0.22 + ratio * 0.34).toFixed(2)})`;
-  return `rgba(16, 185, 129, ${(0.14 + ratio * 0.36).toFixed(2)})`;
+  if (speedup < 0.998) {
+    const loss = Math.min(1, (1.0 - speedup) / 0.12);
+    return `rgba(244, 63, 94, ${(0.14 + loss * 0.34).toFixed(2)})`;
+  }
+  if (Math.abs(speedup - 1.0) <= 0.002) {
+    return "rgba(148, 163, 184, 0.14)";
+  }
+  const hi = mode === "col" ? Math.max(1.04, colMax || 1.08) : Math.max(1.08, globalMax || 1.2);
+  const lo = mode === "col" ? Math.min(hi - 0.01, Math.max(1.0, colMin || 1.0)) : 1.0;
+  const ratio = Math.min(1, Math.max(0, (speedup - lo) / Math.max(0.01, hi - lo)));
+  // Perceptual emerald -> teal -> cyan ramp (column champion gets crisp gold outline via .col-leader)
+  if (ratio > 0.78) return `rgba(6, 182, 212, ${(0.24 + ratio * 0.28).toFixed(2)})`;
+  return `rgba(16, 185, 129, ${(0.12 + ratio * 0.36).toFixed(2)})`;
 }
 
 function renderArchiveTab(bundle) {
@@ -805,62 +855,118 @@ function renderArchiveTab(bundle) {
       const sb = matrix ? (matrix[b]?.overall?.speedup || 0) : (subs[b]?.[0]?.speedup || 0);
       return sb - sa;
     });
-    const shownTags = allTagKeys.slice(0, 22);
-    const maxSp = Math.max(1.15, overallTop?.speedup || 1.2);
+    const defaultCap = 22;
+    const shownTags = state.hmShowAllTags ? allTagKeys : allTagKeys.slice(0, defaultCap);
 
     if (shownTags.length) {
-      const cols = ["Overall", ...regimeKeys.map((rk) => `${rk} (${regimes[rk].label || ""})`)];
+      const colKeys = ["__overall__", ...regimeKeys];
+      const colTitles = ["Overall", ...regimeKeys.map((rk) => `${rk} (${regimes[rk].label || ""})`)];
+
+      // Pre-extract structured cell data for column-wise & global normalization
+      const rowData = shownTags.map((tag) => {
+        const rowMeta = matrix?.[tag] || null;
+        const pool = subs[tag] || [];
+        const bestOverall = rowMeta ? rowMeta.overall : pool[0];
+        const elig = rowMeta?.eligible_jobs ?? pool.length;
+        const cells = {
+          __overall__: bestOverall?.speedup != null
+            ? { id: bestOverall.id, val: Number(bestOverall.speedup), agent: bestOverall.agent || "", measured: elig }
+            : null,
+        };
+        regimeKeys.forEach((rk) => {
+          let cell = null;
+          if (rowMeta && rowMeta.regimes && rk in rowMeta.regimes) {
+            const entry = rowMeta.regimes[rk];
+            if (entry && entry.speedup != null) {
+              cell = { id: entry.id, val: Number(entry.speedup), agent: entry.agent || "", measured: entry.measured_jobs || 1 };
+            }
+          } else {
+            let bestV = null;
+            let bestId = null;
+            let bestAgent = "";
+            let measured = 0;
+            for (const j of pool) {
+              const bv = j.bucket_speedups?.[rk];
+              if (bv != null) {
+                measured++;
+                if (bestV === null || bv > bestV) {
+                  bestV = Number(bv);
+                  bestId = j.id;
+                  bestAgent = j.agent || "";
+                }
+              }
+            }
+            if (bestId && bestV != null) cell = { id: bestId, val: bestV, agent: bestAgent, measured };
+          }
+          cells[rk] = cell;
+        });
+        return { tag, elig, cells };
+      });
+
+      const colStats = {};
+      let globalMax = 1.08;
+      colKeys.forEach((ck) => {
+        const vals = rowData.map((r) => r.cells[ck]?.val).filter((v) => v != null && Number.isFinite(v));
+        const posVals = vals.filter((v) => v >= 1.0);
+        const cMin = posVals.length ? Math.min(...posVals) : 1.0;
+        const cMax = vals.length ? Math.max(...vals) : 1.08;
+        colStats[ck] = { min: cMin, max: cMax };
+        if (cMax > globalMax) globalMax = cMax;
+      });
+
+      const scaleMode = state.hmScaleMode;
+      const expandBtnHtml = allTagKeys.length > defaultCap
+        ? `<div class="hm-expand-row"><button class="btn-ghost" id="hmExpandTagsBtn">${state.hmShowAllTags ? `收起（仅显示前 ${defaultCap} 个 Tag）` : `展开全部 ${allTagKeys.length} 个 Tag`}</button></div>`
+        : "";
+
       hmHost.innerHTML = `
+        <div class="hm-legend-bar">
+          <div class="hm-legend-scale">
+            <span class="mono">&lt;1.0× 退化</span>
+            <span class="hm-legend-grad"></span>
+            <span class="mono">高提速</span>
+            <span style="margin-left:6px;color:var(--accent-amber-text, var(--accent-amber));font-weight:600">★ 列冠军</span>
+          </div>
+          <span class="mono" style="color:var(--text-muted)">${scaleMode === "col" ? "色阶：按各列 [min, max] 独立归一化" : `色阶：全局统一 [1.00×, ${globalMax.toFixed(2)}×]`} · 悬停高亮同 Job ID 单元格</span>
+        </div>
         <table class="heatmap-table">
           <thead>
-            <tr><th>Submodule / Tag (${allTagKeys.length})</th>${cols.map((c) => `<th>${escHtml(c)}</th>`).join("")}</tr>
+            <tr><th>Submodule / Tag (${shownTags.length}/${allTagKeys.length})</th>${colTitles.map((c) => `<th>${escHtml(c)}</th>`).join("")}</tr>
           </thead>
           <tbody>
-            ${shownTags.map((tag) => {
-              const rowMeta = matrix?.[tag] || null;
-              const pool = subs[tag] || [];
-              const bestOverall = rowMeta ? rowMeta.overall : pool[0];
-              const ovVal = bestOverall?.speedup;
-              const elig = rowMeta?.eligible_jobs ?? pool.length;
-              const cells = [
-                ovVal != null
-                  ? `<td class="hm-cell" data-open-job="${escHtml(bestOverall.id)}" data-job-id="${escHtml(bestOverall.id)}" style="background:${heatColor(ovVal, maxSp)}" title="包含 ${escHtml(tag)} 的最高加速候选：${escHtml(bestOverall.id)} (${escHtml(bestOverall.agent)}) · ${elig} jobs">${Number(ovVal).toFixed(3)}×</td>`
-                  : `<td class="hm-cell empty">—</td>`,
-                ...regimeKeys.map((rk) => {
-                  let bestId = null;
-                  let bestV = null;
-                  let bestAgent = "";
-                  let measured = 0;
-                  if (rowMeta && rowMeta.regimes && rk in rowMeta.regimes) {
-                    const entry = rowMeta.regimes[rk];
-                    if (entry && entry.speedup != null) {
-                      bestId = entry.id;
-                      bestV = Number(entry.speedup);
-                      bestAgent = entry.agent || "";
-                      measured = entry.measured_jobs || 1;
-                    }
-                  } else {
-                    for (const j of pool) {
-                      const bv = j.bucket_speedups?.[rk];
-                      if (bv != null && (bestV === null || bv > bestV)) {
-                        bestV = Number(bv);
-                        bestId = j.id;
-                        bestAgent = j.agent || "";
-                        measured++;
-                      }
-                    }
-                  }
-                  if (bestId && bestV != null) {
-                    return `<td class="hm-cell" data-open-job="${escHtml(bestId)}" data-job-id="${escHtml(bestId)}" style="background:${heatColor(bestV, maxSp)}" title="${escHtml(bestId)} (${escHtml(bestAgent)}) · ${rk}=${bestV.toFixed(3)}× (${measured} measured)">${bestV.toFixed(3)}×</td>`;
-                  }
-                  return `<td class="hm-cell empty">—</td>`;
-                }),
-              ];
-              return `<tr><td class="hm-tag-cell">${escHtml(tag)} <span style="color:var(--text-muted);font-weight:400;font-size:10px">(${elig})</span></td>${cells.join("")}</tr>`;
+            ${rowData.map((r) => {
+              const tds = colKeys.map((ck) => {
+                const cell = r.cells[ck];
+                if (!cell) return `<td class="hm-cell empty">—</td>`;
+                const st = colStats[ck];
+                const isLeader = st.max > 1.0 && cell.val >= st.max - 1e-4;
+                const bg = heatColorDiverging(cell.val, st.min, st.max, globalMax, scaleMode);
+                const colLbl = ck === "__overall__" ? "Overall" : ck;
+                return `<td class="hm-cell ${isLeader ? "col-leader" : ""}" data-open-job="${escHtml(cell.id)}" data-job-id="${escHtml(cell.id)}" style="background:${bg}" title="包含 ${escHtml(r.tag)} 的最高加速候选：${escHtml(cell.id)} (${escHtml(cell.agent)}) · ${colLbl}=${cell.val.toFixed(3)}× (${cell.measured} measured)">${cell.val.toFixed(3)}×${isLeader ? " ★" : ""}</td>`;
+              });
+              return `<tr><td class="hm-tag-cell">${escHtml(r.tag)} <span style="color:var(--text-muted);font-weight:400;font-size:10px">(${r.elig})</span></td>${tds.join("")}</tr>`;
             }).join("")}
           </tbody>
         </table>
+        ${expandBtnHtml}
       `;
+
+      // Highlight all cells won by the exact same Job ID on hover
+      const hmCells = [...hmHost.querySelectorAll(".hm-cell[data-job-id]")];
+      hmCells.forEach((cellEl) => {
+        const jid = cellEl.getAttribute("data-job-id");
+        cellEl.addEventListener("mouseenter", () => {
+          hmCells.forEach((other) => other.classList.toggle("same-winner", other.getAttribute("data-job-id") === jid));
+        });
+        cellEl.addEventListener("mouseleave", () => {
+          hmCells.forEach((other) => other.classList.remove("same-winner"));
+        });
+      });
+
+      hmHost.querySelector("#hmExpandTagsBtn")?.addEventListener("click", () => {
+        state.hmShowAllTags = !state.hmShowAllTags;
+        renderArchiveTab(bundle);
+      });
     } else {
       hmHost.innerHTML = `<div class="empty-state-sm">未找到匹配的 Submodule Tag。</div>`;
     }
@@ -960,6 +1066,7 @@ function renderLeaderboardTable(bundle) {
     return (Number(va) - Number(vb)) * dir;
   });
 
+  state.drawerNavList = rows.map((j) => ({ runId, jobId: j.id }));
   $("leaderboardCount").textContent = `显示 ${rows.length} / ${(bundle.jobs || []).length} 个候选 · 点击列头排序 · 点击行展开详情`;
 
   const tbody = $("leaderboardBody");
@@ -1089,10 +1196,66 @@ function renderConfigTab(bundle) {
   `;
 }
 
-// ------------------------------------------------------------ Slide-Over Job Inspector Drawer
+// ------------------------------------------------------------ Slide-Over / Dockable Job Inspector Drawer
+function getActiveNavList(runId) {
+  if (state.drawerNavList.length && state.drawerNavList.some((x) => x.runId === runId && x.jobId === state.drawerJobId)) {
+    return state.drawerNavList;
+  }
+  const bundle = state.runCache.get(runId);
+  if (!bundle) return [];
+  return [...(bundle.jobs || [])]
+    .sort((a, b) => (Number(b.speedup ?? -1) - Number(a.speedup ?? -1)) || a.id.localeCompare(b.id))
+    .map((j) => ({ runId, jobId: j.id }));
+}
+
+function updateDrawerStepperButtons() {
+  const prevBtn = $("drawerPrevBtn");
+  const nextBtn = $("drawerNextBtn");
+  if (!prevBtn || !nextBtn || !state.drawerOpen || !state.drawerJobId) return;
+  const list = getActiveNavList(state.drawerRunId);
+  const idx = list.findIndex((x) => x.runId === state.drawerRunId && x.jobId === state.drawerJobId);
+  prevBtn.disabled = idx <= 0;
+  nextBtn.disabled = idx < 0 || idx >= list.length - 1;
+  prevBtn.style.opacity = prevBtn.disabled ? "0.35" : "1";
+  nextBtn.style.opacity = nextBtn.disabled ? "0.35" : "1";
+}
+
+function stepDrawerJob(delta) {
+  if (!state.drawerOpen || !state.drawerJobId) return;
+  const list = getActiveNavList(state.drawerRunId);
+  const idx = list.findIndex((x) => x.runId === state.drawerRunId && x.jobId === state.drawerJobId);
+  if (idx < 0) return;
+  const next = list[idx + delta];
+  if (next) openJobDrawer(next.runId, next.jobId);
+}
+
+function syncDrawerDockLayout({ redraw = true } = {}) {
+  const shell = document.querySelector(".app-shell");
+  const drawer = $("inspectorDrawer");
+  const backdrop = $("drawerBackdrop");
+  const dockBtn = $("drawerDockBtn");
+  const canDock = state.drawerDocked && state.drawerOpen && window.innerWidth >= 1200;
+
+  shell?.classList.toggle("inspector-docked", canDock);
+  drawer?.classList.toggle("docked", canDock);
+  if (dockBtn) {
+    dockBtn.classList.toggle("active", state.drawerDocked);
+    dockBtn.textContent = state.drawerDocked ? "取消停靠" : "停靠对照";
+  }
+  if (state.drawerOpen) {
+    backdrop?.classList.toggle("hidden", canDock);
+  } else {
+    backdrop?.classList.add("hidden");
+  }
+  if (redraw) {
+    requestAnimationFrame(() => renderActiveTab());
+  }
+}
+
 async function openJobDrawer(runId, jobId) {
   const epoch = ++state.drawerEpoch;
   state.diffEpoch++;
+  const wasOpen = state.drawerOpen;
   state.drawerOpen = true;
   state.drawerRunId = runId;
   state.drawerJobId = jobId;
@@ -1101,9 +1264,11 @@ async function openJobDrawer(runId, jobId) {
   state.drawerCodeMode = "diff";
   updateHash();
 
-  $("drawerBackdrop").classList.remove("hidden");
   $("inspectorDrawer").classList.add("open");
   $("inspectorDrawer").setAttribute("aria-hidden", "false");
+  syncDrawerDockLayout({ redraw: !wasOpen || state.drawerDocked });
+  updateDrawerStepperButtons();
+
   $("drawerJobId").textContent = jobId;
   $("drawerBadges").innerHTML = `<span class="badge">Loading...</span>`;
   $("drawerMeta").textContent = `Run: ${runId}`;
@@ -1115,6 +1280,7 @@ async function openJobDrawer(runId, jobId) {
     state.drawerDetail = detail;
     renderDrawerHeader(detail);
     renderDrawerBody();
+    updateDrawerStepperButtons();
   } catch (err) {
     if (epoch !== state.drawerEpoch || !state.drawerOpen) return;
     $("drawerBody").innerHTML = `<div class="error-box">加载失败: ${escHtml(err.message)}</div>`;
@@ -1122,14 +1288,15 @@ async function openJobDrawer(runId, jobId) {
 }
 
 function closeJobDrawer() {
+  const wasDocked = state.drawerDocked && state.drawerOpen;
   state.drawerEpoch++;
   state.diffEpoch++;
   state.drawerOpen = false;
   state.drawerJobId = null;
   state.drawerRunId = null;
-  $("drawerBackdrop").classList.add("hidden");
   $("inspectorDrawer").classList.remove("open");
   $("inspectorDrawer").setAttribute("aria-hidden", "true");
+  syncDrawerDockLayout({ redraw: wasDocked });
   updateHash();
 }
 
@@ -1696,19 +1863,25 @@ function bindEvents() {
   });
 
   // Curves controls
-  $("curveTierSelect").addEventListener("change", (ev) => { state.curveTier = ev.target.value; state.zoomDomain = null; $("resetZoomBtn").classList.add("hidden"); renderActiveTab(); });
+  $("curveTierSelect").addEventListener("change", (ev) => { state.curveTier = ev.target.value; state.zoomDomain = null; state.zoomHistory = []; syncZoomButtons(); renderActiveTab(); });
   $("curveMetricSelect").addEventListener("change", (ev) => { state.curveMetric = ev.target.value; renderActiveTab(); });
   $("curveColorSelect").addEventListener("change", (ev) => { state.curveColorBy = ev.target.value; renderActiveTab(); });
   $("chkVariance").addEventListener("change", (ev) => { state.showVariance = ev.target.checked; renderActiveTab(); });
   $("chkFailedRail").addEventListener("change", (ev) => { state.showFailedRail = ev.target.checked; renderActiveTab(); });
-  $("resetZoomBtn").addEventListener("click", () => { state.zoomDomain = null; $("resetZoomBtn").classList.add("hidden"); renderActiveTab(); });
+  $("undoZoomBtn").addEventListener("click", () => {
+    state.zoomDomain = state.zoomHistory.length ? state.zoomHistory.pop() : null;
+    syncZoomButtons();
+    renderActiveTab();
+  });
+  $("resetZoomBtn").addEventListener("click", () => { state.zoomDomain = null; state.zoomHistory = []; syncZoomButtons(); renderActiveTab(); });
   $("curveXMode").querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       $("curveXMode").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.curveXMode = btn.getAttribute("data-x");
       state.zoomDomain = null;
-      $("resetZoomBtn").classList.add("hidden");
+      state.zoomHistory = [];
+      syncZoomButtons();
       renderActiveTab();
     });
   });
@@ -1721,10 +1894,14 @@ function bindEvents() {
       $("dagModeToggle").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.dagMode = btn.getAttribute("data-mode");
+      state.dagTransform = null;
+      state.dagHandle = null;
       renderActiveTab();
     });
   });
-  $("dagFitBtn").addEventListener("click", () => state.dagHandle?.fit?.());
+  $("dagZoomInBtn").addEventListener("click", () => state.dagHandle?.zoomIn?.());
+  $("dagZoomOutBtn").addEventListener("click", () => state.dagHandle?.zoomOut?.());
+  $("dagFitBtn").addEventListener("click", () => { state.dagTransform = null; state.dagHandle?.fit?.(); });
   $("swimlaneGroupToggle").querySelectorAll(".seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       $("swimlaneGroupToggle").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
@@ -1738,6 +1915,14 @@ function bindEvents() {
 
   // Archive & Leaderboard controls
   $("archiveTierSelect").addEventListener("change", (ev) => { state.archiveTier = ev.target.value; renderActiveTab(); });
+  $("hmScaleToggle").querySelectorAll(".seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("hmScaleToggle").querySelectorAll(".seg-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.hmScaleMode = btn.getAttribute("data-scale");
+      renderActiveTab();
+    });
+  });
   $("archiveTagSearch").addEventListener("input", (ev) => { state.archiveTagSearch = ev.target.value; renderActiveTab(); });
   $("lbTierFilter").addEventListener("change", (ev) => { state.lbTier = ev.target.value; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });
   $("lbStatusFilter").addEventListener("change", (ev) => { state.lbStatus = ev.target.value; renderLeaderboardTable(state.runCache.get(state.activeRunId)); });
@@ -1770,8 +1955,19 @@ function bindEvents() {
   // Drawer controls
   $("drawerCloseBtn").addEventListener("click", closeJobDrawer);
   $("drawerBackdrop").addEventListener("click", closeJobDrawer);
+  $("drawerPrevBtn").addEventListener("click", () => stepDrawerJob(-1));
+  $("drawerNextBtn").addEventListener("click", () => stepDrawerJob(1));
+  $("drawerDockBtn").addEventListener("click", () => {
+    state.drawerDocked = !state.drawerDocked;
+    syncDrawerDockLayout({ redraw: true });
+  });
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.drawerOpen) closeJobDrawer();
+    if (!state.drawerOpen) return;
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    const typing = tag === "input" || tag === "textarea" || tag === "select";
+    if (ev.key === "Escape") closeJobDrawer();
+    else if (!typing && ev.key === "[") stepDrawerJob(-1);
+    else if (!typing && ev.key === "]") stepDrawerJob(1);
   });
   $("drawerTabs").querySelectorAll(".dtab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1803,7 +1999,10 @@ function bindEvents() {
   let resizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(() => renderActiveTab(), 120);
+    resizeTimer = setTimeout(() => {
+      syncDrawerDockLayout({ redraw: false });
+      renderActiveTab();
+    }, 120);
   });
 }
 

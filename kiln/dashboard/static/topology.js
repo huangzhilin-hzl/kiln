@@ -33,7 +33,7 @@ export function renderTopologyDiagram(host, topology) {
       <div class="pd-stage-flow">
         <div class="pd-node-box router">
           <div class="pd-box-title">
-            <span>🔀 SGLang Router</span>
+            <span>SGLang Router</span>
             <span class="micro-tag">${escHtml(pd.router_policy || "round_robin")}</span>
           </div>
           <div class="pd-kv-line"><span>集群拓扑</span><strong>${escHtml(pd.target_label || pd.label)}</strong></div>
@@ -48,7 +48,7 @@ export function renderTopologyDiagram(host, topology) {
 
         <div class="pd-node-box prefill">
           <div class="pd-box-title">
-            <span>⚡ Prefill Pool (${pd.prefill_nodes}P)</span>
+            <span>Prefill Pool (${pd.prefill_nodes}P)</span>
             <span class="micro-tag pd">${pd.prefill_total_gpus} GPUs</span>
           </div>
           <div class="pd-kv-line"><span>并行策略</span><strong>TP${pd.prefill_tp}${pd.prefill_cp > 1 ? ` / CP${pd.prefill_cp}` : ""}</strong></div>
@@ -65,7 +65,7 @@ export function renderTopologyDiagram(host, topology) {
 
         <div class="pd-node-box decode">
           <div class="pd-box-title">
-            <span>🔥 Decode Pool (${pd.decode_nodes}D)</span>
+            <span>Decode Pool (${pd.decode_nodes}D)</span>
             <span class="micro-tag">${pd.decode_total_gpus} GPUs</span>
           </div>
           <div class="pd-kv-line"><span>并行策略</span><strong>TP${pd.decode_tp}${pd.decode_dp > 1 ? ` / DP${pd.decode_dp}` : ""}${pd.decode_ep > 1 ? ` / EP${pd.decode_ep}` : ""}</strong></div>
@@ -117,7 +117,7 @@ export function renderTopologyDiagram(host, topology) {
   const corrLine = Object.keys(corr).length
     ? `<div style="font-size:11.5px;color:var(--text-secondary);padding:8px 10px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border);display:flex;gap:14px;flex-wrap:wrap;">
         <span><strong style="color:var(--text-primary)">Correctness 门控:</strong></span>
-        ${Object.entries(corr).map(([k, v]) => `<span>${escHtml(k)}=<strong class="mono" style="color:var(--accent-cyan)">${escHtml(JSON.stringify(v))}</strong></span>`).join("")}
+        ${Object.entries(corr).map(([k, v]) => `<span>${escHtml(k)}=<strong class="mono" style="color:var(--accent-cyan-text, var(--accent-cyan))">${escHtml(JSON.stringify(v))}</strong></span>`).join("")}
       </div>`
     : "";
 
@@ -188,8 +188,8 @@ export function renderHardwareProfile(host, hw) {
         <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-secondary);margin-bottom:4px;">
           <span>GEMM Roofline TFLOPS vs Batch M (Log₂)</span>
           <span style="display:flex;gap:10px;">
-            ${fp8.length ? `<span style="color:#f59e0b">● FP8 (${gemm.fp8_e4m3?.peak_tflops?.toFixed(0) || ""} TF)</span>` : ""}
-            ${bf16.length ? `<span style="color:#06b6d4">● BF16 (${gemm.bf16?.peak_tflops?.toFixed(0) || ""} TF)</span>` : ""}
+            ${fp8.length ? `<span style="color:var(--accent-amber-text, var(--accent-amber))">● FP8 (${gemm.fp8_e4m3?.peak_tflops?.toFixed(0) || ""} TF)</span>` : ""}
+            ${bf16.length ? `<span style="color:var(--accent-cyan-text, var(--accent-cyan))">● BF16 (${gemm.bf16?.peak_tflops?.toFixed(0) || ""} TF)</span>` : ""}
           </span>
         </div>
         <svg class="kiln-svg" style="height:156px" viewBox="0 0 ${w} ${h}">

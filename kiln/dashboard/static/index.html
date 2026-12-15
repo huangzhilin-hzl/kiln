@@ -44,6 +44,12 @@
               <path d="M21 3v5h-5"></path>
             </svg>
           </button>
+          <button class="icon-btn" id="sidebarCollapseBtn" title="收起侧栏以扩展画布" aria-label="Collapse sidebar">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+              <path d="M9 4v16M15 9l-3 3 3 3"></path>
+            </svg>
+          </button>
         </div>
       </div>
 
@@ -82,9 +88,15 @@
     <!-- Main Content Area -->
     <main class="main-area">
       <!-- Top Header & Run Identity -->
-      <header class="top-header">
+      <header class="top-header" id="topHeader">
         <div class="header-identity">
           <div class="run-title-row">
+            <button class="icon-btn hidden" id="sidebarExpandBtn" title="展开实验列表侧栏" aria-label="Expand sidebar">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+                <path d="M9 4v16M13 9l3 3-3 3"></path>
+              </svg>
+            </button>
             <h1 id="activeRunTitle">选择一个实验</h1>
             <div class="header-badges" id="activeRunBadges"></div>
           </div>
@@ -94,22 +106,41 @@
       </header>
 
       <!-- Top KPI Strip -->
-      <section class="kpi-grid" id="kpiGrid"></section>
+      <section class="kpi-grid" id="kpiGrid">
+        <div class="kpi-card skeleton-card"><div class="skeleton-line w60"></div><div class="skeleton-line lg w80"></div><div class="skeleton-line w50"></div></div>
+        <div class="kpi-card skeleton-card"><div class="skeleton-line w60"></div><div class="skeleton-line lg w80"></div><div class="skeleton-line w50"></div></div>
+        <div class="kpi-card skeleton-card"><div class="skeleton-line w60"></div><div class="skeleton-line lg w80"></div><div class="skeleton-line w50"></div></div>
+        <div class="kpi-card skeleton-card"><div class="skeleton-line w60"></div><div class="skeleton-line lg w80"></div><div class="skeleton-line w50"></div></div>
+        <div class="kpi-card skeleton-card"><div class="skeleton-line w60"></div><div class="skeleton-line lg w80"></div><div class="skeleton-line w50"></div></div>
+      </section>
 
       <!-- Navigation Tabs -->
       <nav class="tab-bar" role="tablist" id="mainTabBar">
-        <button class="tab-btn active" role="tab" data-tab="curves">
-          <span class="tab-icon">📈</span> 性能曲线 <span class="tab-en">Curves</span>
+        <button class="tab-btn active" role="tab" aria-selected="true" data-tab="curves">
+          <svg class="tab-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 3v18h18"></path><path d="m19 9-5 5-4-4-3 3"></path>
+          </svg>
+          性能曲线 <span class="tab-en">Curves</span>
         </button>
-        <button class="tab-btn" role="tab" data-tab="process">
-          <span class="tab-icon">🧬</span> 演化谱系与过程 <span class="tab-en">Lineage &amp; Board</span>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="process">
+          <svg class="tab-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="6" cy="6" r="2.5"></circle><circle cx="6" cy="18" r="2.5"></circle><circle cx="18" cy="12" r="2.5"></circle><path d="M8.5 7.2 15.6 10.8M8.5 16.8l7.1-3.6"></path>
+          </svg>
+          演化谱系与过程 <span class="tab-en">Lineage &amp; Board</span>
         </button>
-        <button class="tab-btn" role="tab" data-tab="archive">
-          <span class="tab-icon">🏝️</span> 多岛归档与榜单 <span class="tab-en">Archive &amp; Ranks</span>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="archive">
+          <svg class="tab-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect><rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect>
+          </svg>
+          多岛归档与榜单 <span class="tab-en">Archive &amp; Ranks</span>
         </button>
-        <button class="tab-btn" role="tab" data-tab="config">
-          <span class="tab-icon">⚙️</span> 实验配置与 PD 拓扑 <span class="tab-en">Config &amp; PD</span>
+        <button class="tab-btn" role="tab" aria-selected="false" data-tab="config">
+          <svg class="tab-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="6" height="6" rx="1"></rect><rect x="14" y="4" width="6" height="6" rx="1"></rect><rect x="9" y="14" width="6" height="6" rx="1"></rect><path d="M10 7h4M12 10v4"></path>
+          </svg>
+          实验配置与 PD 拓扑 <span class="tab-en">Config &amp; PD</span>
         </button>
+        <div class="sticky-run-context hidden" id="stickyRunContext"></div>
       </nav>
 
       <!-- Tab Panels -->
@@ -148,6 +179,11 @@
                 <label class="chk-pill"><input type="checkbox" id="chkFailedRail" checked /><span>失败轨</span></label>
                 <button class="btn-ghost hidden" id="undoZoomBtn" title="返回上一级缩放">返回上一级</button>
                 <button class="btn-ghost hidden" id="resetZoomBtn" title="双击画布也可重置缩放">重置缩放</button>
+                <button class="icon-btn" id="heroMaximizeBtn" title="全屏放大主图表 (Esc 退出)" aria-label="Maximize hero chart">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path>
+                  </svg>
+                </button>
               </div>
             </div>
             <div class="chart-legend" id="evolutionLegend"></div>
@@ -222,6 +258,11 @@
                 <button class="icon-btn" id="dagZoomOutBtn" title="缩小谱系图" aria-label="Zoom out">−</button>
                 <button class="icon-btn" id="dagZoomInBtn" title="放大谱系图" aria-label="Zoom in">+</button>
                 <button class="btn-ghost" id="dagFitBtn">自适应视图</button>
+                <button class="icon-btn" id="dagMaximizeBtn" title="全屏放大谱系图 (Esc 退出)" aria-label="Maximize DAG">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"></path>
+                  </svg>
+                </button>
               </div>
             </div>
             <div class="dag-stage" id="lineageDagHost"></div>
@@ -371,7 +412,7 @@
     </main>
 
     <!-- Slide-Over / Dockable Job Inspector Drawer (3rd column when docked on >=1200px) -->
-    <aside class="inspector-drawer" id="inspectorDrawer" aria-hidden="true">
+    <aside class="inspector-drawer" id="inspectorDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerJobId" aria-hidden="true">
       <div class="drawer-header">
         <div class="drawer-title-block">
           <div class="drawer-id-row">

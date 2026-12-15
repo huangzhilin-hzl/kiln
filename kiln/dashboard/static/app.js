@@ -4,6 +4,7 @@ import {
   PALETTE,
   escHtml,
   fmtMetric,
+  getEntityColor,
   hideTooltip,
   renderAgentActivityChart,
   renderBaselineStabilityChart,
@@ -44,8 +45,13 @@ const state = {
   showFailedRail: true,
   zoomDomain: null,
   zoomHistory: [],
+  hiddenSeries: new Set(),
   paretoX: "decode_tps",
   paretoY: "prefill_tps",
+  // Shell & Linked Interaction
+  sidebarCollapsed: false,
+  hoveredJobId: null,
+  lastFocusEl: null,
   // Process tab
   dagMode: "champion",
   dagExpandedNodes: new Set(),
@@ -93,6 +99,30 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const tooltipEl = $("chartTooltip");
+
+function middleEllipsis(str, maxLen = 19) {
+  const s = String(str || "");
+  if (s.length <= maxLen) return s;
+  const keepTail = Math.min(8, Math.floor((maxLen - 1) / 2));
+  const keepHead = maxLen - keepTail - 1;
+  return `${s.slice(0, keepHead)}…${s.slice(-keepTail)}`;
+}
+
+function setHoveredJob(jobId) {
+  const next = jobId || null;
+  if (state.hoveredJobId === next) return;
+  state.hoveredJobId = next;
+  const panels = document.querySelector(".tab-panels");
+  if (!panels) return;
+  panels.querySelectorAll(".plot-point[data-job-id]").forEach((el) => {
+    const match = Boolean(next && el.getAttribute("data-job-id") === next);
+    el.classList.toggle("linked-hover", match);
+    el.classList.toggle("linked-dim", Boolean(next && !match));
+  });
+  panels.querySelectorAll("#leaderboardBody tr[data-job-id]").forEach((tr) => {
+    tr.classList.toggle("linked-hover", Boolean(next && tr.getAttribute("data-job-id") === next));
+  });
+}
 
 // ------------------------------------------------------------ Auth & Fetch
 function getToken() {
@@ -187,6 +217,7 @@ async function selectRun(runId, { forceReload = false, preserveFilters = false }
   if (!preserveFilters) {
     state.zoomDomain = null;
     state.zoomHistory = [];
+    state.hiddenSeries.clear();
     syncZoomButtons();
     state.dagExpandedNodes.clear();
     state.dagTransform = null;
@@ -345,10 +376,10 @@ function renderSidebar() {
     return;
   }
 
-  host.innerHTML = filtered.map((r, idx) => {
+  host.innerHTML = filtered.map((r) => {
     const isActive = r.id === state.activeRunId;
     const isChecked = state.compareRunIds.has(r.id);
-    const swatchCol = PALETTE[idx % PALETTE.length];
+    const swatchCol = getEntityColor("run", r.id);
     const spStr = r.best_speedup != null ? `${r.best_speedup.toFixed(3)}×` : "—";
     const spClass = r.best_speedup == null ? "muted" : (r.best_speedup >= 1.18 ? "gold" : "");
     return `
@@ -357,7 +388,7 @@ function renderSidebar() {
           <div class="run-card-check">
             <input type="checkbox" class="run-compare-chk" data-run-id="${escHtml(r.id)}" ${isChecked ? "checked" : ""} title="勾选叠加对比" />
             <span class="run-swatch" style="background:${swatchCol}"></span>
-            <span class="run-card-name" title="${escHtml(r.id)}">${escHtml(r.id)}</span>
+            <span class="run-card-name" title="${escHtml(r.id)}">${escHtml(middleEllipsis(r.id, 19))}</span>
           </div>
           <span class="run-speedup ${spClass}">${spStr}</span>
         </div>
@@ -520,13 +551,22 @@ function renderHeaderAndKpis(bundle) {
       <div class="kpi-value">${isPartial ? s.loaded_jobs : s.done_jobs} <span style="font-size:13px;font-weight:500;color:var(--text-muted)">/ ${s.total_jobs}</span></div>
       <div class="kpi-sub">
         ${isPartial ? `<span>已归档 ${s.done_jobs} done</span>` : ""}
-        <span style="color:var(--accent-cyan)">✓ ${s.certified_jobs} cert</span>
-        <span style="color:var(--accent-amber)">★ ${s.ensemble_jobs} merge</span>
-        ${s.crashed_jobs ? `<span style="color:var(--accent-rose)">△ ${s.crashed_jobs} crash</span>` : ""}
-        ${s.pending_jobs ? `<span style="color:var(--accent-cyan)">○ ${s.pending_jobs} live</span>` : ""}
+        <span style="color:var(--accent-cyan-text)">✓ ${s.certified_jobs} cert</span>
+        <span style="color:var(--accent-amber-text)">★ ${s.ensemble_jobs} merge</span>
+        ${s.crashed_jobs ? `<span style="color:var(--accent-rose-text)">△ ${s.crashed_jobs} crash</span>` : ""}
+        ${s.pending_jobs ? `<span style="color:var(--accent-cyan-text)">○ ${s.pending_jobs} live</span>` : ""}
       </div>
     </div>
   `;
+
+  const stickyCtx = $("stickyRunContext");
+  if (stickyCtx) {
+    stickyCtx.innerHTML = `
+      <strong>${escHtml(middleEllipsis(s.name, 26))}</strong>
+      <span>·</span>
+      <span class="ctx-sp mono">${bestJob?.speedup != null ? `${bestJob.speedup.toFixed(3)}×` : "—"}</span>
+    `;
+  }
 
   $("kpiGrid").querySelectorAll("[data-open-job]").forEach((btn) => {
     btn.addEventListener("click", () => openJobDrawer(s.id, btn.getAttribute("data-open-job")));
@@ -569,19 +609,33 @@ function renderCurvesTab(bundle) {
       ? [bundle.summary.id, compareIds[0]]
       : [bundle.summary.id]);
 
-  const seriesList = seriesRunIds.map((rid, idx) => {
+  const seriesList = seriesRunIds.map((rid) => {
     const b = state.runCache.get(rid);
     return {
       runId: rid,
       label: rid,
-      color: PALETTE[idx % PALETTE.length],
+      color: getEntityColor("run", rid),
       jobs: filterJobsByTier(b.jobs || [], state.curveTier),
     };
   });
 
+  // Sync color selector UI when multi-run comparison forces "run" coloring
+  const colorSel = $("curveColorSelect");
+  if (colorSel) {
+    if (seriesList.length > 1) {
+      colorSel.value = "run";
+      colorSel.disabled = true;
+      colorSel.title = "多 Run 对比模式下固定按 Run 着色";
+    } else {
+      colorSel.disabled = false;
+      colorSel.value = state.curveColorBy;
+      colorSel.title = "着色彩度";
+    }
+  }
+
   $("evolutionSubtitle").textContent = seriesList.length > 1
-    ? `多实验叠加对比模式 (${seriesList.length} Runs) · 拖拽可局部放大 · 双击画布重置 · 点击散点打开详情`
-    : `点击任意试错点展开单 Job 深度归因与代码 Diff · 拖拽图表可局部缩放 · 双击重置`;
+    ? `多实验叠加对比模式 (${seriesList.length} Runs) · 拖拽局部放大 · 点击图例可显隐系列 · 双击重置`
+    : `点击任意试错点展开单 Job 深度归因与代码 Diff · 拖拽局部缩放 · 点击图例可显隐系列`;
 
   syncZoomButtons();
   renderEvolutionChart({
@@ -596,6 +650,12 @@ function renderCurvesTab(bundle) {
     showFailedRail: state.showFailedRail,
     zoomDomain: state.zoomDomain,
     selectedJobId: state.drawerOpen && state.drawerRunId === bundle.summary.id ? state.drawerJobId : null,
+    hiddenSeries: state.hiddenSeries,
+    onToggleSeries: (key) => {
+      if (state.hiddenSeries.has(key)) state.hiddenSeries.delete(key);
+      else state.hiddenSeries.add(key);
+      renderCurvesTab(bundle);
+    },
     onZoomChange: (dom) => {
       if (dom === null) {
         state.zoomDomain = null;
@@ -608,6 +668,7 @@ function renderCurvesTab(bundle) {
       renderCurvesTab(bundle);
     },
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
+    onHoverJob: setHoveredJob,
   });
 
   const primaryJobs = filterJobsByTier(bundle.jobs || [], state.curveTier);
@@ -619,6 +680,7 @@ function renderCurvesTab(bundle) {
     xKey: state.paretoX,
     yKey: state.paretoY,
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
+    onHoverJob: setHoveredJob,
   });
 
   renderRegimeBucketsChart({
@@ -627,6 +689,7 @@ function renderCurvesTab(bundle) {
     runId: bundle.summary.id,
     jobs: primaryJobs,
     onSelectJob: (rid, jid) => openJobDrawer(rid, jid),
+    onHoverJob: setHoveredJob,
   });
 
   renderAgentActivityChart({
@@ -762,11 +825,10 @@ function renderBoardPanel(runId) {
     return;
   }
 
-  const agCols = new Map((board.agents || []).map((a, i) => [a, PALETTE[i % PALETTE.length]]));
   const recent = msgs.slice(-200).reverse();
   feed.innerHTML = recent.map((m) => {
     const dt = m.ts ? new Date(m.ts * 1000).toTimeString().slice(0, 8) : "";
-    const col = agCols.get(m.agent) || "#06b6d4";
+    const col = getEntityColor("agent", m.agent);
     return `
       <div class="board-msg">
         <div class="board-msg-head">
@@ -1078,19 +1140,19 @@ function renderLeaderboardTable(bundle) {
   tbody.innerHTML = rows.slice(0, 250).map((j, idx) => {
     const isPareto = paretoSet.has(j.id);
     const flags = [
-      j.is_ensemble ? `<span title="Ensemble (${j.parent_ids.length} parents)" style="color:var(--accent-amber)">★</span>` : "",
-      j.certified ? `<span title="Verifier Certified ×${j.certified_count}" style="color:var(--accent-cyan)">✓</span>` : "",
+      j.is_ensemble ? `<span title="Ensemble (${j.parent_ids.length} parents)" style="color:var(--accent-amber-text)">★</span>` : "",
+      j.certified ? `<span title="Verifier Certified ×${j.certified_count}" style="color:var(--accent-cyan-text)">✓</span>` : "",
       isPareto ? `<span class="micro-tag pd" style="margin-left:3px">P</span>` : "",
     ].join("");
     const tagPills = (j.tags || []).slice(0, 3).map((t) => `<span class="micro-tag">${escHtml(t)}</span>`).join(" ");
     return `
-      <tr data-open-job="${escHtml(j.id)}">
+      <tr tabindex="0" data-open-job="${escHtml(j.id)}" data-job-id="${escHtml(j.id)}">
         <td class="mono" style="color:var(--text-muted)">${idx + 1}</td>
         <td class="mono"><strong>${escHtml(j.id)}</strong> ${flags}</td>
         <td><span class="status-badge status-${escHtml(j.status)}">${escHtml(j.status)}</span></td>
         <td class="mono">${escHtml(j.tier)}</td>
         <td class="mono">${escHtml(j.agent)}</td>
-        <td class="num mono" style="font-weight:700;color:${j.speedup >= 1.1 ? "var(--accent-amber)" : "var(--text-primary)"}">${fmtMetric("speedup", j.speedup)}</td>
+        <td class="num mono" style="font-weight:700;color:${j.speedup >= 1.1 ? "var(--accent-amber-text)" : "var(--text-primary)"}">${fmtMetric("speedup", j.speedup)}</td>
         <td class="num mono">${fmtMetric("steady_speedup", j.steady_speedup)}</td>
         <td class="num mono">${fmtMetric("decode_tps", j.decode_tps)}</td>
         <td class="num mono">${fmtMetric("prefill_tps", j.prefill_tps)}</td>
@@ -1102,8 +1164,24 @@ function renderLeaderboardTable(bundle) {
     `;
   }).join("");
 
-  tbody.querySelectorAll("tr[data-open-job]").forEach((tr) => {
-    tr.addEventListener("click", () => openJobDrawer(runId, tr.getAttribute("data-open-job")));
+  const trList = [...tbody.querySelectorAll("tr[data-open-job]")];
+  trList.forEach((tr, rowIdx) => {
+    const jid = tr.getAttribute("data-open-job");
+    tr.addEventListener("click", () => openJobDrawer(runId, jid));
+    tr.addEventListener("mouseenter", () => setHoveredJob(jid));
+    tr.addEventListener("mouseleave", () => setHoveredJob(null));
+    tr.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        openJobDrawer(runId, jid);
+      } else if (ev.key === "ArrowDown" && rowIdx + 1 < trList.length) {
+        ev.preventDefault();
+        trList[rowIdx + 1].focus();
+      } else if (ev.key === "ArrowUp" && rowIdx > 0) {
+        ev.preventDefault();
+        trList[rowIdx - 1].focus();
+      }
+    });
   });
 }
 
@@ -1256,6 +1334,7 @@ async function openJobDrawer(runId, jobId) {
   const epoch = ++state.drawerEpoch;
   state.diffEpoch++;
   const wasOpen = state.drawerOpen;
+  if (!wasOpen) state.lastFocusEl = document.activeElement;
   state.drawerOpen = true;
   state.drawerRunId = runId;
   state.drawerJobId = jobId;
@@ -1268,11 +1347,23 @@ async function openJobDrawer(runId, jobId) {
   $("inspectorDrawer").setAttribute("aria-hidden", "false");
   syncDrawerDockLayout({ redraw: !wasOpen || state.drawerDocked });
   updateDrawerStepperButtons();
+  if (!wasOpen) $("drawerCloseBtn")?.focus({ preventScroll: true });
 
   $("drawerJobId").textContent = jobId;
   $("drawerBadges").innerHTML = `<span class="badge">Loading...</span>`;
   $("drawerMeta").textContent = `Run: ${runId}`;
-  $("drawerBody").innerHTML = `<div class="empty-state">正在加载候选详情、Roofline 归因与 AST 分析...</div>`;
+  $("drawerBody").innerHTML = `
+    <div class="drawer-section skeleton-card">
+      <div class="skeleton-line w60"></div>
+      <div class="skeleton-line lg w80"></div>
+      <div class="skeleton-line w50"></div>
+    </div>
+    <div class="drawer-section skeleton-card">
+      <div class="skeleton-line w50"></div>
+      <div class="skeleton-line w80"></div>
+      <div class="skeleton-line w60"></div>
+    </div>
+  `;
 
   try {
     const detail = await apiFetch(`/runs/${encodeURIComponent(runId)}/jobs/${encodeURIComponent(jobId)}`);
@@ -1298,6 +1389,10 @@ function closeJobDrawer() {
   $("inspectorDrawer").setAttribute("aria-hidden", "true");
   syncDrawerDockLayout({ redraw: wasDocked });
   updateHash();
+  if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+    state.lastFocusEl.focus({ preventScroll: true });
+  }
+  state.lastFocusEl = null;
 }
 
 function renderDrawerHeader(detail) {
@@ -1823,6 +1918,44 @@ function bindEvents() {
     refreshWorkspace({ clearDiffCache: true }).catch(() => {});
   });
 
+  // Collapsible Sidebar
+  const setSidebarCollapsed = (collapsed) => {
+    state.sidebarCollapsed = collapsed;
+    document.querySelector(".app-shell")?.classList.toggle("sidebar-collapsed", collapsed);
+    $("sidebarExpandBtn")?.classList.toggle("hidden", !collapsed);
+    setTimeout(() => renderActiveTab(), 210);
+  };
+  $("sidebarCollapseBtn")?.addEventListener("click", () => setSidebarCollapsed(true));
+  $("sidebarExpandBtn")?.addEventListener("click", () => setSidebarCollapsed(false));
+
+  // Sticky Run Context Bar via IntersectionObserver
+  const topHeader = $("topHeader");
+  const mainArea = document.querySelector(".main-area");
+  const stickyCtx = $("stickyRunContext");
+  if (topHeader && mainArea && stickyCtx && typeof IntersectionObserver !== "undefined") {
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const visible = entries[0]?.isIntersecting ?? true;
+        stickyCtx.classList.toggle("hidden", visible);
+      },
+      { root: mainArea, threshold: 0.05 }
+    );
+    obs.observe(topHeader);
+  }
+
+  // Stage Maximize Toggles (Hero Chart & DAG)
+  const toggleStageMaximize = (btnId) => {
+    const btn = $(btnId);
+    const card = btn?.closest(".panel-card");
+    if (!card) return;
+    const willMax = !card.classList.contains("stage-maximized");
+    document.querySelectorAll(".panel-card.stage-maximized").forEach((c) => c.classList.remove("stage-maximized"));
+    if (willMax) card.classList.add("stage-maximized");
+    requestAnimationFrame(() => renderActiveTab());
+  };
+  $("heroMaximizeBtn")?.addEventListener("click", () => toggleStageMaximize("heroMaximizeBtn"));
+  $("dagMaximizeBtn")?.addEventListener("click", () => toggleStageMaximize("dagMaximizeBtn"));
+
   $("runSearchInput").addEventListener("input", (ev) => {
     state.runSearch = ev.target.value;
     renderSidebar();
@@ -1850,22 +1983,41 @@ function bindEvents() {
     if (state.pollActive) scheduleNextPoll();
   });
 
-  // Main Tabs
-  $("mainTabBar").querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tab = btn.getAttribute("data-tab");
-      state.activeTab = tab;
-      $("mainTabBar").querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab}`));
-      updateHash();
-      renderActiveTab();
+  // Main Tabs + ARIA + ArrowLeft/ArrowRight keyboard navigation
+  const tabBtns = [...$("mainTabBar").querySelectorAll(".tab-btn")];
+  const activateTab = (btn) => {
+    const tab = btn.getAttribute("data-tab");
+    state.activeTab = tab;
+    tabBtns.forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab}`));
+    updateHash();
+    renderActiveTab();
+  };
+  tabBtns.forEach((btn, idx) => {
+    btn.addEventListener("click", () => activateTab(btn));
+    btn.addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        const next = tabBtns[(idx + 1) % tabBtns.length];
+        next.focus();
+        activateTab(next);
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        const prev = tabBtns[(idx - 1 + tabBtns.length) % tabBtns.length];
+        prev.focus();
+        activateTab(prev);
+      }
     });
   });
 
   // Curves controls
   $("curveTierSelect").addEventListener("change", (ev) => { state.curveTier = ev.target.value; state.zoomDomain = null; state.zoomHistory = []; syncZoomButtons(); renderActiveTab(); });
   $("curveMetricSelect").addEventListener("change", (ev) => { state.curveMetric = ev.target.value; renderActiveTab(); });
-  $("curveColorSelect").addEventListener("change", (ev) => { state.curveColorBy = ev.target.value; renderActiveTab(); });
+  $("curveColorSelect").addEventListener("change", (ev) => { state.curveColorBy = ev.target.value; state.hiddenSeries.clear(); renderActiveTab(); });
   $("chkVariance").addEventListener("change", (ev) => { state.showVariance = ev.target.checked; renderActiveTab(); });
   $("chkFailedRail").addEventListener("change", (ev) => { state.showFailedRail = ev.target.checked; renderActiveTab(); });
   $("undoZoomBtn").addEventListener("click", () => {
@@ -1962,11 +2114,20 @@ function bindEvents() {
     syncDrawerDockLayout({ redraw: true });
   });
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      const maxCard = document.querySelector(".panel-card.stage-maximized");
+      if (maxCard && !state.drawerOpen) {
+        maxCard.classList.remove("stage-maximized");
+        requestAnimationFrame(() => renderActiveTab());
+        return;
+      }
+      if (state.drawerOpen) closeJobDrawer();
+      return;
+    }
     if (!state.drawerOpen) return;
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     const typing = tag === "input" || tag === "textarea" || tag === "select";
-    if (ev.key === "Escape") closeJobDrawer();
-    else if (!typing && ev.key === "[") stepDrawerJob(-1);
+    if (!typing && ev.key === "[") stepDrawerJob(-1);
     else if (!typing && ev.key === "]") stepDrawerJob(1);
   });
   $("drawerTabs").querySelectorAll(".dtab-btn").forEach((btn) => {
@@ -2014,7 +2175,11 @@ async function boot() {
   const h = parseHash();
   if (h.tab && ["curves", "process", "archive", "config"].includes(h.tab)) {
     state.activeTab = h.tab;
-    $("mainTabBar").querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.getAttribute("data-tab") === h.tab));
+    $("mainTabBar").querySelectorAll(".tab-btn").forEach((b) => {
+      const active = b.getAttribute("data-tab") === h.tab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${h.tab}`));
   }
   if (h.dtab && ["overview", "profiler", "patches", "diff"].includes(h.dtab)) {

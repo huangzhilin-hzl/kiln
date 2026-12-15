@@ -60,9 +60,37 @@ export function fmtMetric(key, val) {
   return v.toFixed(3);
 }
 
-export function agentColorMap(agents) {
+const ENTITY_COLOR_CACHE = {
+  run: new Map(),
+  agent: new Map(),
+  tier: new Map([
+    ["slow", "#f59e0b"],
+    ["fast", "#06b6d4"],
+    ["micro", "#a855f7"],
+  ]),
+};
+
+function fnv1aHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+export function getEntityColor(kind, id) {
+  const key = String(id || "unknown");
+  const cache = ENTITY_COLOR_CACHE[kind] || (ENTITY_COLOR_CACHE[kind] = new Map());
+  if (cache.has(key)) return cache.get(key);
+  const col = PALETTE[fnv1aHash(`${kind}:${key}`) % PALETTE.length];
+  cache.set(key, col);
+  return col;
+}
+
+export function agentColorMap(agents, kind = "agent") {
   const map = new Map();
-  [...new Set(agents)].sort().forEach((ag, i) => map.set(ag, PALETTE[i % PALETTE.length]));
+  [...new Set(agents)].sort().forEach((ag) => map.set(ag, getEntityColor(kind, ag)));
   return map;
 }
 
@@ -131,7 +159,7 @@ function jobTooltipHtml(job, runLabel, metricKey) {
     <div class="tt-grid">
       ${runLabel ? `<span class="tt-k">Run</span><span class="tt-v">${escHtml(runLabel)}</span>` : ""}
       <span class="tt-k">Agent / Tier</span><span class="tt-v">${escHtml(job.agent)} · ${escHtml(job.tier)}</span>
-      <span class="tt-k">Speedup</span><span class="tt-v" style="color:var(--accent-amber)">${sp}</span>
+      <span class="tt-k">Speedup</span><span class="tt-v" style="color:var(--accent-amber-text, var(--accent-amber))">${sp}</span>
       ${extraVal}
       <span class="tt-k">Decode / Prefill</span><span class="tt-v">${fmtMetric("decode_tps", job.decode_tps)} / ${fmtMetric("prefill_tps", job.prefill_tps)}</span>
       ${job.spec_accept_length != null ? `<span class="tt-k">Spec τ / Rate</span><span class="tt-v">${job.spec_accept_length.toFixed(2)} (${job.spec_accept_rate != null ? (job.spec_accept_rate * 100).toFixed(1) + "%" : "—"})</span>` : ""}
@@ -187,6 +215,8 @@ export function renderEvolutionChart({
   showFailedRail = true,
   zoomDomain = null, // [x0, x1] | null
   selectedJobId = null,
+  hiddenSeries = new Set(),
+  onToggleSeries = null,
   onZoomChange = null,
   onSelectJob = null,
   onHoverJob = null,
@@ -207,11 +237,13 @@ export function renderEvolutionChart({
   const allTiers = [];
   let missingMetricCount = 0;
 
-  const prepared = seriesList.map((s, sIdx) => {
+  const prepared = seriesList.map((s) => {
     const sorted = [...s.jobs].sort((a, b) => ((a.submitted_at || 0) - (b.submitted_at || 0)) || a.id.localeCompare(b.id));
     const t0 = sorted.find((j) => j.submitted_at)?.submitted_at || 0;
     const validPts = [];
     const railPts = []; // incorrect | crashed | pending only (NOT missing_metric or cancelled)
+    const seriesColor = s.color || getEntityColor("run", s.runId);
+    const runHidden = effectiveColorBy === "run" && hiddenSeries.has(s.runId);
 
     sorted.forEach((job, idx) => {
       allAgents.push(job.agent);
@@ -220,7 +252,10 @@ export function renderEvolutionChart({
         ? idx + 1
         : (job.submitted_at && t0 ? Math.max(0, (job.submitted_at - t0) / 3600) : idx * 0.05);
       const outcome = classifyJobOutcome(job, metricKey);
-      const seriesColor = s.color || PALETTE[sIdx % PALETTE.length];
+      const skey = effectiveColorBy === "run"
+        ? s.runId
+        : (effectiveColorBy === "tier" ? job.tier : (effectiveColorBy === "status" ? job.status : job.agent));
+      if (runHidden || hiddenSeries.has(skey)) return;
       if (outcome === "valid") {
         validPts.push({ x, y: Number(job[metricKey]), job, outcome, runId: s.runId, runLabel: s.label, seriesColor });
       } else if (outcome === "missing_metric") {
@@ -239,7 +274,6 @@ export function renderEvolutionChart({
     const distinctTiers = [...new Set(validPts.map((p) => p.job.tier))];
     const envelopes = [];
     if (!isCompare && distinctTiers.length > 1) {
-      const tMap = agentColorMap(distinctTiers);
       distinctTiers.forEach((tname) => {
         const tierPts = validPts.filter((p) => p.job.tier === tname);
         const env = buildStepEnvelope(tierPts, lowerBetter, maxSeriesX);
@@ -247,7 +281,7 @@ export function renderEvolutionChart({
           envelopes.push({
             label: `Best (${tname})`,
             tier: tname,
-            color: tname === "slow" ? "#f59e0b" : (tMap.get(tname) || "#06b6d4"),
+            color: getEntityColor("tier", tname),
             dashed: tname !== "slow",
             points: env,
           });
@@ -259,7 +293,7 @@ export function renderEvolutionChart({
         envelopes.push({
           label: isCompare ? `${s.label}` : "Best-so-Far 包络",
           tier: distinctTiers[0] || "all",
-          color: isCompare ? (s.color || PALETTE[sIdx % PALETTE.length]) : "#f59e0b",
+          color: isCompare ? seriesColor : "#f59e0b",
           dashed: false,
           points: env,
         });
@@ -268,7 +302,7 @@ export function renderEvolutionChart({
 
     return {
       ...s,
-      color: s.color || PALETTE[sIdx % PALETTE.length],
+      color: seriesColor,
       validPts,
       failedPts: railPts,
       envelopes,
@@ -279,14 +313,63 @@ export function renderEvolutionChart({
   const allRail = showFailedRail ? prepared.flatMap((s) => s.failedPts) : [];
   const allEnvelopes = prepared.flatMap((s) => s.envelopes);
 
-  if (!allValid.length && !allRail.length) {
-    host.innerHTML = `<div class="empty-state">当前筛选条件下暂无可绘制的指标数据${missingMetricCount ? `（有 ${missingMetricCount} 条 Done 记录未采集 ${escHtml(metricKey)}）` : "（可切换 Tier 或指标）"}。</div>`;
-    if (legendHost) legendHost.innerHTML = "";
-    return;
+  const agColors = agentColorMap(allAgents, "agent");
+  const tierColors = agentColorMap(allTiers, "tier");
+
+  // Always render interactive legend even when all series are toggled off so the user can re-enable them!
+  if (legendHost) {
+    const items = [];
+    const mkToggle = (key, dotHtml, label) => {
+      const muted = hiddenSeries.has(key) ? "is-muted" : "";
+      if (onToggleSeries) {
+        return `<button type="button" class="legend-item legend-toggle ${muted}" data-series-key="${escHtml(key)}" title="点击显示/隐藏该系列">${dotHtml}${escHtml(label)}</button>`;
+      }
+      return `<span class="legend-item">${dotHtml}${escHtml(label)}</span>`;
+    };
+    if (effectiveColorBy === "run") {
+      prepared.forEach((s) => {
+        items.push(mkToggle(s.runId, `<span class="legend-line" style="background:${s.color}"></span>`, s.label));
+      });
+    } else if (effectiveColorBy === "tier") {
+      tierColors.forEach((col, name) => items.push(mkToggle(name, `<span class="legend-dot" style="background:${col}"></span>`, name)));
+    } else if (effectiveColorBy === "status") {
+      ["done", "incorrect", "crashed", "running"].forEach((st) => items.push(mkToggle(st, `<span class="legend-dot" style="background:${STATUS_COLORS[st]}"></span>`, st)));
+    } else {
+      agColors.forEach((col, name) => items.push(mkToggle(name, `<span class="legend-dot" style="background:${col}"></span>`, name)));
+    }
+    if (!isCompare) {
+      allEnvelopes.forEach((env) => {
+        const dashStyle = env.dashed ? `border-top:2px dashed ${env.color};background:transparent;height:0` : `background:${env.color}`;
+        items.push(`<span class="legend-item"><span class="legend-line" style="${dashStyle}"></span>${escHtml(env.label)}</span>`);
+      });
+    }
+    items.push(`<span class="legend-item"><span style="color:var(--accent-amber-text, var(--accent-amber));font-size:13px">★</span> Ensemble 合流</span>`);
+    items.push(`<span class="legend-item"><span style="color:var(--accent-cyan-text, var(--accent-cyan));font-weight:700">◎</span> Verifier 认证</span>`);
+    if (showFailedRail && allRail.length) {
+      const incCnt = allRail.filter((p) => p.outcome === "incorrect").length;
+      const crCnt = allRail.filter((p) => p.outcome === "crashed").length;
+      const pendCnt = allRail.filter((p) => p.outcome === "pending").length;
+      const railParts = [];
+      if (incCnt) railParts.push(`<span style="color:var(--accent-orange)">×</span> Incorrect (${incCnt})`);
+      if (crCnt) railParts.push(`<span style="color:var(--accent-rose-text, var(--accent-rose))">△</span> Crash/Invalid (${crCnt})`);
+      if (pendCnt) railParts.push(`<span style="color:var(--accent-cyan-text, var(--accent-cyan))">○</span> Pending (${pendCnt})`);
+      items.push(`<span class="legend-item">${railParts.join(" &nbsp;")}</span>`);
+    }
+    if (missingMetricCount > 0) {
+      items.push(`<span class="legend-item" style="color:var(--text-muted)">(${missingMetricCount} done 未采集 ${escHtml(metricKey)})</span>`);
+    }
+    legendHost.innerHTML = items.join("");
+    if (onToggleSeries) {
+      legendHost.querySelectorAll(".legend-toggle").forEach((btn) => {
+        btn.addEventListener("click", () => onToggleSeries(btn.getAttribute("data-series-key")));
+      });
+    }
   }
 
-  const agColors = agentColorMap(allAgents);
-  const tierColors = agentColorMap(allTiers);
+  if (!allValid.length && !allRail.length) {
+    host.innerHTML = `<div class="empty-state">${hiddenSeries.size ? "当前所有图例系列均已隐藏，点击上方图例重新显示。" : `当前筛选条件下暂无可绘制的指标数据${missingMetricCount ? `（有 ${missingMetricCount} 条 Done 记录未采集 ${escHtml(metricKey)}）` : "（可切换 Tier 或指标）"}。`}</div>`;
+    return;
+  }
 
   const pointColor = (pt) => {
     if (effectiveColorBy === "run") return pt.seriesColor;
@@ -337,44 +420,6 @@ export function renderEvolutionChart({
 
   const clipId = `clip-evo-${Math.random().toString(36).slice(2, 8)}`;
 
-  // Legend
-  if (legendHost) {
-    const items = [];
-    if (effectiveColorBy === "run") {
-      prepared.forEach((s) => {
-        items.push(`<span class="legend-item"><span class="legend-line" style="background:${s.color}"></span>${escHtml(s.label)}</span>`);
-      });
-    } else if (effectiveColorBy === "tier") {
-      tierColors.forEach((col, name) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${col}"></span>${escHtml(name)}</span>`));
-    } else if (effectiveColorBy === "status") {
-      ["done", "incorrect", "crashed", "running"].forEach((st) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${STATUS_COLORS[st]}"></span>${st}</span>`));
-    } else {
-      agColors.forEach((col, name) => items.push(`<span class="legend-item"><span class="legend-dot" style="background:${col}"></span>${escHtml(name)}</span>`));
-    }
-    if (!isCompare) {
-      allEnvelopes.forEach((env) => {
-        const dashStyle = env.dashed ? `border-top:2px dashed ${env.color};background:transparent;height:0` : `background:${env.color}`;
-        items.push(`<span class="legend-item"><span class="legend-line" style="${dashStyle}"></span>${escHtml(env.label)}</span>`);
-      });
-    }
-    items.push(`<span class="legend-item"><span style="color:var(--accent-amber);font-size:13px">★</span> Ensemble 合流</span>`);
-    items.push(`<span class="legend-item"><span style="color:var(--accent-cyan);font-weight:700">◎</span> Verifier 认证</span>`);
-    if (showFailedRail && allRail.length) {
-      const incCnt = allRail.filter((p) => p.outcome === "incorrect").length;
-      const crCnt = allRail.filter((p) => p.outcome === "crashed").length;
-      const pendCnt = allRail.filter((p) => p.outcome === "pending").length;
-      const railParts = [];
-      if (incCnt) railParts.push(`<span style="color:var(--accent-orange)">×</span> Incorrect (${incCnt})`);
-      if (crCnt) railParts.push(`<span style="color:var(--accent-rose)">△</span> Crash/Invalid (${crCnt})`);
-      if (pendCnt) railParts.push(`<span style="color:var(--accent-cyan)">○</span> Pending (${pendCnt})`);
-      items.push(`<span class="legend-item">${railParts.join(" &nbsp;")}</span>`);
-    }
-    if (missingMetricCount > 0) {
-      items.push(`<span class="legend-item" style="color:var(--text-muted)">(${missingMetricCount} done 未采集 ${escHtml(metricKey)})</span>`);
-    }
-    legendHost.innerHTML = items.join("");
-  }
-
   let svgParts = [
     `<svg class="kiln-svg" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">`,
     `<defs>`,
@@ -411,7 +456,7 @@ export function renderEvolutionChart({
     const bY = sy(1.0);
     svgParts.push(`<line class="baseline-line" x1="${pad.left}" y1="${bY}" x2="${pad.left + plotW}" y2="${bY}" />`);
     svgParts.push(`<rect x="${pad.left + 6}" y="${bY - 17}" width="84" height="14" rx="4" fill="var(--bg-panel)" fill-opacity="0.88" stroke="rgba(245,158,11,0.35)" stroke-width="0.8" />`);
-    svgParts.push(`<text class="axis-text" x="${pad.left + 12}" y="${bY - 7}" text-anchor="start" style="fill:var(--accent-amber);font-size:9.5px">Baseline 1.00×</text>`);
+    svgParts.push(`<text class="axis-text" x="${pad.left + 12}" y="${bY - 7}" text-anchor="start" style="fill:var(--accent-amber-text, var(--accent-amber));font-size:9.5px">Baseline 1.00×</text>`);
   }
 
   // Event rail divider (failures + pending)
@@ -468,15 +513,15 @@ export function renderEvolutionChart({
       gInner.push(`<circle class="plot-selected-ring" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="11" fill="none" stroke="var(--accent-cyan)" stroke-width="2" pointer-events="none" />`);
     }
     if (isCert) {
-      gInner.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isEns ? 9.5 : 7.5}" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-opacity="0.85" pointer-events="none" />`);
+      gInner.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isEns ? 9.5 : 7.5}" fill="none" stroke="var(--accent-cyan-text, #22d3ee)" stroke-width="1.6" stroke-opacity="0.85" pointer-events="none" />`);
     }
     if (isEns) {
       gInner.push(`<path class="plot-glyph" d="${starPath(cx, cy, 7.2, 3.3)}" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="1" opacity="0.95" />`);
     } else if (isSlow) {
       const r = 5.4;
-      gInner.push(`<polygon class="plot-glyph" points="${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="1" opacity="0.92" />`);
+      gInner.push(`<polygon class="plot-glyph" points="${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="1" opacity="0.9" />`);
     } else {
-      gInner.push(`<circle class="plot-glyph" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.3" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="0.9" opacity="0.72" />`);
+      gInner.push(`<circle class="plot-glyph" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4.3" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="0.9" opacity="0.58" />`);
     }
     svgParts.push(`<g class="plot-point ${isSel ? "is-selected" : ""}" data-pidx="${idx}" data-kind="valid" data-job-id="${jidAttr}">${gInner.join("")}</g>`);
   });
@@ -594,6 +639,7 @@ export function renderParetoChart({
   xKey = "decode_tps",
   yKey = "prefill_tps",
   onSelectJob = null,
+  onHoverJob = null,
 }) {
   const width = Math.max(host.clientWidth || 380, 260);
   const height = Math.max(host.clientHeight || 280, 220);
@@ -660,10 +706,9 @@ export function renderParetoChart({
     const cy = sy(p.y);
     const isF = frontierSet.has(p.job.id);
     const col = isF ? "#f59e0b" : (agColors.get(p.job.agent) || "#64748b");
-    if (isF) {
-      parts.push(`<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8.5" fill="rgba(245,158,11,0.18)" pointer-events="none" />`);
-    }
-    parts.push(`<circle class="plot-point" data-idx="${idx}" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isF ? 5.2 : 3.7}" fill="${col}" stroke="#080c14" stroke-width="0.9" opacity="${isF ? 1 : 0.62}" />`);
+    const jidAttr = escHtml(p.job.id);
+    const halo = isF ? `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8.5" fill="rgba(245,158,11,0.18)" pointer-events="none" />` : "";
+    parts.push(`<g class="plot-point" data-idx="${idx}" data-job-id="${jidAttr}"><circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="9" fill="transparent" />${halo}<circle class="plot-glyph" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="${isF ? 5.2 : 3.7}" fill="${col}" stroke="var(--chart-point-stroke, #080c14)" stroke-width="0.9" opacity="${isF ? 1 : 0.6}" /></g>`);
   });
 
   parts.push(`</svg>`);
@@ -671,9 +716,15 @@ export function renderParetoChart({
 
   host.querySelectorAll(".plot-point").forEach((el) => {
     const p = pts[Number(el.getAttribute("data-idx"))];
-    el.addEventListener("mouseenter", (ev) => positionTooltip(tooltipEl, ev, jobTooltipHtml(p.job, null, yKey)));
+    el.addEventListener("mouseenter", (ev) => {
+      positionTooltip(tooltipEl, ev, jobTooltipHtml(p.job, null, yKey));
+      onHoverJob?.(p.job.id);
+    });
     el.addEventListener("mousemove", (ev) => positionTooltip(tooltipEl, ev, jobTooltipHtml(p.job, null, yKey)));
-    el.addEventListener("mouseleave", () => hideTooltip(tooltipEl));
+    el.addEventListener("mouseleave", () => {
+      hideTooltip(tooltipEl);
+      onHoverJob?.(null);
+    });
     el.addEventListener("click", () => { hideTooltip(tooltipEl); onSelectJob?.(runId, p.job.id); });
   });
 }
@@ -681,7 +732,7 @@ export function renderParetoChart({
 /**
  * Top 5 Champions M-Regime & Steady Speedups Diverging Bar Chart
  */
-export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelectJob = null }) {
+export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelectJob = null, onHoverJob = null }) {
   const top = jobs
     .filter((j) => j.status === "done" && j.speedup != null)
     .sort((a, b) => b.speedup - a.speedup)
@@ -746,7 +797,7 @@ export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelec
       const rectY = Math.min(baseY, yVal);
       const rectH = Math.max(2, Math.abs(yVal - baseY));
       const fill = val < 1.0 ? "#f43f5e" : PALETTE[jIdx % PALETTE.length];
-      parts.push(`<rect class="plot-point" data-jidx="${jIdx}" data-klabel="${escHtml(k.label)}" data-val="${val.toFixed(4)}" x="${bx.toFixed(1)}" y="${rectY.toFixed(1)}" width="${barW.toFixed(1)}" height="${rectH.toFixed(1)}" rx="2" fill="${fill}" opacity="0.88" />`);
+      parts.push(`<rect class="plot-point plot-glyph" data-jidx="${jIdx}" data-job-id="${escHtml(j.id)}" data-klabel="${escHtml(k.label)}" data-val="${val.toFixed(4)}" x="${bx.toFixed(1)}" y="${rectY.toFixed(1)}" width="${barW.toFixed(1)}" height="${rectH.toFixed(1)}" rx="2" fill="${fill}" opacity="0.88" />`);
     });
   });
 
@@ -758,6 +809,7 @@ export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelec
     const lbl = el.getAttribute("data-klabel");
     const val = el.getAttribute("data-val");
     el.addEventListener("mouseenter", (ev) => {
+      onHoverJob?.(j.id);
       positionTooltip(tooltipEl, ev, `
         <div class="tt-head"><strong class="mono">${escHtml(j.id)}</strong><span class="badge amber">${escHtml(lbl)}: ${val}×</span></div>
         <div class="tt-grid">
@@ -767,7 +819,10 @@ export function renderRegimeBucketsChart({ host, tooltipEl, runId, jobs, onSelec
         </div>
       `);
     });
-    el.addEventListener("mouseleave", () => hideTooltip(tooltipEl));
+    el.addEventListener("mouseleave", () => {
+      hideTooltip(tooltipEl);
+      onHoverJob?.(null);
+    });
     el.addEventListener("click", () => { hideTooltip(tooltipEl); onSelectJob?.(runId, j.id); });
   });
 }
@@ -813,7 +868,7 @@ export function renderAgentActivityChart({ host, jobs }) {
           ${r.incorrect ? `<div style="width:${pct(r.incorrect)}%;background:#f97316"></div>` : ""}
           ${r.crashed ? `<div style="width:${pct(r.crashed)}%;background:#f43f5e"></div>` : ""}
         </div>
-        <span class="mono num" style="text-align:right;font-weight:700;color:${r.best >= 1.1 ? "var(--accent-amber)" : "var(--text-primary)"}">${bestStr}</span>
+        <span class="mono num" style="text-align:right;font-weight:700;color:${r.best >= 1.1 ? "var(--accent-amber-text, var(--accent-amber))" : "var(--text-primary)"}">${bestStr}</span>
       </div>
     `;
   }).join("") + `</div>`;

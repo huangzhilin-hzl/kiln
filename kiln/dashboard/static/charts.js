@@ -142,13 +142,18 @@ export function hideTooltip(tipEl) {
   tipEl?.classList.add("hidden");
 }
 
-function jobTooltipHtml(job, runLabel, metricKey) {
+function jobTooltipHtml(job, runLabel, metricKey, agentProfiles = null) {
   const sp = job.speedup != null ? `${Number(job.speedup).toFixed(4)}×` : "—";
+  const prof = agentProfiles?.[job.agent] || null;
   const badges = [];
   if (job.is_ensemble) badges.push(`<span class="badge amber">★ Ensemble (${job.parent_ids.length}P)</span>`);
   if (job.certified) badges.push(`<span class="badge pd">✓ Cert ×${job.certified_count || 1}</span>`);
+  if (prof?.kind === "model" && prof.role) badges.push(`<span class="badge">${escHtml(prof.role)}</span>`);
   const extraVal = metricKey && metricKey !== "speedup"
     ? `<span class="tt-k">${escHtml(metricKey)}</span><span class="tt-v">${escHtml(fmtMetric(metricKey, job[metricKey]))}</span>`
+    : "";
+  const modelRow = prof?.display_model
+    ? `<span class="tt-k">${prof.kind === "model" ? "Model / Think" : "Role"}</span><span class="tt-v">${escHtml(prof.display_model)}</span>`
     : "";
   return `
     <div class="tt-head">
@@ -159,6 +164,7 @@ function jobTooltipHtml(job, runLabel, metricKey) {
     <div class="tt-grid">
       ${runLabel ? `<span class="tt-k">Run</span><span class="tt-v">${escHtml(runLabel)}</span>` : ""}
       <span class="tt-k">Agent / Tier</span><span class="tt-v">${escHtml(job.agent)} · ${escHtml(job.tier)}</span>
+      ${modelRow}
       <span class="tt-k">Speedup</span><span class="tt-v" style="color:var(--accent-amber-text, var(--accent-amber))">${sp}</span>
       ${extraVal}
       <span class="tt-k">Decode / Prefill</span><span class="tt-v">${fmtMetric("decode_tps", job.decode_tps)} / ${fmtMetric("prefill_tps", job.prefill_tps)}</span>
@@ -207,7 +213,8 @@ export function renderEvolutionChart({
   host,
   legendHost,
   tooltipEl,
-  seriesList, // [{ runId, label, color, jobs }]
+  seriesList, // [{ runId, label, color, jobs, agentProfiles }]
+  agentProfiles = {},
   metricKey = "speedup",
   xMode = "time", // "time" | "step"
   colorBy = "agent", // "agent" | "tier" | "status" | "run"
@@ -256,12 +263,13 @@ export function renderEvolutionChart({
         ? s.runId
         : (effectiveColorBy === "tier" ? job.tier : (effectiveColorBy === "status" ? job.status : job.agent));
       if (runHidden || hiddenSeries.has(skey)) return;
+      const seriesProfiles = s.agentProfiles || agentProfiles;
       if (outcome === "valid") {
-        validPts.push({ x, y: Number(job[metricKey]), job, outcome, runId: s.runId, runLabel: s.label, seriesColor });
+        validPts.push({ x, y: Number(job[metricKey]), job, outcome, runId: s.runId, runLabel: s.label, seriesColor, agentProfiles: seriesProfiles });
       } else if (outcome === "missing_metric") {
         missingMetricCount++;
       } else if (outcome === "incorrect" || outcome === "crashed" || outcome === "pending") {
-        railPts.push({ x, job, outcome, runId: s.runId, runLabel: s.label, seriesColor });
+        railPts.push({ x, job, outcome, runId: s.runId, runLabel: s.label, seriesColor, agentProfiles: seriesProfiles });
       }
     });
 
@@ -319,23 +327,34 @@ export function renderEvolutionChart({
   // Always render interactive legend even when all series are toggled off so the user can re-enable them!
   if (legendHost) {
     const items = [];
-    const mkToggle = (key, dotHtml, label) => {
+    const mkToggle = (key, dotHtml, labelHtml, tipText = "点击显示/隐藏该系列") => {
       const muted = hiddenSeries.has(key) ? "is-muted" : "";
       if (onToggleSeries) {
-        return `<button type="button" class="legend-item legend-toggle ${muted}" data-series-key="${escHtml(key)}" title="点击显示/隐藏该系列">${dotHtml}${escHtml(label)}</button>`;
+        return `<button type="button" class="legend-item legend-toggle ${muted}" data-series-key="${escHtml(key)}" title="${escHtml(tipText)}">${dotHtml}${labelHtml}</button>`;
       }
-      return `<span class="legend-item">${dotHtml}${escHtml(label)}</span>`;
+      return `<span class="legend-item" title="${escHtml(tipText)}">${dotHtml}${labelHtml}</span>`;
     };
     if (effectiveColorBy === "run") {
       prepared.forEach((s) => {
-        items.push(mkToggle(s.runId, `<span class="legend-line" style="background:${s.color}"></span>`, s.label));
+        items.push(mkToggle(s.runId, `<span class="legend-line" style="background:${s.color}"></span>`, escHtml(s.label)));
       });
     } else if (effectiveColorBy === "tier") {
-      tierColors.forEach((col, name) => items.push(mkToggle(name, `<span class="legend-dot" style="background:${col}"></span>`, name)));
+      tierColors.forEach((col, name) => items.push(mkToggle(name, `<span class="legend-dot" style="background:${col}"></span>`, escHtml(name))));
     } else if (effectiveColorBy === "status") {
-      ["done", "incorrect", "crashed", "running"].forEach((st) => items.push(mkToggle(st, `<span class="legend-dot" style="background:${STATUS_COLORS[st]}"></span>`, st)));
+      ["done", "incorrect", "crashed", "running"].forEach((st) => items.push(mkToggle(st, `<span class="legend-dot" style="background:${STATUS_COLORS[st]}"></span>`, escHtml(st))));
     } else {
-      agColors.forEach((col, name) => items.push(mkToggle(name, `<span class="legend-dot" style="background:${col}"></span>`, name)));
+      const primaryProfiles = prepared[0]?.agentProfiles || agentProfiles || {};
+      agColors.forEach((col, name) => {
+        const prof = primaryProfiles[name];
+        const tag = prof?.short_model && prof.reasoning_effort
+          ? `${prof.short_model}[${prof.reasoning_effort}]`
+          : prof?.short_tag;
+        const subHtml = prof?.kind === "model" && tag
+          ? ` <span class="legend-sub">${escHtml(tag)}</span>`
+          : "";
+        const tip = prof?.tooltip ? `${prof.tooltip}（点击显隐）` : `${name}（点击显隐）`;
+        items.push(mkToggle(name, `<span class="legend-dot" style="background:${col}"></span>`, `<span class="legend-agent">${escHtml(name)}${subHtml}</span>`, tip));
+      });
     }
     if (!isCompare) {
       allEnvelopes.forEach((env) => {
@@ -568,11 +587,11 @@ export function renderEvolutionChart({
       crossX.setAttribute("x1", px);
       crossX.setAttribute("x2", px);
       crossX.setAttribute("visibility", "visible");
-      positionTooltip(tooltipEl, ev, jobTooltipHtml(pt.job, isCompare ? pt.runLabel : null, metricKey));
+      positionTooltip(tooltipEl, ev, jobTooltipHtml(pt.job, isCompare ? pt.runLabel : null, metricKey, pt.agentProfiles));
       onHoverJob?.(pt.job.id);
     });
     el.addEventListener("mousemove", (ev) => {
-      positionTooltip(tooltipEl, ev, jobTooltipHtml(pt.job, isCompare ? pt.runLabel : null, metricKey));
+      positionTooltip(tooltipEl, ev, jobTooltipHtml(pt.job, isCompare ? pt.runLabel : null, metricKey, pt.agentProfiles));
     });
     el.addEventListener("mouseleave", () => {
       crossX.setAttribute("visibility", "hidden");

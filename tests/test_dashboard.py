@@ -388,4 +388,63 @@ def test_config_yaml_payload_and_tab_bar_no_flex_collapse(tmp_path: Path):
     assert merged["topology"]["engine_kind"] == "sglang_server"
 
 
+def test_extract_agent_profiles_slots_models_and_non_slot_submitters():
+    from kiln.dashboard.parser import extract_agent_profiles
 
+    cfg = {
+        "agents": {
+            "slots": [
+                {"provider": "agy", "model": "gemini-4-neon-high", "count": 2, "role": "explorer"},
+                {"provider": "agy", "model": "gemini-4-carbon-high", "role": "synthesizer"},
+                {
+                    "provider": "codex",
+                    "model": "gpt-6.3-astra",
+                    "count": 2,
+                    "role": "auditor",
+                    "extra_args": ["-c", "model_reasoning_effort=ultra"],
+                },
+            ],
+            "budget_hours": 24,
+        }
+    }
+    jobs = [
+        {"agent": "agent_1"},
+        {"agent": "agent_3"},
+        {"agent": "agent_4"},
+        {"agent": "infra"},
+        {"agent": "verifier"},
+        {"agent": "opt-1"},
+    ]
+    profiles = extract_agent_profiles(cfg, jobs)
+
+    assert profiles["agent_1"]["provider"] == "agy"
+    assert profiles["agent_1"]["model"] == "gemini-4-neon-high"
+    assert profiles["agent_1"]["base_model"] == "gemini-4-neon"
+    assert profiles["agent_1"]["short_model"] == "neon"
+    assert profiles["agent_1"]["reasoning_effort"] == "high"
+    assert profiles["agent_1"]["role"] == "explorer"
+    assert profiles["agent_1"]["short_tag"] == "neon · high"
+    assert profiles["agent_1"]["display_model"] == "gemini-4-neon (high)"
+
+    assert profiles["agent_3"]["short_tag"] == "carbon · high"
+    assert profiles["agent_3"]["role"] == "synthesizer"
+
+    assert profiles["agent_4"]["provider"] == "codex"
+    assert profiles["agent_4"]["model"] == "gpt-6.3-astra"
+    assert profiles["agent_4"]["reasoning_effort"] == "ultra"
+    assert profiles["agent_4"]["short_tag"] == "astra · ultra"
+    assert profiles["agent_4"]["display_model"] == "gpt-6.3-astra (ultra)"
+    assert profiles["agent_5"]["short_tag"] == "astra · ultra"
+
+    assert profiles["infra"]["kind"] == "system"
+    assert profiles["verifier"]["kind"] == "verifier"
+    assert "opt-1" not in profiles
+
+    # Legacy `models` list config without `slots`
+    legacy_profiles = extract_agent_profiles(
+        {"agents": {"num_agents": 2, "models": ["gpt-6.3-astra", "gemini-4-neon-xhigh"]}},
+        [{"agent": "agent_1"}, {"agent": "agent_2"}],
+    )
+    assert legacy_profiles["agent_1"]["short_tag"] == "astra · ultra"
+    assert legacy_profiles["agent_2"]["reasoning_effort"] == "xhigh"
+    assert legacy_profiles["agent_2"]["base_model"] == "gemini-4-neon"

@@ -853,6 +853,16 @@ html, body {
 }
 .legend-toggle:hover { background: var(--bg-hover); border-color: var(--border); }
 .legend-toggle.is-muted { opacity: 0.36; text-decoration: line-through; }
+.legend-agent {
+  color: var(--text-primary);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.legend-sub {
+  color: var(--text-secondary);
+  font-weight: 400;
+  margin-left: 2px;
+}
 .legend-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 .legend-line { width: 16px; height: 2.5px; border-radius: 2px; display: inline-block; }
 

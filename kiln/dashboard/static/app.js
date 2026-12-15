@@ -608,6 +608,7 @@ function renderCurvesTab(bundle) {
       label: rid,
       color: getEntityColor("run", rid),
       jobs: filterJobsByTier(b.jobs || [], state.curveTier),
+      agentProfiles: b.agent_profiles || {},
     };
   });
 
@@ -629,12 +630,14 @@ function renderCurvesTab(bundle) {
     ? `多实验叠加对比模式 (${seriesList.length} Runs) · 拖拽局部放大 · 点击图例可显隐系列 · 双击重置`
     : `点击任意试错点展开单 Job 深度归因与代码 Diff · 拖拽局部缩放 · 点击图例可显隐系列`;
 
+  const agentProfiles = bundle.agent_profiles || {};
   syncZoomButtons();
   renderEvolutionChart({
     host: $("evolutionChartHost"),
     legendHost: $("evolutionLegend"),
     tooltipEl,
     seriesList,
+    agentProfiles,
     metricKey: state.curveMetric,
     xMode: state.curveXMode,
     colorBy: state.curveColorBy,

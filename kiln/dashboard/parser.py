@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from kiln.config import DIFFUSION_ENGINE_KINDS, LOWER_IS_BETTER_METRICS
+from kiln.config import AgentConfig, DIFFUSION_ENGINE_KINDS, LOWER_IS_BETTER_METRICS
 
 JID_HMS_RE = re.compile(r"^(\d{2})(\d{2})(\d{2})-[0-9a-f]{4,}$")
 KERNEL_ROW_RE = re.compile(
@@ -823,3 +823,160 @@ def compute_archive_and_pareto(
     }
     pareto_ids = compute_pareto_frontier_ids(done)
     return archive, pareto_ids
+
+
+AGENT_SLOT_NAME_RE = re.compile(r"^agent_(\d+)$")
+EFFORT_ARGV_RE = re.compile(r"model_reasoning_effort\s*=\s*['\"]?([a-zA-Z0-9_-]+)['\"]?")
+MODEL_EFFORT_SUFFIX_RE = re.compile(
+    r"^(.*?)[-_](minimal|low|medium|high|xhigh|ultra|max)$", re.IGNORECASE
+)
+MODEL_FAMILY_PREFIX_RE = re.compile(
+    r"^(?:gemini-[\d.]+-|gpt-[\d.]+-|claude-|o\d+-)", re.IGNORECASE
+)
+
+NON_SLOT_AGENT_META: dict[str, tuple[str, str, str, str]] = {
+    "verifier": ("verifier", "verifier", "Verifier · 终选复验", "独立验证与终选合流复验任务"),
+    "infra": ("system", "infra", "Infra · 基线/基础设施", "基础设施或参考基线任务"),
+    "infra-keepalive": ("system", "infra", "Infra · 保活探测", "集群服务保活与健康探测任务"),
+    "infra-recovery": ("system", "infra", "Infra · 故障恢复", "引擎重启或故障恢复校验任务"),
+    "baseline": ("system", "baseline", "Baseline · 参考基线", "未打补丁的参考基线评测"),
+    "auto_promoter": ("system", "promoter", "Auto-Promoter · 自动晋级", "Fast → Slow 自动晋级评测任务"),
+    "human": ("human", "human", "Human · 人工提交", "人工手动提交的候选任务"),
+}
+
+
+def _extract_reasoning_effort(argv: list[str], model: str | None) -> tuple[str | None, str | None]:
+    """Return `(base_model, reasoning_effort)` extracted from model suffix or CLI argv."""
+    base_model = model.strip() if isinstance(model, str) and model.strip() else None
+    effort: str | None = None
+    if base_model:
+        m_suf = MODEL_EFFORT_SUFFIX_RE.match(base_model)
+        if m_suf and m_suf.group(1):
+            effort = m_suf.group(2).lower()
+            base_model = m_suf.group(1)
+
+    if effort is None:
+        for idx, tok in enumerate(argv):
+            m = EFFORT_ARGV_RE.search(tok)
+            if m:
+                effort = m.group(1).lower()
+                break
+            if tok in ("--reasoning-effort", "--reasoning_effort") and idx + 1 < len(argv):
+                effort = argv[idx + 1].strip().lower()
+                break
+            if tok.startswith(("--reasoning-effort=", "--reasoning_effort=")):
+                effort = tok.split("=", 1)[1].strip().strip("'\"").lower()
+                break
+
+    return base_model, effort
+
+
+def _short_model_name(base_model: str | None) -> str:
+    if not base_model:
+        return ""
+    stripped = MODEL_FAMILY_PREFIX_RE.sub("", base_model).strip("-_ ")
+    candidate = stripped if len(stripped) >= 2 else base_model
+    return candidate[:16]
+
+
+def extract_agent_profiles(
+    cfg: dict[str, Any] | None,
+    jobs: list[dict[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Resolve per-agent model, reasoning effort, provider, and role metadata for dashboard display."""
+    profiles: dict[str, dict[str, Any]] = {}
+    seen_agents: set[str] = {
+        str(j["agent"]) for j in (jobs or ()) if isinstance(j, dict) and j.get("agent")
+    }
+
+    raw_agents = cfg.get("agents") if isinstance(cfg, dict) else None
+    if isinstance(raw_agents, dict):
+        agent_cfg: AgentConfig | None = None
+        try:
+            agent_cfg = AgentConfig.model_validate(raw_agents)
+        except Exception:
+            try:
+                allowed = {k: v for k, v in raw_agents.items() if k in AgentConfig.model_fields}
+                agent_cfg = AgentConfig.model_validate(allowed)
+            except Exception:
+                agent_cfg = None
+
+        if agent_cfg is not None:
+            max_seen_idx = 0
+            for name in seen_agents:
+                m_idx = AGENT_SLOT_NAME_RE.match(name)
+                if m_idx:
+                    max_seen_idx = max(max_seen_idx, int(m_idx.group(1)))
+            slot_count = max(agent_cfg.num_agents, max_seen_idx)
+
+            for i in range(1, slot_count + 1):
+                try:
+                    slot = agent_cfg.resolve_slot(i - 1)
+                except Exception:
+                    continue
+                base_model, effort = _extract_reasoning_effort(list(slot.argv or ()), slot.model)
+                short_model = _short_model_name(base_model)
+                short_tag = (
+                    f"{short_model} · {effort}"
+                    if (short_model and effort)
+                    else (short_model or (effort or ""))
+                )
+                display_model = (
+                    f"{base_model} ({effort})"
+                    if (base_model and effort)
+                    else (slot.model or "")
+                )
+                agent_name = f"agent_{i}"
+                tip_parts = [agent_name]
+                if slot.provider and slot.model:
+                    tip_parts.append(f"{slot.provider} / {slot.model}")
+                elif slot.model:
+                    tip_parts.append(slot.model)
+                if effort:
+                    tip_parts.append(f"thinking: {effort}")
+                if slot.role:
+                    tip_parts.append(f"role: {slot.role}")
+
+                entry = {
+                    "agent": agent_name,
+                    "kind": "model",
+                    "provider": slot.provider,
+                    "model": slot.model,
+                    "base_model": base_model,
+                    "short_model": short_model,
+                    "reasoning_effort": effort,
+                    "role": slot.role,
+                    "label": slot.label,
+                    "short_tag": short_tag,
+                    "display_model": display_model,
+                    "tooltip": " · ".join(tip_parts),
+                }
+                profiles[agent_name] = entry
+                if slot.label and slot.label not in profiles:
+                    profiles[slot.label] = {**entry, "agent": slot.label}
+
+    # Add honest semantic metadata for non-model system/verifier submitters seen in jobs.
+    for name in sorted(seen_agents):
+        if name in profiles:
+            continue
+        meta = NON_SLOT_AGENT_META.get(name)
+        if meta is None and name.startswith("infra"):
+            meta = ("system", "infra", "Infra · 基础设施任务", "基础设施或参考基线任务")
+        if meta is not None:
+            kind, role, display_model, desc = meta
+            profiles[name] = {
+                "agent": name,
+                "kind": kind,
+                "provider": None,
+                "model": None,
+                "base_model": None,
+                "short_model": "",
+                "reasoning_effort": None,
+                "role": role,
+                "label": None,
+                "short_tag": "",
+                "display_model": display_model,
+                "tooltip": f"{name} · {desc}",
+            }
+
+    return profiles

@@ -20,6 +20,7 @@ from kiln.patches import inspect_candidate_source
 from .parser import (
     JID_HMS_RE,
     compute_archive_and_pareto,
+    extract_agent_profiles,
     extract_topology_summary,
     parse_kernel_report,
     reconstruct_job_timestamps,
@@ -1041,6 +1042,8 @@ class OfflineRunsProvider(BaseDashboardProvider):
         elif cfg:
             cfg_yaml = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
 
+        agent_profiles = extract_agent_profiles(cfg, norm_jobs)
+
         bundle = {
             "summary": summary,
             "status": status or {"run": run_id, "tiers": topology["tiers"], "jobs": summary["total_jobs"]},
@@ -1048,6 +1051,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "config_path": str(cfg_path) if cfg_path else None,
             "config_yaml": cfg_yaml,
             "topology": topology,
+            "agent_profiles": agent_profiles,
             "hardware": hw,
             "jobs": norm_jobs,
             "jobs_by_id": {j["id"]: j for j in norm_jobs},
@@ -1107,6 +1111,7 @@ class OfflineRunsProvider(BaseDashboardProvider):
             "config_path": b["config_path"],
             "config_yaml": b["config_yaml"],
             "topology": b["topology"],
+            "agent_profiles": b["agent_profiles"],
             "hardware": b["hardware"],
             "jobs": b["jobs"],
             "archives": b["archives"],
@@ -1307,12 +1312,14 @@ class LiveJobManagerProvider(BaseDashboardProvider):
             status=st,
             updated_at=time.time(),
         )
+        agent_profiles = extract_agent_profiles(cfg, norm_jobs)
         return {
             "summary": summary,
             "status": st,
             "config": cfg,
             "config_path": None,
             "topology": topology,
+            "agent_profiles": agent_profiles,
             "hardware": hw,
             "jobs": norm_jobs,
             "jobs_by_id": {j["id"]: j for j in norm_jobs},
@@ -1337,6 +1344,7 @@ class LiveJobManagerProvider(BaseDashboardProvider):
             "config_path": None,
             "config_yaml": yaml.safe_dump(snap["config"], sort_keys=False, allow_unicode=True) if snap["config"] else "",
             "topology": snap["topology"],
+            "agent_profiles": snap["agent_profiles"],
             "hardware": snap["hardware"],
             "jobs": snap["jobs"],
             "archives": snap["archives"],
@@ -1522,6 +1530,7 @@ class RemoteKilnServerProvider(BaseDashboardProvider):
             "config_path": None,
             "config_yaml": "",
             "topology": topo,
+            "agent_profiles": extract_agent_profiles(None, norm_jobs),
             "hardware": hw,
             "jobs": norm_jobs,
             "archives": archives,
@@ -1661,6 +1670,9 @@ class CompositeDashboardProvider(BaseDashboardProvider):
                         live_res.get("jobs") or [],
                         status=live_res.get("status"),
                         hw=live_res.get("hardware"),
+                    )
+                    live_res["agent_profiles"] = extract_agent_profiles(
+                        off_res["config"], live_res.get("jobs") or []
                     )
             return live_res
         if self.offline is not None:

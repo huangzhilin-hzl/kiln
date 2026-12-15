@@ -1,0 +1,19 @@
+kiln/dashboard/static/app.js
+  s_317d7487182989::t_4aa0732bf435c5 849-870
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9d56f81aa159f9710e8d1a4f9ea5fd5f0eae08ee",
+  "prompts": {},
+  "sessions": {
+    "s_317d7487182989": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27873-8a35-7302-a375-14a007a57a6a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Julian Huang <huangzhilin.hzl@gmail.com>"
+    }
+  }
+}
